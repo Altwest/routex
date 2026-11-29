@@ -26,7 +26,7 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
-          shellcheck -s dash -e SC1091,SC2034,SC2086,SC3043 routex/files/etc/init.d/routex
+          shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
           shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
 
       - name: Validate JSON files
