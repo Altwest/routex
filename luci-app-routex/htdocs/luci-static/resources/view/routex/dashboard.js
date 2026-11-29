@@ -1,0 +1,1 @@
+"use strict";"require baseclass";"require form";"require ui";"require uci";"require fs";"require view.routex.main as main";function createDashboardContent(e){const r=e.option(form.DummyValue,"_mount_node");r.rawhtml=!0,r.cfgvalue=()=>(main.DashboardTab.initController(),main.DashboardTab.render())}const EntryPoint={createDashboardContent};return baseclass.extend(EntryPoint);

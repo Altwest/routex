@@ -1,0 +1,91 @@
+{
+  "luci-app-routex": {
+    "description": "Grant UCI and RPC access to LuCI app RouteX",
+    "read": {
+      "file": {
+        "/var/run/routex/section-cache/*": [
+          "read"
+        ],
+        "/tmp/run/routex/section-cache/*": [
+          "read"
+        ],
+        "/var/run/routex/component-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/component-actions/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/service-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/service-actions/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/latency-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/latency-actions/*": [
+          "read"
+        ],
+        "/usr/bin/routex-read": [
+          "exec"
+        ]
+      },
+      "ubus": {
+        "luci-rpc": [
+          "getDHCPLeases",
+          "getHostHints"
+        ],
+        "network.interface": [
+          "dump"
+        ],
+        "service": [
+          "list"
+        ]
+      },
+      "uci": [
+        "routex"
+      ]
+    },
+    "write": {
+      "file": {
+        "/etc/init.d/routex": [
+          "exec"
+        ],
+        "/usr/bin/routex": [
+          "exec"
+        ],
+        "/usr/bin/routex-config": [
+          "exec"
+        ],
+        "/var/run/routex/ui-state/*": [
+          "write"
+        ],
+        "/tmp/run/routex/ui-state/*": [
+          "write"
+        ],
+        "/var/run/routex/ui-state/service-actions/*": [
+          "write"
+        ],
+        "/tmp/run/routex/ui-state/service-actions/*": [
+          "write"
+        ],
+        "/var/run/routex/ui-state/latency-actions/*": [
+          "write"
+        ],
+        "/tmp/run/routex/ui-state/latency-actions/*": [
+          "write"
+        ]
+      },
+      "uci": [
+        "routex"
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "admin/services/routex": {
+    "title": "RouteX",
+    "order": 42,
+    "action": {
+      "type": "view",
+      "path": "routex/routex"
+    },
+    "depends": {
+			"acl": [ "luci-app-routex" ],
+			"uci": { "routex": true }
+		}
+  }
+}

@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.uc text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.po text eol=lf
+Makefile text eol=lf
+
+luci-app-routex/htdocs/luci-static/resources/view/routex/main.js linguist-generated=true -diff
+luci-app-routex/htdocs/luci-static/resources/view/routex/section.js linguist-generated=true -diff
+luci-app-routex/htdocs/luci-static/resources/view/routex/server.js linguist-generated=true -diff

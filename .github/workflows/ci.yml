@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-validate:
+    name: Validate scripts, JSON, PO, and branding
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gettext jq shellcheck
+
+      - name: ShellCheck
+        run: |
+          shellcheck -s dash install.sh
+          shellcheck build.sh
+          shellcheck -s dash -e SC1091,SC2034,SC2086,SC3043 routex/files/etc/init.d/routex
+          shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
+
+      - name: Validate JSON files
+        run: |
+          while IFS= read -r -d '' file; do
+            jq empty "$file"
+          done < <(find routex luci-app-routex -type f -name '*.json' -print0)
+
+      - name: Validate PO translation catalog
+        run: msgfmt -c -o /dev/null luci-app-routex/po/ru/routex.po
+
+      - name: Check branding consistency
+        run: |
+          if grep -RIn --exclude-dir=.git --exclude='README.md' --exclude='CHANGELOG.md' --exclude='install.sh' --exclude='build.sh' --exclude='Makefile' --exclude='ci.yml' -i 'trafira' routex luci-app-routex; then
+            echo "::error::Unexpected leftover trafira reference found"
+            exit 1
+          fi

@@ -1,0 +1,44 @@
+name: Bug Report
+description: Сообщить об ошибке в RouteX
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение об ошибке! Заполните поля ниже, чтобы мы могли быстрее разобраться в проблеме.
+  - type: input
+    id: routex_version
+    attributes:
+      label: Версия RouteX
+      description: Вывод команды `routex show_version`
+      placeholder: "3.2.2"
+    validations:
+      required: true
+  - type: input
+    id: openwrt_version
+    attributes:
+      label: Версия OpenWrt и архитектура
+      description: Модель роутера, версия OpenWrt (24.10 / 25.12 / SNAPSHOT), opkg или apk
+      placeholder: "OpenWrt 24.10.x, aarch64_cortex-a53, opkg"
+    validations:
+      required: true
+  - type: input
+    id: core_variant
+    attributes:
+      label: Вариант ядра sing-box / провайдеры
+      description: Какая сборка sing-box и провайдеры (zapret / zapret2 / ByeDPI) используются
+      placeholder: "sing-box-extended 1.12.x"
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание проблемы
+      description: Что произошло и как это воспроизвести?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и вывод диагностики
+      description: Приложите вывод `routex global_check` или `routex check_logs` (без секретных ключей и ссылок подписок)
+      render: shell

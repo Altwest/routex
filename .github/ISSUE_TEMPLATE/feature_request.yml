@@ -1,0 +1,24 @@
+name: Feature Request
+description: Предложить новую функцию или улучшение для RouteX
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу решает предложение?
+      description: Опишите сценарий использования или ограничение текущей реализации.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+      description: Как это должно работать в CLI / конфиге / LuCI?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы и дополнительные детали
+      description: Ссылки на аналогичные механизмы или скриншоты, если есть.
