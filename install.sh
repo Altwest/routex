@@ -25,7 +25,7 @@ MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
 LOG="/tmp/routex-install.log"
 LOCK_DIR="/var/lock/routex-install.lock"
 
-OUR_PACKAGES="routex luci-app-routex luci-i18n-routex-ru"
+OUR_PACKAGES="luci-i18n-routex-ru luci-app-routex routex"
 TRAFIRA_PACKAGES="luci-i18n-trafira-ru luci-app-trafira trafira"
 CONFLICT_PACKAGES="https-dns-proxy nextdns luci-app-passwall luci-app-passwall2 forkop podkop-plus podkop"
 
@@ -448,7 +448,7 @@ do_uninstall() {
 	fi
 
 	local pkg
-	for pkg in luci-i18n-routex-ru luci-app-routex routex; do
+	for pkg in $OUR_PACKAGES; do
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
 			pkg_remove "$pkg" || warn "$(t 'Failed to remove %s' 'Не удалось удалить %s' "$pkg")"
 		fi
@@ -509,8 +509,9 @@ do_install_or_update() {
 	url_i18n=$(asset_url "$pkg_i18n")
 	url_sums=$(asset_url "SHA256SUMS")
 
-	[ -n "$url_backend" ] && [ -n "$url_app" ] ||
+	if [ -z "$url_backend" ] || [ -z "$url_app" ]; then
 		fail 1 "$(t 'Release %s does not contain packages for .%s' 'Релиз %s не содержит пакетов .%s' "$VERSION" "$EXT")"
+	fi
 
 	step download "$(t 'Downloading RouteX %s packages' 'Загрузка пакетов RouteX %s' "$VERSION")"
 	download_retry "$url_backend" "$WORK/$pkg_backend" || fail 1 "$(t 'Failed to download %s' 'Не удалось скачать %s' "$pkg_backend")"
