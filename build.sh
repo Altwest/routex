@@ -76,7 +76,7 @@ ensure_host_deps() {
 
 download_sdk_archive() {
   local url="$1"
-  local archive_path="$SDK_CACHE_DIR/$(basename "$url")"
+  local archive_path="$SDK_CACHE_DIR/${url##*/}"
   mkdir -p "$SDK_CACHE_DIR"
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
@@ -365,6 +365,7 @@ build_ipk_package() {
   cp -a "$control_root/." "$package_root/CONTROL/"
 
   rm -f "$output_file"
+  # shellcheck disable=SC2016
   fakeroot sh -c '
     chown -R 0:0 "$1"
     exec "$2" "$1" "$3"
@@ -522,6 +523,7 @@ build_apk_package() {
   cp -a "$files_root" "$temp_root"
   cp -a "$scripts_dir" "$temp_scripts"
 
+  # shellcheck disable=SC2016
   unshare -r sh -c '
     chown -R 0:0 "$1" "$2"
     shift 2
