@@ -675,10 +675,10 @@ install_tachyon_core_binary() {
 				warn "$(t 'tachyon-core binary not found in archive' 'Бинарный файл tachyon-core не найден в архиве')"
 				return 1
 			}
-			cp "$bin_found" /usr/bin/tachyon-core && chmod 0755 /usr/bin/tachyon-core || {
+			if ! cp "$bin_found" /usr/bin/tachyon-core || ! chmod 0755 /usr/bin/tachyon-core; then
 				warn "$(t 'Failed to install /usr/bin/tachyon-core' 'Не удалось установить /usr/bin/tachyon-core')"
 				return 1
-			}
+			fi
 			;;
 		*)
 			pkg_install_files "$file" || {
