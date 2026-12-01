@@ -56,9 +56,14 @@ let url_query_params = runtime_url.query_params;
 
 const CONFIG_NAME = "routex";
 
+function is_tachyon_core_version(value) {
+	let raw = as_string(value);
+	return index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core";
+}
+
 function sing_box_uses_legacy_independent_cache(value) {
 	let raw = as_string(value);
-	if (index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core")
+	if (is_tachyon_core_version(raw))
 		return false;
 
 	let matched = match(raw, /^([0-9]+)[.]([0-9]+)/);
@@ -349,19 +354,36 @@ function apply_ruleset_http_clients(config) {
 	if (sing_box_uses_legacy_independent_cache(runtime_sing_box_version))
 		return;
 
+	let is_tachyon = is_tachyon_core_version(runtime_sing_box_version);
 	let has_remote = false;
+	let clients = [ { tag: "routex-ruleset-http" } ];
+	let seen_clients = { "routex-ruleset-http": true };
 	for (let rule_set in array_or_empty(config.route && config.route.rule_set)) {
 		if (type(rule_set) != "object" || rule_set.type != "remote")
 			continue;
 		has_remote = true;
 		// An explicit direct client avoids the deprecated implicit default.
 		// Preserve the selected section for downloads made through a proxy.
-		rule_set.http_client = rule_set.download_detour
-			? { detour: rule_set.download_detour } : {};
+		if (rule_set.download_detour) {
+			if (is_tachyon) {
+				let client_tag = "routex-ruleset-http-" + rule_set.download_detour;
+				if (!seen_clients[client_tag]) {
+					seen_clients[client_tag] = true;
+					push(clients, { tag: client_tag, detour: rule_set.download_detour });
+				}
+				rule_set.http_client = client_tag;
+			}
+			else {
+				rule_set.http_client = { detour: rule_set.download_detour };
+			}
+		}
+		else {
+			rule_set.http_client = {};
+		}
 		delete rule_set.download_detour;
 	}
 	if (has_remote) {
-		config.http_clients = [ { tag: "routex-ruleset-http" } ];
+		config.http_clients = clients;
 		config.route.default_http_client = "routex-ruleset-http";
 	}
 }

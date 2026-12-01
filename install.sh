@@ -704,6 +704,8 @@ install_tachyon_core_binary() {
 	printf '%s\n' "$new_ver" >/etc/routex/sing-box-version
 	if uci -q get routex.settings >/dev/null 2>&1; then
 		uci set routex.settings.core_engine='tachyon-core'
+		uci -q delete routex.settings.sing_box_pinned_version || true
+		uci -q delete routex.settings.sing_box_pinned_variant || true
 		uci commit routex
 	fi
 	if [ -f /usr/lib/routex/singbox/runtime.uc ]; then
@@ -773,7 +775,7 @@ apply_selected_core_engine() {
 }
 
 do_install_or_update() {
-	local old_ver need_i18n=0 was_running=0
+	local old_ver need_i18n=0 was_running=0 was_enabled=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
 
 	old_ver=$(pkg_installed_version "routex")
@@ -805,6 +807,14 @@ do_install_or_update() {
 
 	if [ -x /etc/init.d/routex ] && /etc/init.d/routex status >>"$LOG" 2>&1; then
 		was_running=1
+	fi
+	if [ -x /etc/init.d/trafira ]; then
+		if /etc/init.d/trafira status >>"$LOG" 2>&1; then
+			was_running=1
+		fi
+		if /etc/init.d/trafira enabled >>"$LOG" 2>&1; then
+			was_enabled=1
+		fi
 	fi
 
 	migrate_from_trafira
@@ -864,6 +874,9 @@ do_install_or_update() {
 
 	apply_selected_core_engine
 
+	if [ "$was_enabled" = 1 ] && [ -x /etc/init.d/routex ]; then
+		/etc/init.d/routex enable >>"$LOG" 2>&1 || true
+	fi
 	if [ "$was_running" = 1 ] && [ -x /etc/init.d/routex ]; then
 		/etc/init.d/routex restart >>"$LOG" 2>&1 || true
 	fi

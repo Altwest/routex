@@ -72,12 +72,22 @@ function visit(tag, state, depth) {
 }
 function remote_rules(config) {
 	return filter(common.array_or_empty(config.route && config.route.rule_set),
-		(rule) => rule.type == "remote" && type(rule.http_client) == "object");
+		(rule) => rule.type == "remote" && rule.http_client != null);
+}
+function rule_http_detour(config, rule) {
+	if (type(rule.http_client) == "object") return rule.http_client.detour || "";
+	if (type(rule.http_client) == "string" && rule.http_client != "") {
+		for (let client in common.array_or_empty(config && config.http_clients)) {
+			if (type(client) == "object" && client.tag == rule.http_client)
+				return client.detour || "";
+		}
+	}
+	return rule.download_detour || "";
 }
 function plan(config, rule) {
 	rule = rule || remote_rules(config)[0];
 	if (!rule) return {candidates: []};
-	let target = rule.http_client.detour || "";
+	let target = rule_http_detour(config, rule);
 	// An empty detour means the user explicitly configured direct list downloads.
 	if (target == "") return {candidates: [""], target};
 	let state = {index: index_outbounds(config), candidates: [], visiting: {}};
