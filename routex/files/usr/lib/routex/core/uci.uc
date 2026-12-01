@@ -291,7 +291,8 @@ function load(package_name) {
 		return false;
 
 	try {
-		c.load(package_name);
+		if (!c.load(package_name))
+			return false;
 		loaded_packages[package_name] = true;
 		return true;
 	}

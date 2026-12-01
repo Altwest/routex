@@ -29,8 +29,18 @@ function size(path) {
 	let info = fs.lstat(path);
 	return info && info.type == "file" ? info.size : 0;
 }
+function tachyon_core_active() {
+	if (!success(["command", "-v", "tachyon-core"])) return false;
+	let engine = trim("" + (require("core.uci").get("routex.settings.core_engine") || ""));
+	if (engine == "tachyon-core") return true;
+	if (engine != "" && engine != "tachyon-core") return trim("" + (fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core";
+	return trim("" + (fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core" || !success(["command", "-v", "sing-box"]);
+}
+function core_binary() { return tachyon_core_active() ? "tachyon-core" : "sing-box"; }
 function modern(version) {
-	let parts = match("" + version, /^([0-9]+)[.]([0-9]+)/);
+	let raw = "" + version;
+	if (index(raw, "tachyon") >= 0 || tachyon_core_active()) return true;
+	let parts = match(raw, /^([0-9]+)[.]([0-9]+)/);
 	return parts && (int(parts[1]) > 1 || (int(parts[1]) == 1 && int(parts[2]) >= 14));
 }
 function path(rule) {
@@ -49,7 +59,7 @@ function validate(rule, file, session) {
 	if (key && session[key] === true) return true;
 	let tmp = output("mktemp /tmp/routex-ruleset-check.XXXXXX");
 	if (!tmp) return false;
-	let valid = success(["sing-box", "rule-set", rule.format == "source" ? "compile" : "decompile", file, "-o", tmp]);
+	let valid = success([core_binary(), "rule-set", rule.format == "source" ? "compile" : "decompile", file, "-o", tmp]);
 	fs.unlink(tmp);
 	if (session) {
 		if (!digest || require("singbox.provenance").hash_file(file) != digest) return false;

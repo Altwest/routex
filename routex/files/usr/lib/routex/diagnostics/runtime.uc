@@ -720,8 +720,9 @@ function cleanup_check_proxy_dir(dir) {
 
 function check_proxy() {
 	let sing_box_config_path = option(settings(), "config_path", "");
-	if (!command_exists("sing-box")) {
-		nolog("sing-box is not installed");
+	let active_bin = tachyon_core_active() ? "tachyon-core" : "sing-box";
+	if (!command_exists(active_bin)) {
+		nolog(active_bin + " is not installed");
 		return 1;
 	}
 	if (!file_exists(sing_box_config_path)) {
@@ -729,8 +730,8 @@ function check_proxy() {
 		return 1;
 	}
 
-	nolog("Checking sing-box configuration...");
-	if (!command_success_from_args([ "sing-box", "-c", sing_box_config_path, "check" ])) {
+	nolog("Checking " + active_bin + " configuration...");
+	if (!command_success_from_args([ active_bin, "-c", sing_box_config_path, "check" ])) {
 		nolog("Invalid configuration");
 		return 1;
 	}
@@ -757,7 +758,7 @@ function check_proxy() {
 
 	let response = "";
 	for (let attempt = 1; attempt <= 5; attempt++) {
-		let args = [ "sing-box", "tools", "fetch", "ifconfig.me", "-c", check_proxy_config, "-D", check_proxy_dir, "--disable-color" ];
+		let args = [ active_bin, "tools", "fetch", "ifconfig.me", "-c", check_proxy_config, "-D", check_proxy_dir, "--disable-color" ];
 		if (outbound_tag != "") {
 			push(args, "-o");
 			push(args, outbound_tag);

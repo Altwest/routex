@@ -9,6 +9,14 @@ function command(args){return join(" ",map(args,quote));}
 function run(args,timeout){return system("exec "+command(args)+" </dev/null >/dev/null 2>&1",timeout||60000)==0;}
 function state_command(args){return ["ucode","-L",LIB,LIB+"/service/state.uc",...args];}
 function config_path(){return uci.get("routex.settings.config_path")||"/etc/sing-box/config.json";}
+function core_binary(){
+	if(!run(["command","-v","tachyon-core"]))return "sing-box";
+	let engine=trim(""+(uci.get("routex.settings.core_engine")||""));
+	if(engine=="tachyon-core")return "tachyon-core";
+	let marker=trim(""+(fs.readfile("/etc/routex/sing-box-variant")||""));
+	if(engine!="" && engine!="tachyon-core")return marker=="tachyon-core"?"tachyon-core":"sing-box";
+	return (marker=="tachyon-core" || !run(["command","-v","sing-box"]))?"tachyon-core":"sing-box";
+}
 function transition(expected,hooks) {
 	let guarded=false,stage="prepare";
 	try {
@@ -88,7 +96,7 @@ function apply_states(expected,states) {
 				let healthy=()=>run(state_command(["wait-routex-stable-start",constants.RT_TABLE_NAME,constants.NFT_TABLE_NAME,constants.NFT_FAKEIP_MARK,"2","20"]),30000);
 				result=transition(base.generation+":"+base.applied_digest,{
 					generation:current,
-					prepare:()=>previous && script && saved && store.write(candidate_path,candidate) && run(["sing-box","-c",candidate_path,"check"],15000),
+					prepare:()=>previous && script && saved && store.write(candidate_path,candidate) && run([core_binary(),"-c",candidate_path,"check"],15000),
 					guard:()=>run(["nft","-f",guard_path]),
 					install:()=>store.write(path,candidate),reload,healthy,
 					publish:()=>provenance.save(path,origins) && store.publish(base.generation,path,states),

@@ -396,6 +396,8 @@ function uci_get_option(config, section, key) {
 function ensure_sing_box_main_section() {
 	if (uci_core.exists("sing-box.main"))
 		return true;
+	if (!file_exists("/etc/config/sing-box") && !write_file("/etc/config/sing-box", ""))
+		return false;
 	return uci_core.set_section("sing-box.main", "sing-box");
 }
 
@@ -894,7 +896,7 @@ function init_config(populate_nft, caches_prepared, no_refresh, prepared_deferre
 		exit(1);
 	}
 
-	if (!require("singbox.ruleset_bootstrap").prepare_file(temp_config, sing_box_version())) {
+	if (!require("singbox.ruleset_bootstrap").prepare_file(temp_config, is_tachyon ? ("tachyon-core-" + core_version) : core_version)) {
 		log_message("Cannot prepare required rule sets; keeping the previous sing-box configuration", "fatal");
 		remove_files([temp_config, runtime_log]);
 		exit(1);

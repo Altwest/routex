@@ -1462,13 +1462,26 @@ function sing_box_version_from_output(output) {
 }
 
 function get_sing_box_version() {
-	if (trim(as_string(fs.readfile(SB_VARIANT_STATE_FILE))) == "extended-compressed") {
+	let variant_marker = trim(as_string(fs.readfile(SB_VARIANT_STATE_FILE)));
+	let engine = trim(as_string(uci_core.get(CONFIG_NAME + ".settings.core_engine")));
+	let has_tachyon = command_success_from_args([ "sh", "-c", "command -v tachyon-core" ]);
+	let has_singbox = command_success_from_args([ "sh", "-c", "command -v sing-box" ]);
+	let is_tachyon = has_tachyon && (
+		engine == "tachyon-core" ||
+		(engine != "" && engine != "tachyon-core" ? variant_marker == "tachyon-core" : (variant_marker == "tachyon-core" || !has_singbox))
+	);
+	if (is_tachyon) {
+		let detected = sing_box_version_from_output(command_output_from_args([ "tachyon-core", "version" ]));
+		return detected != "" ? detected : trim(as_string(fs.readfile(SB_VERSION_STATE_FILE)));
+	}
+
+	if (variant_marker == "extended-compressed") {
 		let version_state = trim(as_string(fs.readfile(SB_VERSION_STATE_FILE)));
 		if (version_state != "")
 			return version_state;
 	}
 
-	if (!command_success_from_args([ "sh", "-c", "command -v sing-box" ]))
+	if (!has_singbox)
 		return "";
 
 	return sing_box_version_from_output(command_output_from_args([ "sing-box", "version" ]));

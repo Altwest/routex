@@ -52,8 +52,9 @@ function validate(document,directory,path,core){
 	let variant=core?core.variant:output(module_args("singbox/runtime.uc",["variant"]));
 	let address=fixture.settings.service_listen_address||output(module_args("singbox/runtime.uc",["service-listen-address"]));
 	if(!address)return false;
+	let is_tachyon=variant=="tachyon-core";
 	let mwan3=run(module_args("config/validator.uc",["mwan3-is-active"]))?"1":"0";
-	if(!run(module_args("singbox/generator.uc",["generate-config-fixture",fixture_path,generated,address,mwan3,index(variant,"extended")>=0?"1":"0","",version,"check-only"])))return false;
+	if(!run(module_args("singbox/generator.uc",["generate-config-fixture",fixture_path,generated,address,mwan3,(index(variant,"extended")>=0 || is_tachyon)?"1":"0","",is_tachyon?("tachyon-core-"+version):version,"check-only"])))return false;
 	let config;
 	try {config=json(fs.readfile(generated));}catch(e){return false;}
 	if(!dependencies(config))return false;
@@ -63,7 +64,7 @@ function validate(document,directory,path,core){
 		if(!binary || binary.type!="file" || !libraries || libraries.type!="directory")return false;
 		return run(["env","LD_LIBRARY_PATH="+core.library_path,core.binary,"-c",generated,"check"]);
 	}
-	return run(["sing-box","-c",generated,"check"]);
+	return run([is_tachyon?"tachyon-core":"sing-box","-c",generated,"check"]);
 }
 function running(){return run(module_args("service/state.uc",["routex-running",constants.RT_TABLE_NAME,constants.NFT_TABLE_NAME,constants.NFT_FAKEIP_MARK]));}
 function capture(){return {running:run(module_args("service/state.uc",["sing-box-service-running"])),enabled:run([INIT,"enabled"])};}
