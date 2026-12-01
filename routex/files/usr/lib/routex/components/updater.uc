@@ -888,6 +888,192 @@ function sing_box_extended_release_tag() {
 	}
 }
 
+function release_tag_rank(tag) {
+	let rank = [];
+	for (let part in split(lc(tag), /[^a-z0-9]+/)) {
+		if (part == "")
+			continue;
+		if (match(part, /^[0-9]+$/))
+			push(rank, [ 0, int(part, 10) ]);
+		else
+			push(rank, [ 1, part ]);
+	}
+	return rank;
+}
+
+function compare_release_ranks(lhs, rhs) {
+	let n = length(lhs) > length(rhs) ? length(lhs) : length(rhs);
+	for (let i = 0; i < n; i++) {
+		let a = lhs[i];
+		let b = rhs[i];
+		if (a == null && b == null)
+			continue;
+		if (a == null)
+			return -1;
+		if (b == null)
+			return 1;
+		if (a[0] != b[0])
+			return a[0] < b[0] ? -1 : 1;
+		if (a[1] != b[1])
+			return a[1] < b[1] ? -1 : 1;
+	}
+	return 0;
+}
+
+function highest_release_tag(candidates) {
+	let best = null;
+	let best_rank = null;
+	for (let tag in (type(candidates) == "array" ? candidates : [])) {
+		tag = trim(as_string(tag));
+		if (tag == "")
+			continue;
+		let rank = release_tag_rank(tag);
+		if (best == null || compare_release_ranks(rank, best_rank) > 0) {
+			best = tag;
+			best_rank = rank;
+		}
+	}
+	return best;
+}
+
+function tachyon_core_arch_suffix(host_arch, distrib_arch) {
+	host_arch = as_string(host_arch);
+	distrib_arch = as_string(distrib_arch);
+
+	if (str_contains(distrib_arch, "mips64el") || str_contains(distrib_arch, "mips64le"))
+		host_arch = "mips64el";
+	else if (str_contains(distrib_arch, "mips64"))
+		host_arch = "mips64";
+	else if (str_contains(distrib_arch, "mipsel") || str_contains(distrib_arch, "mipsle"))
+		host_arch = "mipsel";
+	else if (str_contains(distrib_arch, "mips"))
+		host_arch = "mips";
+
+	if (host_arch == "aarch64")
+		print("aarch64-musl\n");
+	else if (str_startswith(host_arch, "armv7"))
+		print("armv7-musl\n");
+	else if (str_startswith(host_arch, "armv6"))
+		print("armv6-musl\n");
+	else if (host_arch == "x86_64")
+		print("x86_64-musl\n");
+	else if (host_arch == "i386" || host_arch == "i486" || host_arch == "i586" || host_arch == "i686" || host_arch == "i386_pentium4" || host_arch == "x86" || str_contains(distrib_arch, "i386") || distrib_arch == "x86")
+		print("i386_pentium4\n");
+	else if (host_arch == "mips")
+		print("mips-musl\n");
+	else if (host_arch == "mipsel" || host_arch == "mipsle")
+		print("mipsel-musl\n");
+	else if (host_arch == "mips64")
+		print("mips64-musl\n");
+	else if (host_arch == "mips64el" || host_arch == "mips64le")
+		print("mips64el-musl\n");
+	else if (host_arch == "riscv64")
+		print("riscv64-musl\n");
+	else
+		exit(1);
+}
+
+function tachyon_core_release_tag() {
+	let candidates = [];
+	for (let release in array_or_empty(read_stdin_json())) {
+		if (type(release) != "object")
+			continue;
+		if (release.draft === true || release.prerelease === true)
+			continue;
+		let tag = as_string(release.tag_name || "");
+		let lowered = lc(tag);
+		if (tag != "" && !str_contains(lowered, "alpha") && !str_contains(lowered, "beta") && !str_contains(lowered, "rc"))
+			push(candidates, tag);
+	}
+	let best = highest_release_tag(candidates);
+	if (best != null)
+		print(best, "\n");
+}
+
+function tachyon_core_asset_is_foreign_platform(name) {
+	let lowered = lc(as_string(name));
+	return str_contains(lowered, "android") ||
+		str_contains(lowered, "darwin") ||
+		str_contains(lowered, "apple") ||
+		str_contains(lowered, "macos") ||
+		str_contains(lowered, "windows") ||
+		str_contains(lowered, "freebsd") ||
+		str_contains(lowered, "-gnu") ||
+		str_contains(lowered, "_gnu") ||
+		str_contains(lowered, "glibc");
+}
+
+function tachyon_core_asset_url(arch_suffix, pkg_ext) {
+	let release = object_or_empty(read_stdin_json());
+
+	arch_suffix = as_string(arch_suffix);
+	if (arch_suffix == "")
+		exit(1);
+
+	pkg_ext = lc(trim(as_string(pkg_ext || "")));
+	let base_arch = replace(arch_suffix, "-musl", "");
+	let exact_prefixes = [
+		"tachyon-core-" + arch_suffix + "-",
+		"tachyon-core-" + base_arch + "-unknown-linux-musl-",
+		"tachyon-core-" + base_arch + "-linux-musl-"
+	];
+	if (arch_suffix == "i386_pentium4") {
+		push(exact_prefixes, "tachyon-core-i686-unknown-linux-musl-");
+		push(exact_prefixes, "tachyon-core-i686-linux-musl-");
+	}
+	let fallback_prefix = "tachyon-core-" + base_arch + "-";
+
+	if (pkg_ext == "apk" || pkg_ext == "ipk") {
+		let dot_ext = "." + pkg_ext;
+		for (let asset in array_or_empty(release.assets)) {
+			if (type(asset) != "object")
+				continue;
+			let name = as_string(asset.name || "");
+			if (!str_endswith(name, dot_ext) || tachyon_core_asset_is_foreign_platform(name))
+				continue;
+			if (!str_startswith(name, "tachyon-core-") && !str_startswith(name, "tachyon-core_"))
+				continue;
+			if (str_contains(name, arch_suffix) ||
+				str_contains(name, base_arch + "-unknown-linux-musl") ||
+				str_contains(name, base_arch + "-linux-musl") ||
+				str_contains(name, "_" + base_arch + ".") ||
+				str_contains(name, "-" + base_arch + "-") ||
+				str_contains(name, "-" + base_arch + ".")) {
+				print(as_string(asset.browser_download_url || ""), "\n");
+				return;
+			}
+		}
+	}
+
+	for (let asset in array_or_empty(release.assets)) {
+		if (type(asset) != "object")
+			continue;
+		let name = as_string(asset.name || "");
+		if (!str_endswith(name, ".tar.gz") || tachyon_core_asset_is_foreign_platform(name))
+			continue;
+		for (let p in exact_prefixes) {
+			if (str_startswith(name, p)) {
+				print(as_string(asset.browser_download_url || ""), "\n");
+				return;
+			}
+		}
+	}
+
+	for (let asset in array_or_empty(release.assets)) {
+		if (type(asset) != "object")
+			continue;
+		let name = as_string(asset.name || "");
+		if (!str_endswith(name, ".tar.gz") || tachyon_core_asset_is_foreign_platform(name))
+			continue;
+		if (str_startswith(name, fallback_prefix)) {
+			print(as_string(asset.browser_download_url || ""), "\n");
+			return;
+		}
+	}
+
+	exit(1);
+}
+
 function text_first_chars(value, max_chars) {
 	value = as_string(value);
 	max_chars = int(max_chars || "0", 10) || 0;
@@ -1196,6 +1382,12 @@ else if (mode == "byedpi-select-asset")
 	byedpi_select_asset(ARGV[1], ARGV[2], ARGV[3]);
 else if (mode == "sing-box-extended-release-tag")
 	sing_box_extended_release_tag();
+else if (mode == "tachyon-core-arch-suffix")
+	tachyon_core_arch_suffix(ARGV[1], ARGV[2]);
+else if (mode == "tachyon-core-asset-url")
+	tachyon_core_asset_url(ARGV[1], ARGV[2]);
+else if (mode == "tachyon-core-release-tag")
+	tachyon_core_release_tag();
 else if (mode == "file-last-nonblank-line")
 	file_last_nonblank_line(ARGV[1], ARGV[2], ARGV[3]);
 else if (mode == "file-flat-snippet")

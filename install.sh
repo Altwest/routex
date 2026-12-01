@@ -4,6 +4,9 @@
 # Installs, updates, migrates (from Trafira), and removes RouteX on OpenWrt (opkg & apk).
 #
 # Options:
+#   --core <engine>   Select routing core engine: sing-box or tachyon-core
+#   --sing-box        Use sing-box as the routing core engine
+#   --tachyon-core    Use tachyon-core (Dushnilin/tachyon-core) as the core engine
 #   --version <tag>   Install a specific release version instead of latest
 #   --no-i18n         Skip installing Russian LuCI translation
 #   --lang <ru|en>    Output language (default: auto from LuCI or ru)
@@ -14,12 +17,15 @@
 #
 # Environment:
 #   ROUTEX_REPO          GitHub repository (default: Altwest/routex)
+#   ROUTEX_CORE          Preselect core engine: sing-box or tachyon-core
 #   ROUTEX_DOWNLOAD_URL  Optional mirror base URL for GitHub releases
+#   TACHYON_CORE_REPO    GitHub repository for tachyon-core (default: Dushnilin/tachyon-core)
 #   NO_COLOR             Disable ANSI colors
 
 set -u
 
 ROUTEX_REPO="${ROUTEX_REPO:-Altwest/routex}"
+TACHYON_CORE_REPO="${TACHYON_CORE_REPO:-Dushnilin/tachyon-core}"
 API_URL="https://api.github.com"
 MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
 LOG="/tmp/routex-install.log"
@@ -32,6 +38,8 @@ CONFLICT_PACKAGES="https-dns-proxy nextdns luci-app-passwall luci-app-passwall2 
 BASE_DEPS="ca-bundle curl ucode ucode-mod-fs ucode-mod-uci kmod-inet-diag kmod-netlink-diag kmod-tun kmod-nft-tproxy coreutils-base64 bind-dig nftables kmod-nft-nat ip-full"
 
 MODE="install"
+CORE_ENGINE="${ROUTEX_CORE:-}"
+CORE_ENGINE_EXPLICIT=0
 TARGET_VERSION=""
 INSTALL_I18N="auto"
 PURGE=0
@@ -116,6 +124,33 @@ pick_language() {
 parse_args() {
 	while [ $# -gt 0 ]; do
 		case "$1" in
+		--core)
+			[ $# -ge 2 ] || fail 2 "$(t 'Option --core requires sing-box or tachyon-core' 'Параметру --core нужно sing-box или tachyon-core')"
+			case "$2" in
+			sing-box | singbox)
+				CORE_ENGINE="sing-box"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			tachyon-core | tachyon)
+				CORE_ENGINE="tachyon-core"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			*)
+				fail 2 "$(t 'Option --core accepts sing-box or tachyon-core' 'Параметр --core принимает sing-box или tachyon-core')"
+				;;
+			esac
+			shift 2
+			;;
+		--sing-box)
+			CORE_ENGINE="sing-box"
+			CORE_ENGINE_EXPLICIT=1
+			shift
+			;;
+		--tachyon-core)
+			CORE_ENGINE="tachyon-core"
+			CORE_ENGINE_EXPLICIT=1
+			shift
+			;;
 		--version)
 			[ $# -ge 2 ] || fail 2 "$(t 'Option --version requires a value' 'Параметру --version нужно значение')"
 			TARGET_VERSION="$2"
@@ -153,6 +188,9 @@ Usage:
   install.sh [options]
 
 Options:
+  --core <engine>    Select core engine: sing-box or tachyon-core
+  --sing-box         Install/use sing-box core
+  --tachyon-core     Install/use tachyon-core (Dushnilin/tachyon-core)
   --version <x.y.z>  Install or update to a specific release tag
   --no-i18n          Do not install luci-i18n-routex-ru
   --lang <ru|en>     Set installer output language
@@ -466,16 +504,288 @@ do_uninstall() {
 	info "$(t 'RouteX has been uninstalled' 'RouteX удалён')"
 }
 
+select_core_engine() {
+	local current_engine="" default_choice="1" answer=""
+
+	if [ -n "$CORE_ENGINE" ]; then
+		case "$CORE_ENGINE" in
+		sing-box | singbox)
+			CORE_ENGINE="sing-box"
+			CORE_ENGINE_EXPLICIT=1
+			;;
+		tachyon-core | tachyon)
+			CORE_ENGINE="tachyon-core"
+			CORE_ENGINE_EXPLICIT=1
+			;;
+		*)
+			fail 2 "$(t 'Invalid core engine: %s (expected sing-box or tachyon-core)' 'Недопустимое ядро: %s (ожидается sing-box или tachyon-core)' "$CORE_ENGINE")"
+			;;
+		esac
+		return 0
+	fi
+
+	current_engine=$(uci -q get routex.settings.core_engine 2>/dev/null || true)
+	if [ -z "$current_engine" ] && [ -f /etc/routex/sing-box-variant ]; then
+		if [ "$(cat /etc/routex/sing-box-variant 2>/dev/null || true)" = "tachyon-core" ]; then
+			current_engine="tachyon-core"
+		else
+			current_engine="sing-box"
+		fi
+	fi
+	[ -n "$current_engine" ] || current_engine="sing-box"
+	if [ "$current_engine" = "tachyon-core" ]; then
+		default_choice="2"
+	fi
+
+	if [ -t 0 ] && [ -t 1 ]; then
+		printf '%s%s%s\n' "$C_BOLD" "$(t 'Select routing core engine:' 'Выберите ядро маршрутизации:')" "$C_OFF"
+		printf '  1) sing-box (%s)\n' "$(t 'standard OpenWrt core' 'стандартное ядро OpenWrt')"
+		printf '  2) tachyon-core (%s)\n' "$(t 'Dushnilin/tachyon-core: XHTTP, Tailscale' 'Dushnilin/tachyon-core: XHTTP и Tailscale')"
+		printf '%s [%s]: ' "$(t 'Your choice' 'Ваш выбор')" "$default_choice"
+		if read -r answer; then
+			case "${answer:-$default_choice}" in
+			2 | tachyon | tachyon-core)
+				CORE_ENGINE="tachyon-core"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			1 | sing-box | singbox | '')
+				CORE_ENGINE="sing-box"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			*)
+				warn "$(t 'Unknown choice, using %s' 'Неверный выбор, используется %s' "$current_engine")"
+				CORE_ENGINE="$current_engine"
+				;;
+			esac
+		else
+			CORE_ENGINE="$current_engine"
+		fi
+	elif [ -r /dev/tty ] && [ -t 1 ]; then
+		printf '%s%s%s\n' "$C_BOLD" "$(t 'Select routing core engine:' 'Выберите ядро маршрутизации:')" "$C_OFF"
+		printf '  1) sing-box (%s)\n' "$(t 'standard OpenWrt core' 'стандартное ядро OpenWrt')"
+		printf '  2) tachyon-core (%s)\n' "$(t 'Dushnilin/tachyon-core: XHTTP, Tailscale' 'Dushnilin/tachyon-core: XHTTP и Tailscale')"
+		printf '%s [%s]: ' "$(t 'Your choice' 'Ваш выбор')" "$default_choice"
+		if read -r answer </dev/tty; then
+			case "${answer:-$default_choice}" in
+			2 | tachyon | tachyon-core)
+				CORE_ENGINE="tachyon-core"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			1 | sing-box | singbox | '')
+				CORE_ENGINE="sing-box"
+				CORE_ENGINE_EXPLICIT=1
+				;;
+			*)
+				warn "$(t 'Unknown choice, using %s' 'Неверный выбор, используется %s' "$current_engine")"
+				CORE_ENGINE="$current_engine"
+				;;
+			esac
+		else
+			CORE_ENGINE="$current_engine"
+		fi
+	else
+		CORE_ENGINE="$current_engine"
+	fi
+}
+
+install_tachyon_core_binary() {
+	local releases_json="$WORK/tachyon-core-releases.json"
+	local release_json="$WORK/tachyon-core-release.json"
+	local updater="/usr/lib/routex/components/updater.uc"
+	local arch distrib_arch arch_suffix tag url file name
+	local current_ver="" new_ver="" tmp_extract="" bin_found=""
+
+	step core "$(t 'Installing Tachyon Core (Dushnilin/tachyon-core)' 'Установка Tachyon Core (Dushnilin/tachyon-core)')"
+
+	[ -f "$updater" ] || {
+		warn "$(t 'RouteX updater library not found; cannot install tachyon-core automatically' 'Библиотека RouteX updater не найдена; автоматическая установка tachyon-core невозможна')"
+		return 1
+	}
+
+	arch=$(uname -m)
+	distrib_arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1)
+	arch_suffix=$(ucode -L /usr/lib/routex "$updater" tachyon-core-arch-suffix "$arch" "$distrib_arch" 2>/dev/null || true)
+	if [ -z "$arch_suffix" ]; then
+		warn "$(t 'Unsupported architecture for tachyon-core: %s (%s)' 'Неподдерживаемая архитектура для tachyon-core: %s (%s)' "$arch" "$distrib_arch")"
+		return 1
+	fi
+
+	if download_retry "$API_URL/repos/$TACHYON_CORE_REPO/releases?per_page=10" "$releases_json"; then
+		tag=$(ucode -L /usr/lib/routex "$updater" tachyon-core-release-tag <"$releases_json" 2>/dev/null || true)
+	fi
+	if [ -z "$tag" ] && command -v curl >/dev/null 2>&1; then
+		local eff_url=""
+		eff_url=$(curl --connect-timeout 5 -m 15 -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$TACHYON_CORE_REPO/releases/latest" 2>/dev/null || true)
+		case "$eff_url" in
+		*/releases/tag/*) tag=${eff_url##*/releases/tag/} ;;
+		esac
+	fi
+	[ -n "$tag" ] || {
+		warn "$(t 'Could not find a stable Tachyon Core release' 'Не найден стабильный релиз Tachyon Core')"
+		return 1
+	}
+
+	if command -v tachyon-core >/dev/null 2>&1; then
+		current_ver=$(tachyon-core version 2>/dev/null | head -n 1 | awk '{print $NF}')
+	fi
+
+	if [ -n "$current_ver" ] && [ "$current_ver" = "${tag#v}" ]; then
+		info "$(t 'Tachyon Core %s is already installed' 'Tachyon Core %s уже установлен' "$current_ver")"
+	else
+		if [ -s "$releases_json" ]; then
+			ucode -L /usr/lib/routex "$updater" release-by-tag "$tag" <"$releases_json" >"$release_json" 2>/dev/null || true
+			url=$(ucode -L /usr/lib/routex "$updater" tachyon-core-asset-url "$arch_suffix" "$EXT" <"$release_json" 2>/dev/null || true)
+		fi
+		if [ -z "$url" ]; then
+			local base_arch=${arch_suffix%-musl}
+			url="https://github.com/$TACHYON_CORE_REPO/releases/download/$tag/tachyon-core-$base_arch-$tag.$EXT"
+		fi
+
+		name=${url##*/}
+		file="$WORK/$name"
+		download_retry "$url" "$file" || {
+			warn "$(t 'Failed to download %s' 'Не удалось скачать %s' "$name")"
+			return 1
+		}
+
+		mkdir -p /etc/routex
+		[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+
+		if command -v sing-box >/dev/null 2>&1 || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ]; then
+			local sb_pkg
+			for sb_pkg in sing-box-extended sing-box-tiny sing-box; do
+				if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
+					pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
+				fi
+			done
+			rm -f /usr/bin/sing-box /usr/lib/libcronet.so
+		fi
+
+		case "$name" in
+		*.tar.gz)
+			tmp_extract="$WORK/tachyon-extract"
+			rm -rf "$tmp_extract"
+			mkdir -p "$tmp_extract"
+			tar -xzf "$file" -C "$tmp_extract" >>"$LOG" 2>&1 || {
+				warn "$(t 'Failed to extract %s' 'Не удалось распаковать %s' "$name")"
+				return 1
+			}
+			bin_found=$(find "$tmp_extract" -type f -name 'tachyon-core' 2>/dev/null | head -n 1)
+			[ -n "$bin_found" ] || {
+				warn "$(t 'tachyon-core binary not found in archive' 'Бинарный файл tachyon-core не найден в архиве')"
+				return 1
+			}
+			cp "$bin_found" /usr/bin/tachyon-core && chmod 0755 /usr/bin/tachyon-core || {
+				warn "$(t 'Failed to install /usr/bin/tachyon-core' 'Не удалось установить /usr/bin/tachyon-core')"
+				return 1
+			}
+			;;
+		*)
+			pkg_install_files "$file" || {
+				warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$name")"
+				return 1
+			}
+			;;
+		esac
+	fi
+
+	if [ -x /etc/init.d/tachyon-core ]; then
+		/etc/init.d/tachyon-core stop >>"$LOG" 2>&1 || true
+		/etc/init.d/tachyon-core disable >>"$LOG" 2>&1 || true
+	fi
+
+	new_ver=$(tachyon-core version 2>/dev/null | head -n 1 | awk '{print $NF}')
+	[ -n "$new_ver" ] || new_ver="${tag#v}"
+
+	mkdir -p /etc/routex
+	[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+
+	printf 'tachyon-core\n' >/etc/routex/sing-box-variant
+	printf '%s\n' "$new_ver" >/etc/routex/sing-box-version
+	if uci -q get routex.settings >/dev/null 2>&1; then
+		uci set routex.settings.core_engine='tachyon-core'
+		uci commit routex
+	fi
+	if [ -f /usr/lib/routex/singbox/runtime.uc ]; then
+		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc configure-service >>"$LOG" 2>&1 || true
+		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc prepare-service-disabled >>"$LOG" 2>&1 || true
+	fi
+	rm -f /tmp/routex.latest-version.cache /tmp/routex/system-info.json /var/run/routex/system-info.json /var/run/routex/ui-state/* /tmp/run/routex/ui-state/* /tmp/routex-bytecode/* 2>/dev/null || true
+	info "$(t 'Tachyon Core %s configured as active engine' 'Tachyon Core %s выбран активным ядром' "$new_ver")"
+	return 0
+}
+
+install_sing_box_core_package() {
+	local prev_marker="" sb_ver=""
+
+	[ -f /etc/routex/sing-box-variant ] && prev_marker=$(cat /etc/routex/sing-box-variant 2>/dev/null || true)
+	[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+
+	if [ "$prev_marker" = "tachyon-core" ] || command -v tachyon-core >/dev/null 2>&1; then
+		if [ -x /etc/init.d/tachyon-core ]; then
+			/etc/init.d/tachyon-core stop >>"$LOG" 2>&1 || true
+			/etc/init.d/tachyon-core disable >>"$LOG" 2>&1 || true
+		fi
+		if [ -n "$(pkg_installed_version tachyon-core)" ]; then
+			pkg_remove tachyon-core >>"$LOG" 2>&1 || true
+		fi
+		rm -f /usr/bin/tachyon-core /etc/init.d/tachyon-core /etc/config/tachyon-core
+		rm -rf /etc/tachyon-core
+	fi
+
+	if ! command -v sing-box >/dev/null 2>&1; then
+		step core "$(t 'Installing sing-box core package' 'Установка ядра sing-box')"
+		pkg_install_repo sing-box || warn "$(t 'Failed to install sing-box package; install it in LuCI -> Components' 'Не удалось установить пакет sing-box; установите его в LuCI -> Компоненты')"
+	fi
+
+	if [ "$prev_marker" = "tachyon-core" ] || [ ! -f /etc/routex/sing-box-variant ]; then
+		mkdir -p /etc/routex
+		if pkg_installed_version "sing-box-tiny" | grep -q .; then
+			printf 'tiny\n' >/etc/routex/sing-box-variant
+		elif pkg_installed_version "sing-box-extended" | grep -q .; then
+			printf 'extended\n' >/etc/routex/sing-box-variant
+		else
+			printf 'stable\n' >/etc/routex/sing-box-variant
+		fi
+		if command -v sing-box >/dev/null 2>&1; then
+			sb_ver=$(sing-box version 2>/dev/null | head -n 1 | awk '{print $NF}')
+			[ -n "$sb_ver" ] && printf '%s\n' "$sb_ver" >/etc/routex/sing-box-version
+		fi
+	fi
+
+	if uci -q get routex.settings >/dev/null 2>&1; then
+		uci set routex.settings.core_engine='sing-box'
+		uci commit routex
+	fi
+	if [ "$prev_marker" = "tachyon-core" ] && [ -f /usr/lib/routex/singbox/runtime.uc ]; then
+		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc configure-service >>"$LOG" 2>&1 || true
+		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc prepare-service-disabled >>"$LOG" 2>&1 || true
+	fi
+	rm -f /tmp/routex.latest-version.cache /tmp/routex/system-info.json /var/run/routex/system-info.json /var/run/routex/ui-state/* /tmp/run/routex/ui-state/* /tmp/routex-bytecode/* 2>/dev/null || true
+}
+
+apply_selected_core_engine() {
+	if [ "$CORE_ENGINE" = "tachyon-core" ]; then
+		install_tachyon_core_binary || warn "$(t 'You can finish installing Tachyon Core in LuCI -> Services -> RouteX -> Components' 'Вы можете завершить установку Tachyon Core в LuCI -> Сервисы -> RouteX -> Компоненты')"
+	else
+		install_sing_box_core_package
+	fi
+}
+
 do_install_or_update() {
 	local old_ver need_i18n=0 was_running=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
 
 	old_ver=$(pkg_installed_version "routex")
 	check_conflicts
+	select_core_engine
 	resolve_release
 
 	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$(pkg_installed_version "luci-app-routex")" ]; then
 		info "$(t 'RouteX %s is already installed and up to date' 'RouteX %s уже установлен и актуален' "$VERSION")"
+		if [ "$CORE_ENGINE_EXPLICIT" = 1 ]; then
+			apply_selected_core_engine
+		fi
 		return 0
 	fi
 
@@ -552,13 +862,15 @@ do_install_or_update() {
 	fi
 	killall -HUP rpcd >>"$LOG" 2>&1 || true
 
+	apply_selected_core_engine
+
 	if [ "$was_running" = 1 ] && [ -x /etc/init.d/routex ]; then
 		/etc/init.d/routex restart >>"$LOG" 2>&1 || true
 	fi
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"
-	if ! command -v sing-box >/dev/null 2>&1; then
-		warn "$(t 'sing-box is not installed yet: install it in LuCI -> Services -> RouteX -> Components' 'Ядро sing-box ещё не установлено: установите его в LuCI -> Сервисы -> RouteX -> Компоненты')"
+	if ! command -v sing-box >/dev/null 2>&1 && ! command -v tachyon-core >/dev/null 2>&1; then
+		warn "$(t 'Core is not installed yet: install sing-box or tachyon-core in LuCI -> Services -> RouteX -> Components' 'Ядро ещё не установлено: установите sing-box или tachyon-core в LuCI -> Сервисы -> RouteX -> Компоненты')"
 	fi
 }
 

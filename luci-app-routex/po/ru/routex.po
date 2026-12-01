@@ -3675,4 +3675,40 @@ msgstr "sing-box outbound для Zapret2 настроен"
 
 msgid "Zapret2 sing-box outbound is not configured"
 msgstr "sing-box outbound для Zapret2 не настроен"
+msgid "Active routing core binary. You can install or switch cores in Services -> RouteX -> Components"
+msgstr "Активное ядро маршрутизации. Установить или переключить ядро можно в Сервисы -> RouteX -> Компоненты"
 
+msgid "Core Engine"
+msgstr "Ядро маршрутизации"
+
+msgid "Tachyon Core"
+msgstr "Tachyon Core"
+
+msgid "Tachyon Core installed"
+msgstr "Tachyon Core установлен"
+
+msgid "Tachyon Core version is compatible"
+msgstr "Версия Tachyon Core совместима"
+msgid "Core versions"
+msgstr "Версии ядра"
+
+msgid "Select or enter path for routing core cache file. Change this ONLY if you know what you are doing"
+msgstr "Выберите или введите путь для файла кэша ядра маршрутизации. Меняйте это ТОЛЬКО если понимаете, что делаете"
+
+msgid "Select path for routing core config file. Change this ONLY if you know what you are doing"
+msgstr "Выберите путь для конфигурационного файла ядра маршрутизации. Меняйте это ТОЛЬКО если понимаете, что делаете"
+
+msgid "Show tachyon-core config"
+msgstr "Показать конфигурацию tachyon-core"
+
+msgid "Tachyon Core autostart disabled"
+msgstr "Автозапуск Tachyon Core отключён"
+
+msgid "Tachyon Core listening ports"
+msgstr "Порты Tachyon Core прослушиваются"
+
+msgid "Tachyon Core process running"
+msgstr "Процесс Tachyon Core запущен"
+
+msgid "Tachyon Core service exist"
+msgstr "Сервис Tachyon Core существует"

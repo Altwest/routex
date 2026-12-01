@@ -919,8 +919,23 @@ function component_action_running_for(component) {
 	return false;
 }
 
+function tachyon_core_active() {
+	if (!file_executable("/usr/bin/tachyon-core"))
+		return false;
+	let engine = trim(as_string(uci_core.get("routex.settings.core_engine")));
+	if (engine == "tachyon-core")
+		return true;
+	if (engine != "" && engine != "tachyon-core")
+		return marker_is("tachyon-core");
+	return marker_is("tachyon-core") || !file_executable(SING_BOX_BIN_PATH);
+}
+
+function active_core_bin_path() {
+	return tachyon_core_active() ? "/usr/bin/tachyon-core" : SING_BOX_BIN_PATH;
+}
+
 function sing_box_signature() {
-	let stat = fs.stat(SING_BOX_BIN_PATH);
+	let stat = fs.stat(active_core_bin_path());
 	if (stat == null)
 		return "";
 
@@ -991,7 +1006,8 @@ function bounded_command_output_from_args(args, timeout_seconds) {
 }
 
 function sing_box_version_info() {
-	if (!file_executable(SING_BOX_BIN_PATH))
+	let bin_path = active_core_bin_path();
+	if (!file_executable(bin_path))
 		return null;
 
 	let signature = sing_box_signature();
@@ -1014,7 +1030,7 @@ function sing_box_version_info() {
 		return cached.info;
 	}
 
-	let output = bounded_command_output_from_args([ SING_BOX_BIN_PATH, "version" ], SING_BOX_VERSION_PROBE_TIMEOUT_SECONDS);
+	let output = bounded_command_output_from_args([ bin_path, "version" ], SING_BOX_VERSION_PROBE_TIMEOUT_SECONDS);
 	let info = sing_box_version_info_from_output(output);
 	write_state_file(SING_BOX_VERSION_CACHE_FILE, {
 		signature,
@@ -1043,6 +1059,7 @@ function capability_flags() {
 		sing_box_extended: 0,
 		sing_box_tiny: 0,
 		sing_box_compressed: 0,
+		sing_box_tachyon_core: 0,
 		sing_box_tailscale: 0,
 		zapret_installed: file_executable(ZAPRET_PROVIDER_NFQWS_BIN) ? 1 : 0,
 		zapret2_installed: file_executable(ZAPRET2_PROVIDER_NFQWS2_BIN) ? 1 : 0,
@@ -1050,7 +1067,11 @@ function capability_flags() {
 		server_inbounds_enabled_count: 0
 	};
 
-	if (file_executable(SING_BOX_BIN_PATH)) {
+	if (tachyon_core_active()) {
+		result.sing_box_tachyon_core = 1;
+		result.sing_box_tailscale = 1;
+	}
+	else if (file_executable(SING_BOX_BIN_PATH)) {
 		if (marker_is("extended-compressed")) {
 			result.sing_box_extended = 1;
 			result.sing_box_compressed = 1;

@@ -966,6 +966,14 @@ function sing_box_marker_is(expected) {
 	return module_success(SINGBOX_RUNTIME_UC, [ "marker-is", expected ]);
 }
 
+function sing_box_variant() {
+	return replace(module_output(SINGBOX_RUNTIME_UC, [ "variant" ]), /[\r\n]+$/g, "");
+}
+
+function tachyon_core_active() {
+	return sing_box_variant() == "tachyon-core";
+}
+
 function sing_box_component_action_running() {
 	return module_success(SERVICE_UI_UC, [ "component-action-running-for", "sing_box" ]);
 }
@@ -983,7 +991,14 @@ function sing_box_tiny_package_installed() {
 function sing_box_capability_flags(sing_box_version, sing_box_version_output) {
 	let extended = 0;
 	let tiny = 0;
+	let tachyon_core = 0;
 	let tailscale = 0;
+
+	if (tachyon_core_active()) {
+		tachyon_core = 1;
+		tailscale = 1;
+		return { extended, tiny, tachyon_core, tailscale };
+	}
 
 	if (sing_box_marker_is("extended") ||
 		sing_box_marker_is("extended-compressed") ||
@@ -1002,7 +1017,7 @@ function sing_box_capability_flags(sing_box_version, sing_box_version_output) {
 	else if (tiny == 0 && sing_box_component_action_running())
 		tailscale = 1;
 
-	return { extended, tiny, tailscale };
+	return { extended, tiny, tachyon_core, tailscale };
 }
 
 function provider_installed(runtime_uc) {
@@ -1037,9 +1052,11 @@ function build_system_info() {
 	let luci_app_version = get_luci_app_version();
 	let sing_box_version = "";
 	let sing_box_version_output = "";
+	let is_tachyon = tachyon_core_active();
+	let active_bin = is_tachyon ? "tachyon-core" : "sing-box";
 
-	if (command_exists("sing-box")) {
-		if (sing_box_live_probe_disabled()) {
+	if (command_exists(active_bin)) {
+		if (!is_tachyon && sing_box_live_probe_disabled()) {
 			sing_box_version = replace(module_output(SINGBOX_RUNTIME_UC, [ "read-version-state" ]), /[\r\n]+$/g, "");
 			sing_box_version_output = "";
 		}
@@ -1074,6 +1091,7 @@ function build_system_info() {
 		sing_box_extended: flags.extended,
 		sing_box_tiny: flags.tiny,
 		sing_box_compressed,
+		sing_box_tachyon_core: flags.tachyon_core,
 		sing_box_tailscale: flags.tailscale,
 		zapret_version,
 		zapret_installed,
@@ -1100,10 +1118,12 @@ function get_system_info() {
 }
 
 function get_server_capabilities() {
-	if (!file_executable(SING_BOX_BIN_PATH)) {
+	let is_tachyon = tachyon_core_active();
+	if (!is_tachyon && !file_executable(SING_BOX_BIN_PATH)) {
 		write_json({
 			sing_box_extended: 0,
 			sing_box_tiny: 0,
+			sing_box_tachyon_core: 0,
 			sing_box_tailscale: 0
 		});
 		return 0;
@@ -1111,7 +1131,7 @@ function get_server_capabilities() {
 
 	let sing_box_version_output = "";
 	let sing_box_version = "";
-	if (sing_box_live_probe_disabled())
+	if (!is_tachyon && sing_box_live_probe_disabled())
 		sing_box_version = replace(module_output(SINGBOX_RUNTIME_UC, [ "read-version-state" ]), /[\r\n]+$/g, "");
 	else {
 		sing_box_version_output = module_output(SINGBOX_RUNTIME_UC, [ "version-output" ]);
@@ -1121,6 +1141,7 @@ function get_server_capabilities() {
 	write_json({
 		sing_box_extended: flags.extended,
 		sing_box_tiny: flags.tiny,
+		sing_box_tachyon_core: flags.tachyon_core,
 		sing_box_tailscale: flags.tailscale
 	});
 	return 0;
@@ -1133,7 +1154,9 @@ function neutralize_zapret_defaults() {
 
 function sing_box_process_is_running() {
 	return command_success_from_args([ "pgrep", "-x", "sing-box" ]) ||
-		command_success_from_args([ "pgrep", "-f", "^/usr/bin/sing-box[[:space:]]" ]);
+		command_success_from_args([ "pgrep", "-f", "^/usr/bin/sing-box[[:space:]]" ]) ||
+		command_success_from_args([ "pgrep", "-x", "tachyon-core" ]) ||
+		command_success_from_args([ "pgrep", "-f", "^/usr/bin/tachyon-core[[:space:]]" ]);
 }
 
 function service_status_label(running, enabled) {
@@ -1488,15 +1511,20 @@ function check_sing_box() {
 	let sing_box_installed = 0;
 	let sing_box_version_ok = 0;
 	let sing_box_extended = 0;
+	let is_tachyon = tachyon_core_active();
+	let active_bin = is_tachyon ? "tachyon-core" : "sing-box";
 	let sing_box_service_exist = 0;
 	let sing_box_autostart_disabled = 0;
 	let sing_box_process_running = 0;
 	let sing_box_ports_listening = 0;
 
-	if (command_exists("sing-box")) {
+	if (command_exists(active_bin)) {
 		sing_box_installed = 1;
 		let version = strip_leading_v(replace(module_output(SINGBOX_RUNTIME_UC, [ "version" ]), /[\r\n]+$/g, ""));
-		if (version != "") {
+		if (is_tachyon) {
+			sing_box_version_ok = version != "" ? 1 : 0;
+		}
+		else if (version != "") {
 			if (sing_box_marker_is("extended-compressed") || module_success(SINGBOX_RUNTIME_UC, [ "is-extended", version ]))
 				sing_box_extended = 1;
 			if (module_success(HELPERS_UC, [ "version-at-least", version, "1.12.4" ]))
@@ -1522,6 +1550,7 @@ function check_sing_box() {
 		sing_box_installed,
 		sing_box_version_ok,
 		sing_box_extended,
+		sing_box_tachyon_core: is_tachyon ? 1 : 0,
 		sing_box_service_exist,
 		sing_box_autostart_disabled,
 		sing_box_process_running,

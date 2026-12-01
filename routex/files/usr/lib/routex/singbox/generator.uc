@@ -57,7 +57,11 @@ let url_query_params = runtime_url.query_params;
 const CONFIG_NAME = "routex";
 
 function sing_box_uses_legacy_independent_cache(value) {
-	let matched = match(as_string(value), /^([0-9]+)[.]([0-9]+)/);
+	let raw = as_string(value);
+	if (index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core")
+		return false;
+
+	let matched = match(raw, /^([0-9]+)[.]([0-9]+)/);
 	if (matched == null)
 		return true;
 

@@ -610,20 +610,32 @@ function command_first_nonempty_line(command) {
 	return "";
 }
 
+function server_core_bin() {
+	let variant = trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || ""));
+	if (variant == "tachyon-core")
+		return "tachyon-core";
+	let engine = trim(output("uci -q get routex.settings.core_engine 2>/dev/null"));
+	if (engine == "tachyon-core" && run("command -v tachyon-core >/dev/null 2>&1"))
+		return "tachyon-core";
+	if (engine == "" && !run("command -v sing-box >/dev/null 2>&1") && run("command -v tachyon-core >/dev/null 2>&1"))
+		return "tachyon-core";
+	return "sing-box";
+}
+
 function server_generate_uuid() {
-	return command_first_nonempty_line("sing-box generate uuid 2>/dev/null");
+	return command_first_nonempty_line(server_core_bin() + " generate uuid 2>/dev/null");
 }
 
 function server_generate_password() {
-	return replace(output("sing-box generate rand --base64 18 2>/dev/null"), /\n/g, "");
+	return replace(output(server_core_bin() + " generate rand --base64 18 2>/dev/null"), /\n/g, "");
 }
 
 function server_generate_short_id() {
-	return replace(output("sing-box generate rand --hex 4 2>/dev/null"), /\n/g, "");
+	return replace(output(server_core_bin() + " generate rand --hex 4 2>/dev/null"), /\n/g, "");
 }
 
 function server_generate_mtproto_secret() {
-	let random_hex = replace(output("sing-box generate rand --hex 16 2>/dev/null"), /\n/g, "");
+	let random_hex = replace(output(server_core_bin() + " generate rand --hex 16 2>/dev/null"), /\n/g, "");
 	if (random_hex == "")
 		random_hex = replace(output("head -c 16 /dev/urandom | hexdump -ve '1/1 \"%02x\"' 2>/dev/null"), /\n/g, "");
 	if (random_hex == "00000000000000000000000000000000")
@@ -661,7 +673,7 @@ function print_effective_security(section, protocol) {
 }
 
 function generate_reality_keypair_values() {
-	let data = output("sing-box generate reality-keypair 2>/dev/null");
+	let data = output(server_core_bin() + " generate reality-keypair 2>/dev/null");
 	let private_key = first_key_value_line_value(data, "PrivateKey");
 	let public_key = first_key_value_line_value(data, "PublicKey");
 
@@ -695,7 +707,7 @@ function write_tls_keypair_data(data, key_path, certificate_path) {
 }
 
 function server_generate_tls_keypair_files(server_name, certificate_path, key_path) {
-	let data = output("sing-box generate tls-keypair " + shell_quote(server_name) + " 2>/dev/null");
+	let data = output(server_core_bin() + " generate tls-keypair " + shell_quote(server_name) + " 2>/dev/null");
 	if (data == "")
 		return false;
 

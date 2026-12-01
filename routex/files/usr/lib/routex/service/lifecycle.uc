@@ -1443,8 +1443,10 @@ function uninstall() {
 
 	if (module_success(SINGBOX_UC, [ "managed-service-installed" ])) {
 		module_success(SINGBOX_UC, [ "remove-managed-service-script" ]);
-		remove_file("/usr/bin/sing-box");
-		remove_file("/usr/lib/libcronet.so");
+		if (!module_success(SINGBOX_UC, [ "marker-is", "tachyon-core" ])) {
+			remove_file("/usr/bin/sing-box");
+			remove_file("/usr/lib/libcronet.so");
+		}
 	}
 
 	command_success_from_args([ "rm", "-rf", "/usr/lib/routex" ]);

@@ -1859,6 +1859,23 @@ function sing_box_extended_marker_set(ctx) {
 	return sing_box_variant_marker(ctx, "extended");
 }
 
+function tachyon_core_active(ctx) {
+	if (!command_exists("tachyon-core"))
+		return false;
+
+	let engine = trim(as_string(uci_core().get("routex.settings.core_engine")));
+	if (engine == "tachyon-core")
+		return true;
+	if (engine != "" && engine != "tachyon-core")
+		return sing_box_variant_marker(ctx, "tachyon-core");
+
+	return sing_box_variant_marker(ctx, "tachyon-core") || !command_exists("sing-box");
+}
+
+function core_binary(ctx) {
+	return tachyon_core_active(ctx) ? "tachyon-core" : "sing-box";
+}
+
 function sing_box_version_state(ctx) {
 	let path = as_string(ctx.sing_box_version_state_file);
 	if (path == "")
@@ -1873,6 +1890,11 @@ function sing_box_version_state(ctx) {
 }
 
 function get_sing_box_version(ctx) {
+	if (tachyon_core_active(ctx)) {
+		let detected = first_line_last_field(command_output_from_args([ "tachyon-core", "version" ]));
+		return detected != "" ? detected : sing_box_version_state(ctx);
+	}
+
 	if (!command_exists("sing-box"))
 		return "";
 
@@ -1887,6 +1909,9 @@ function sing_box_version_is_extended(version) {
 }
 
 function sing_box_is_extended(ctx, version) {
+	if (tachyon_core_active(ctx) && as_string(version) == "")
+		return false;
+
 	if (as_string(version) == "" && command_exists("sing-box") &&
 		(sing_box_compressed_marker_set(ctx) || sing_box_extended_marker_set(ctx)))
 		return true;
@@ -1907,6 +1932,9 @@ function sing_box_output_has_build_tag(output, tag) {
 }
 
 function sing_box_supports_tailscale(ctx, version, version_output) {
+	if (tachyon_core_active(ctx))
+		return true;
+
 	if (command_exists("sing-box") && sing_box_compressed_marker_set(ctx))
 		return true;
 
@@ -1919,17 +1947,21 @@ function sing_box_supports_tailscale(ctx, version, version_output) {
 	return sing_box_output_has_build_tag(version_output, "with_tailscale");
 }
 
-function managed_sing_box_service_script(marker) {
+function managed_sing_box_service_script(marker, ctx) {
 	marker = as_string(marker);
 	if (marker == "")
 		marker = "RouteX managed sing-box service for binary variants";
+
+	let is_tachyon = ctx != null && tachyon_core_active(ctx);
+	let prog = is_tachyon ? "/usr/bin/tachyon-core" : "/usr/bin/sing-box";
+	let env_line = is_tachyon ? "    procd_set_param env TACHYON_RULESET_SOFT_START=\"1\"\n" : "";
 
 	return "#!/bin/sh /etc/rc.common\n" +
 		"# " + marker + "\n" +
 		"\n" +
 		"USE_PROCD=1\n" +
 		"START=99\n" +
-		"PROG=\"/usr/bin/sing-box\"\n" +
+		"PROG=\"" + prog + "\"\n" +
 		"\n" +
 		"start_service() {\n" +
 		"    config_load \"sing-box\"\n" +
@@ -1942,13 +1974,16 @@ function managed_sing_box_service_script(marker) {
 		"    config_get config_file \"main\" \"conffile\" \"/etc/sing-box/config.json\"\n" +
 		"    config_get working_directory \"main\" \"workdir\" \"/usr/share/sing-box\"\n" +
 		"    config_get_bool log_stderr \"main\" \"log_stderr\" \"1\"\n" +
+		"    [ -d \"$working_directory\" ] || mkdir -p \"$working_directory\"\n" +
 		"\n" +
 		"    procd_open_instance\n" +
 		"    procd_set_param command \"$PROG\" run -c \"$config_file\" -D \"$working_directory\"\n" +
+		env_line +
 		"    procd_set_param file \"$config_file\"\n" +
 		"    procd_set_param stderr \"$log_stderr\"\n" +
 		"    procd_set_param limits core=\"unlimited\"\n" +
 		"    procd_set_param limits nofile=\"1000000 1000000\"\n" +
+		"    procd_set_param term_timeout 30\n" +
 		"    procd_set_param respawn\n" +
 		"    procd_close_instance\n" +
 		"}\n" +
@@ -1962,7 +1997,7 @@ function install_managed_sing_box_service_script(ctx) {
 	let stamp = clock();
 	let tmp_file = sprintf("/etc/init.d/sing-box.routex.%d.%d", stamp[0], stamp[1]);
 
-	if (!fs.writefile(tmp_file, managed_sing_box_service_script(ctx.sing_box_managed_service_marker)))
+	if (!fs.writefile(tmp_file, managed_sing_box_service_script(ctx.sing_box_managed_service_marker, ctx)))
 		return false;
 
 	if (!run_args([ "chmod", "0755", tmp_file ]) || !run_args([ "mv", "-f", tmp_file, "/etc/init.d/sing-box" ])) {
@@ -1978,7 +2013,9 @@ function service_exists(service) {
 }
 
 function validate_extended_server_features(ctx, sing_box_version, sing_box_version_output) {
-	if (sing_box_is_extended(ctx, sing_box_version))
+	let is_extended = sing_box_is_extended(ctx, sing_box_version);
+	let is_tachyon = tachyon_core_active(ctx);
+	if (is_extended)
 		return;
 
 	for (let section in sections_by_type("server")) {
@@ -1995,7 +2032,7 @@ function validate_extended_server_features(ctx, sing_box_version, sing_box_versi
 		if (protocol == "tailscale" && !sing_box_supports_tailscale(ctx, sing_box_version, sing_box_version_output))
 			fail_requirement("Server '" + name + "' uses Tailscale, but the installed sing-box binary was built without Tailscale support. Install full sing-box or sing-box-extended, or disable this server. Aborted.", "fatal");
 
-		if (transport == "xhttp")
+		if (transport == "xhttp" && !is_tachyon)
 			fail_requirement("Server '" + name + "' uses XHTTP transport, but sing-box-extended is not installed. Install sing-box-extended or change the transport. Aborted.", "fatal");
 	}
 }
@@ -2100,11 +2137,19 @@ function check_runtime_requirements() {
 	log_message("Checking required packages and runtime settings", "info");
 
 	let ctx = context_from_runtime();
-	let sing_box_version_output = command_exists("sing-box") ? command_output_from_args([ "sing-box", "version" ]) : "";
-	let sing_box_version = sing_box_compressed_marker_set(ctx) ? sing_box_version_state(ctx) : first_line_last_field(sing_box_version_output);
+	let is_tachyon = tachyon_core_active(ctx);
+	let bin = core_binary(ctx);
+	let sing_box_version_output = command_exists(bin) ? command_output_from_args([ bin, "version" ]) : "";
+	let sing_box_version = is_tachyon ?
+		(first_line_last_field(sing_box_version_output) || sing_box_version_state(ctx)) :
+		(sing_box_compressed_marker_set(ctx) ? sing_box_version_state(ctx) : first_line_last_field(sing_box_version_output));
 	let coreutils_base64_version = first_line_field_from_text(command_output("base64 --version 2>/dev/null"), 4);
 
-	if (sing_box_version == "") {
+	if (is_tachyon) {
+		if (!command_exists("tachyon-core"))
+			fail_requirement("Package 'tachyon-core' is not installed. Aborted.", "error");
+	}
+	else if (sing_box_version == "") {
 		if (!command_exists("sing-box") || !sing_box_compressed_marker_set(ctx))
 			fail_requirement("Package 'sing-box' is not installed. Aborted.", "error");
 	}
@@ -2112,11 +2157,11 @@ function check_runtime_requirements() {
 		fail_requirement("Package 'sing-box' version (" + sing_box_version + ") is lower than the required minimum (" + ctx.sing_box_required_version + "). Update sing-box: opkg update && opkg remove sing-box && opkg install sing-box. Aborted.", "error");
 	}
 
-	if (!service_exists("sing-box") && sing_box_compressed_marker_set(ctx))
+	if (is_tachyon || (!service_exists("sing-box") && sing_box_compressed_marker_set(ctx)))
 		install_managed_sing_box_service_script(ctx);
 
 	if (!service_exists("sing-box"))
-		fail_requirement("Service 'sing-box' is missing. Install a sing-box package or reinstall the compressed sing-box-extended binary variant. Aborted.", "error");
+		fail_requirement("Service 'sing-box' is missing. Install a sing-box package, tachyon-core, or reinstall the compressed sing-box-extended binary variant. Aborted.", "error");
 
 	validate_extended_server_features(ctx, sing_box_version, sing_box_version_output);
 

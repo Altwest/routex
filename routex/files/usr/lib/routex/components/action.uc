@@ -155,7 +155,13 @@ function mem_available_bytes() {
 // Minimum free-space guard, not an estimate of expanded packages or dependencies.
 // Never credit bytes from removing the previous variant: rollback must retain it.
 function install_storage_required_bytes(component, staged_bytes, action) {
-	let minimum = component == "sing_box" && action != "install_tiny" ? 33554432 : 8388608;
+	let minimum = 8388608;
+	if (component == "sing_box") {
+		if (action == "install_tachyon_core")
+			minimum = 12582912;
+		else if (action != "install_tiny")
+			minimum = 33554432;
+	}
 	let staged = int(staged_bytes || 0) + 4194304;
 	return staged > minimum ? staged : minimum;
 }
@@ -564,11 +570,32 @@ function ram_extended_update_eligible(component, action) {
 	return stat != null && stat.type == "file";
 }
 
+function core_swap_reclaimable_bytes(component, action, current_variant) {
+	if (component != "sing_box")
+		return 0;
+	if (action == "install_tachyon_core" && current_variant != "tachyon-core" && current_variant != "not-installed") {
+		let bytes = staged_install_bytes("/usr/bin/sing-box", "/usr/lib/libcronet.so");
+		return bytes > 0 ? bytes : 0;
+	}
+	if ((action == "install_stable" || action == "install_tiny" ||
+		action == "install_extended" || action == "install_extended_compressed") &&
+		current_variant == "tachyon-core") {
+		let bytes = staged_install_bytes("/usr/bin/tachyon-core", "");
+		return bytes > 0 ? bytes : 0;
+	}
+	return 0;
+}
+
 function ensure_install_storage(component, action, staged_bytes) {
 	let path = file_exists("/overlay") ? "/overlay" : "/";
 	let storage_action = action;
-	if (component == "sing_box" && action == "install" && sing_box_runtime_output("variant", []) == "tiny")
-		storage_action = "install_tiny";
+	let current_variant = component == "sing_box" ? sing_box_runtime_output("variant", []) : "";
+	if (component == "sing_box" && action == "install") {
+		if (current_variant == "tiny")
+			storage_action = "install_tiny";
+		else if (current_variant == "tachyon-core")
+			storage_action = "install_tachyon_core";
+	}
 	// Only the verified same-variant RAM transaction may avoid duplicate flash
 	// payloads. Rollback archives are in /tmp, not installation bytes.
 	if (ram_extended_update_eligible(component, action)) {
@@ -576,14 +603,19 @@ function ensure_install_storage(component, action, staged_bytes) {
 		staged_bytes = 0;
 	}
 	let required = install_storage_required_bytes(component, staged_bytes, storage_action);
-	let message = install_storage_error(path, filesystem_available_bytes(path), required);
+	let reclaimable = core_swap_reclaimable_bytes(component, storage_action, current_variant);
+	let available_root = filesystem_available_bytes(path);
+	let effective_root = available_root >= 0 ? available_root + reclaimable : available_root;
+	let message = install_storage_error(path, effective_root, required);
 	if (message != "")
 		action_fail(component, action, message);
 	// Component destinations can be separate filesystems.
 	for (let target in [ "/usr/bin", "/usr/lib", "/etc", "/opt" ]) {
 		if (target == "/opt" && ((component != "zapret" && component != "zapret2" && component != "byedpi") || !file_exists(target)))
 			continue;
-		message = install_storage_error(target, filesystem_available_bytes(target), required);
+		let avail = filesystem_available_bytes(target);
+		let eff = avail >= 0 && (target == "/usr/bin" || target == "/usr/lib") ? avail + reclaimable : avail;
+		message = install_storage_error(target, eff, required);
 		if (message != "")
 			action_fail(component, action, message);
 	}
@@ -939,12 +971,17 @@ function managed_sing_box_service_installed() {
 	return file_exists("/etc/init.d/sing-box") && index(read_file("/etc/init.d/sing-box"), SB_MANAGED_SERVICE_MARKER) >= 0;
 }
 
-function managed_sing_box_service_text() {
+function managed_sing_box_service_text(is_tachyon) {
+	if (is_tachyon == null)
+		is_tachyon = sing_box_runtime_output("variant", []) == "tachyon-core";
+	let prog = is_tachyon ? "/usr/bin/tachyon-core" : "/usr/bin/sing-box";
+	let env_line = is_tachyon ? "    procd_set_param env TACHYON_RULESET_SOFT_START=\"1\"\n" : "";
+
 	return "#!/bin/sh /etc/rc.common\n" +
 		"# " + SB_MANAGED_SERVICE_MARKER + "\n\n" +
 		"USE_PROCD=1\n" +
 		"START=99\n" +
-		"PROG=\"/usr/bin/sing-box\"\n\n" +
+		"PROG=\"" + prog + "\"\n\n" +
 		"start_service() {\n" +
 		"    config_load \"sing-box\"\n" +
 		"    local enabled config_file working_directory\n" +
@@ -953,9 +990,11 @@ function managed_sing_box_service_text() {
 		"    [ \"$enabled\" -eq \"1\" ] || return 0\n\n" +
 		"    config_get config_file \"main\" \"conffile\" \"/etc/sing-box/config.json\"\n" +
 		"    config_get working_directory \"main\" \"workdir\" \"/usr/share/sing-box\"\n" +
-		"    config_get_bool log_stderr \"main\" \"log_stderr\" \"1\"\n\n" +
+		"    config_get_bool log_stderr \"main\" \"log_stderr\" \"1\"\n" +
+		"    [ -d \"$working_directory\" ] || mkdir -p \"$working_directory\"\n\n" +
 		"    procd_open_instance\n" +
 		"    procd_set_param command \"$PROG\" run -c \"$config_file\" -D \"$working_directory\"\n" +
+		env_line +
 		"    procd_set_param file \"$config_file\"\n" +
 		"    procd_set_param stderr \"$log_stderr\"\n" +
 		"    procd_set_param limits core=\"unlimited\"\n" +
@@ -968,9 +1007,9 @@ function managed_sing_box_service_text() {
 		"}\n";
 }
 
-function install_managed_sing_box_service_script() {
+function install_managed_sing_box_service_script(is_tachyon) {
 	let tmp = "/etc/init.d/sing-box.routex." + owner_pid();
-	if (!write_file(tmp, managed_sing_box_service_text()))
+	if (!write_file(tmp, managed_sing_box_service_text(is_tachyon)))
 		return false;
 	if (!command_success_from_args([ "chmod", "0755", tmp ])) {
 		remove_file(tmp);
@@ -1468,9 +1507,11 @@ function restore_file_backup(target_path, backup_path) {
 }
 
 function restore_sing_box_service_from_marker(marker) {
+	if (as_string(marker) == "tachyon-core" && file_nonempty("/usr/bin/tachyon-core"))
+		return install_managed_sing_box_service_script(true);
 	if (as_string(marker) == "extended-compressed" ||
 		(!file_exists("/etc/init.d/sing-box") && file_nonempty("/usr/bin/sing-box")))
-		return install_managed_sing_box_service_script();
+		return install_managed_sing_box_service_script(false);
 	remove_managed_sing_box_service_script();
 	return true;
 }
@@ -1861,7 +1902,16 @@ function pkg_install_rollback_files(files) {
 	return true;
 }
 
+function sync_routex_core_engine(marker) {
+	let engine = as_string(marker) == "tachyon-core" ? "tachyon-core" : "sing-box";
+	if (uci_core.available() && uci_core.exists("routex.settings")) {
+		uci_core.set("routex.settings.core_engine", engine);
+		uci_core.commit("routex");
+	}
+}
+
 function write_sing_box_variant_state(marker, version) {
+	sync_routex_core_engine(marker);
 	if (!sing_box_runtime_success("write-variant-marker", [ marker ]))
 		updates_log("Failed to write sing-box variant marker", "warn");
 	if (!sing_box_runtime_success("write-version-state", [ version ]))
@@ -1869,6 +1919,7 @@ function write_sing_box_variant_state(marker, version) {
 }
 
 function restore_sing_box_variant_state(previous_marker, previous_version_state) {
+	sync_routex_core_engine(previous_marker);
 	sing_box_runtime_success("restore-variant-marker", [ previous_marker ]);
 	sing_box_runtime_success("restore-version-state", [ previous_version_state ]);
 }
@@ -1929,7 +1980,127 @@ function restore_sing_box_package_variant(previous_variant) {
 }
 
 
+function preserve_core_migration_settings(previous_core, target_core) {
+	ensure_dir("/etc/routex");
+	let preserved = false;
+	if (file_nonempty(CONFIG_FILE)) {
+		if (command_success_from_args([ "cp", "-f", CONFIG_FILE, "/etc/routex/core-migration.uci" ]))
+			preserved = true;
+	}
+	let meta = sprintf("%J\n", {
+		previous_core: as_string(previous_core),
+		target_core: as_string(target_core),
+		saved_at: now_seconds(),
+		config_file: CONFIG_FILE,
+		migration_file: "/etc/routex/core-migration.uci",
+		preserved
+	});
+	write_file("/etc/routex/core-migration.json", meta);
+	return preserved;
+}
+
+function restore_core_migration_settings_if_needed() {
+	if (!file_nonempty(CONFIG_FILE) && file_nonempty("/etc/routex/core-migration.uci"))
+		command_success_from_args([ "cp", "-f", "/etc/routex/core-migration.uci", CONFIG_FILE ]);
+}
+
+function remove_tachyon_core_packages_and_files() {
+	disable_standalone_service("tachyon-core");
+	if (pkg_is_installed("tachyon-core"))
+		run_logged_pkg_remove_sing_box_conflict("tachyon-core", "Removing tachyon-core package");
+	remove_file("/usr/bin/tachyon-core");
+	remove_file("/etc/init.d/tachyon-core");
+	remove_file("/etc/config/tachyon-core");
+	command_success_from_args([ "rm", "-rf", "/etc/tachyon-core" ]);
+	return true;
+}
+
+function remove_sing_box_packages_and_files() {
+	for (let item in [
+		[ "sing-box-extended", "Removing sing-box-extended package" ],
+		[ "sing-box-tiny", "Removing sing-box-tiny package" ],
+		[ "sing-box", "Removing sing-box package" ]
+	]) {
+		if (!run_logged_pkg_remove_sing_box_conflict(item[0], item[1]))
+			return false;
+	}
+	remove_managed_sing_box_service_script();
+	remove_file("/usr/bin/sing-box");
+	remove_file("/usr/lib/libcronet.so");
+	if (file_exists("/etc/init.d/sing-box")) {
+		command_success_from_args([ "/etc/init.d/sing-box", "stop" ]);
+		command_success_from_args([ "/etc/init.d/sing-box", "disable" ]);
+		remove_file("/etc/init.d/sing-box");
+	}
+	return true;
+}
+
+function remove_active_core() {
+	init_tmp_dir() || action_fail("sing_box", "remove", "Failed to create temporary directory");
+	let current_variant = sing_box_runtime_output("variant", []);
+	let current_version = sing_box_runtime_output("version", []);
+
+	if (!file_exists("/usr/bin/sing-box") && !file_exists("/usr/bin/tachyon-core")) {
+		sing_box_runtime_success("clear-variant-marker", []);
+		sing_box_runtime_success("clear-version-state", []);
+		clear_version_caches();
+		action_success("sing_box", "remove", "Core is already removed", "", "", 0);
+	}
+
+	preserve_core_migration_settings(current_variant, "removed");
+	stop_routex_before_sing_box_change();
+
+	let removed_ok = false;
+	let label = "sing-box";
+	if (current_variant == "tachyon-core") {
+		label = "Tachyon Core";
+		removed_ok = remove_tachyon_core_packages_and_files();
+		remove_managed_sing_box_service_script();
+		if (file_exists("/etc/init.d/sing-box") && !file_exists("/usr/bin/sing-box"))
+			remove_file("/etc/init.d/sing-box");
+	}
+	else {
+		removed_ok = remove_sing_box_packages_and_files();
+	}
+
+	if (!removed_ok)
+		action_fail("sing_box", "remove", "Failed to remove " + label + "; RouteX settings are preserved in /etc/config/routex", current_version);
+
+	if (file_exists("/usr/bin/tachyon-core") && !file_exists("/usr/bin/sing-box")) {
+		let tc_ver = trim(command_output_from_args([ "sh", "-c", "tachyon-core version 2>/dev/null | head -n 1 | awk '{print $NF}'" ]));
+		write_sing_box_variant_state("tachyon-core", tc_ver);
+		install_managed_sing_box_service_script(true);
+		clear_version_caches();
+		action_success("sing_box", "remove", label + " has been removed; switched state to remaining Tachyon Core and preserved RouteX settings for migration", current_version, "", 1);
+	}
+	if (file_exists("/usr/bin/sing-box") && !file_exists("/usr/bin/tachyon-core")) {
+		let sb_ver = read_sing_box_binary_version("/usr/bin/sing-box", "/usr/lib");
+		let next_variant = sing_box_runtime_success("is-extended", [ sb_ver ]) ? "extended" :
+			(pkg_is_installed("sing-box-tiny") ? "tiny" : "stable");
+		write_sing_box_variant_state(next_variant, sb_ver);
+		clear_version_caches();
+		action_success("sing_box", "remove", label + " has been removed; switched state to remaining sing-box and preserved RouteX settings for migration", current_version, "", 1);
+	}
+
+	sing_box_runtime_success("clear-variant-marker", []);
+	sing_box_runtime_success("clear-version-state", []);
+	if (uci_core.available() && uci_core.exists("routex.settings")) {
+		uci_core.set("routex.settings.core_engine", "sing-box");
+		uci_core.commit("routex");
+	}
+	clear_version_caches();
+	updates_log("Removed " + label + "; preserved " + CONFIG_FILE + " and /etc/routex/core-migration.uci for core migration");
+	action_success("sing_box", "remove", label + " has been removed; RouteX settings preserved for core migration", current_version, "", 1);
+}
+
 function restore_sing_box_install_backup(previous_variant, backup_binary) {
+	if (previous_variant == "tachyon-core") {
+		if (as_string(backup_binary) != "" && file_nonempty(backup_binary)) {
+			if (!install_staged_file(backup_binary, "/usr/bin/tachyon-core", "0755"))
+				return false;
+		}
+		return file_nonempty("/usr/bin/tachyon-core");
+	}
 	if (sing_box_variant_is_package_managed(previous_variant)) {
 		if (restore_sing_box_package_variant(previous_variant))
 			return true;
@@ -2417,6 +2588,16 @@ function install_sing_box_extended_package(action) {
 		command_success_from_args([ "sync" ]);
 	}
 	// Other variant transitions retain their original rollback path.
+	else if (current_variant == "tachyon-core") {
+		preserve_core_migration_settings("tachyon-core", "extended");
+		restore_core_migration_settings_if_needed();
+		if (file_exists("/usr/bin/tachyon-core")) {
+			backup_binary = tmp_dir + "/tachyon-core.routex-backup." + owner_pid();
+			if (!move_file_to_backup("/usr/bin/tachyon-core", backup_binary))
+				action_fail("sing_box", action, "Failed to backup current tachyon-core binary", current_version, latest_version);
+		}
+		remove_tachyon_core_packages_and_files();
+	}
 	else if (current_variant != "not-installed") {
 		if (file_exists("/usr/bin/sing-box")) {
 			backup_binary = "/usr/bin/sing-box.routex-backup." + owner_pid();
@@ -2590,7 +2771,22 @@ function install_sing_box_extended(action, compressed) {
 	let backup_binary = "";
 	let backup_cronet = "";
 	let cronet_touched = false;
-	if (file_exists("/usr/bin/sing-box")) {
+	if (current_variant == "tachyon-core") {
+		preserve_core_migration_settings("tachyon-core", "extended-compressed");
+		restore_core_migration_settings_if_needed();
+		if (file_exists("/usr/bin/tachyon-core")) {
+			backup_binary = tmp_dir + "/tachyon-core.routex-backup." + owner_pid();
+			if (!move_file_to_backup("/usr/bin/tachyon-core", backup_binary)) {
+				remove_file(backup_binary);
+				remove_file(tmp_binary);
+				remove_file(tmp_cronet);
+				remove_file(archive_file);
+				action_fail("sing_box", action, "Failed to backup current tachyon-core binary", current_version, latest_version);
+			}
+		}
+		remove_tachyon_core_packages_and_files();
+	}
+	else if (file_exists("/usr/bin/sing-box")) {
 		backup_binary = "/usr/bin/sing-box.routex-backup." + owner_pid();
 		if (!move_file_to_backup("/usr/bin/sing-box", backup_binary)) {
 			remove_file(backup_binary);
@@ -2629,7 +2825,7 @@ function install_sing_box_extended(action, compressed) {
 	}
 
 	remove_managed_sing_box_service_script();
-	if (!install_managed_sing_box_service_script()) {
+	if (!install_managed_sing_box_service_script(false)) {
 		restore_sing_box_after_failed_extended_install(current_variant, backup_binary, backup_cronet, previous_marker, previous_version_state, archive_file, cronet_touched);
 		remove_file(tmp_binary);
 		remove_file(tmp_cronet);
@@ -2738,7 +2934,17 @@ function install_package_sing_box(action, tiny) {
 	let backup_cronet = "";
 	let cronet_touched = false;
 	let backup_on_tmpfs = previous_variant == "extended-compressed";
-	if (file_exists("/usr/bin/sing-box")) {
+	if (previous_variant == "tachyon-core") {
+		preserve_core_migration_settings("tachyon-core", tiny ? "tiny" : "stable");
+		restore_core_migration_settings_if_needed();
+		if (file_exists("/usr/bin/tachyon-core")) {
+			backup_binary = tmp_dir + "/tachyon-core.routex-backup." + owner_pid();
+			if (!move_file_to_backup("/usr/bin/tachyon-core", backup_binary))
+				action_fail("sing_box", action, "Failed to backup current tachyon-core binary", current_version, latest_version);
+		}
+		remove_tachyon_core_packages_and_files();
+	}
+	else if (file_exists("/usr/bin/sing-box")) {
 		backup_binary = backup_on_tmpfs ? tmp_dir + "/sing-box.routex-backup" :
 			"/usr/bin/sing-box.routex-backup." + owner_pid();
 		if (!move_file_to_backup("/usr/bin/sing-box", backup_binary))
@@ -2964,8 +3170,237 @@ function prepare_selected_core(action) {
 	command_success_from_args(["rm","-rf",staged,configuration]);
 }
 
+function resolve_tachyon_core_arch_suffix() {
+	let host_arch = trim(command_output_from_args([ "uname", "-m" ]));
+	let distrib_arch = read_openwrt_release_value("DISTRIB_ARCH");
+	return trim(helper_output("tachyon-core-arch-suffix", [ host_arch, distrib_arch ]));
+}
+
+function read_tachyon_core_binary_version() {
+	if (!command_exists("tachyon-core"))
+		return "";
+	return trim(command_output_from_args([ "sh", "-c", "tachyon-core version 2>/dev/null | head -n 1 | awk '{print $NF}'" ]));
+}
+
+function resolve_tachyon_core_latest_tag_fallback() {
+	let url = "https://github.com/Dushnilin/tachyon-core/releases/latest";
+	let proxy_address = service_proxy_address();
+	let args = [ "curl", "--connect-timeout", "5", "-m", "15", "-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}" ];
+	if (proxy_address != "") {
+		push(args, "-x");
+		push(args, "http://" + proxy_address);
+	}
+	push(args, url);
+	let effective = trim(command_output_from_args(args));
+	if (effective == "" && proxy_address != "") {
+		args = [ "curl", "--connect-timeout", "5", "-m", "15", "-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}", url ];
+		effective = trim(command_output_from_args(args));
+	}
+	let matched = match(effective, /\/releases\/tag\/([^\/?#\s]+)$/);
+	return matched != null ? as_string(matched[1]) : "";
+}
+
+function resolve_tachyon_core_release() {
+	let arch_suffix = resolve_tachyon_core_arch_suffix();
+	if (arch_suffix == "")
+		return null;
+
+	let pkg_ext = is_apk() ? "apk" : "ipk";
+	let releases_json = fetch_github_releases_json("Dushnilin", "tachyon-core", 10);
+	if (releases_json != "") {
+		let tag = trim(helper_output_input(releases_json, "tachyon-core-release-tag", []));
+		if (tag != "") {
+			let release_json = helper_output_input(releases_json, "release-by-tag", [ tag ]);
+			if (release_json != "") {
+				let asset_url = trim(helper_output_input(release_json, "tachyon-core-asset-url", [ arch_suffix, pkg_ext ]));
+				if (asset_url != "") {
+					let asset_name = path_basename(asset_url);
+					let asset_size = int(trim(helper_output_input(release_json, "release-asset-size-by-url", [ asset_url ])) || "0", 10) || 0;
+					let release_url = trim(helper_output_input(release_json, "json-file-field", [ "-", "html_url", "" ]));
+					if (release_url == "")
+						release_url = "https://github.com/Dushnilin/tachyon-core/releases/tag/" + tag;
+					return {
+						tag,
+						version: replace(tag, /^v/, ""),
+						release_url,
+						asset_name,
+						asset_url,
+						asset_size
+					};
+				}
+			}
+		}
+	}
+
+	let fallback_tag = resolve_tachyon_core_latest_tag_fallback();
+	if (fallback_tag == "")
+		return null;
+	github_error = null;
+	let base_arch = replace(arch_suffix, "-musl", "");
+	let asset_name = "tachyon-core-" + base_arch + "-" + fallback_tag + "." + pkg_ext;
+	let asset_url = "https://github.com/Dushnilin/tachyon-core/releases/download/" + fallback_tag + "/" + asset_name;
+	return {
+		tag: fallback_tag,
+		version: replace(fallback_tag, /^v/, ""),
+		release_url: "https://github.com/Dushnilin/tachyon-core/releases/tag/" + fallback_tag,
+		asset_name,
+		asset_url,
+		asset_size: 8388608
+	};
+}
+
+function extract_tachyon_core_tarball(archive_file) {
+	let extract_dir = tmp_dir + "/tachyon-core-extract";
+	command_success_from_args([ "rm", "-rf", extract_dir ]);
+	if (!ensure_dir(extract_dir))
+		return false;
+	if (!run_logged("Extracting Tachyon Core archive", command_from_args([ "tar", "-xzf", archive_file, "-C", extract_dir ])))
+		return false;
+
+	let candidate = trim(command_output_from_args([ "find", extract_dir, "-type", "f", "-name", "tachyon-core" ]));
+	if (candidate == "")
+		return false;
+
+	return install_staged_file(candidate, "/usr/bin/tachyon-core", "0755");
+}
+
+function install_tachyon_core(action) {
+	init_tmp_dir() || action_fail("sing_box", action, "Failed to create temporary directory");
+	let current_variant = sing_box_runtime_output("variant", []);
+	let current_version = sing_box_runtime_output("version", []);
+	let previous_marker = sing_box_runtime_output("read-variant-marker", []);
+	let previous_version_state = sing_box_runtime_output("read-version-state", []);
+
+	let release = resolve_tachyon_core_release();
+	if (release == null)
+		action_fail("sing_box", action, "Failed to resolve Tachyon Core release from Dushnilin/tachyon-core", current_version);
+
+	let latest_version = release.version;
+	if (action == "check_update") {
+		if (current_variant != "tachyon-core")
+			action_fail("sing_box", action, "Tachyon Core is not currently active", current_version, latest_version);
+		check_success("sing_box", normalize_sing_box_version(current_version), normalize_sing_box_version(latest_version), release.release_url);
+	}
+
+	if (current_variant == "tachyon-core" &&
+		command_exists("tachyon-core") &&
+		normalize_sing_box_version(current_version) != "" &&
+		normalize_sing_box_version(current_version) == normalize_sing_box_version(latest_version)) {
+		write_sing_box_variant_state("tachyon-core", current_version);
+		install_managed_sing_box_service_script(true);
+		disable_standalone_service("tachyon-core");
+		clear_version_caches();
+		action_success("sing_box", action, "Tachyon Core is already at the latest version", current_version, latest_version, 0, "latest", release.release_url);
+	}
+
+	if (!ensure_tmp_download_capacity(release.asset_size || 16777216, release.asset_name))
+		action_fail("sing_box", action, "Not enough available RAM/tmpfs to download Tachyon Core", current_version, latest_version);
+
+	let package_file = tmp_dir + "/" + release.asset_name;
+	if (!download_with_retry(release.asset_url, package_file, release.asset_name))
+		action_fail("sing_box", action, "Failed to download Tachyon Core package", current_version, latest_version);
+
+	let is_tarball = match(release.asset_name, /\.tar\.gz$/) != null;
+	if (!is_tarball && !run_logged("Updating package lists before Tachyon Core installation", pkg_list_update_command()))
+		action_fail("sing_box", action, "Failed to update package lists", current_version, latest_version);
+
+	preserve_core_migration_settings(current_variant, "tachyon-core");
+	restore_core_migration_settings_if_needed();
+
+	let had_sing_box = current_variant != "tachyon-core" &&
+		(file_exists("/usr/bin/sing-box") || pkg_is_installed("sing-box") ||
+		pkg_is_installed("sing-box-tiny") || pkg_is_installed("sing-box-extended"));
+	if (had_sing_box && sing_box_variant_is_package_managed(current_variant))
+		stage_previous_sing_box_package(current_variant, action, false);
+
+	stop_routex_before_sing_box_change();
+
+	let backup_binary = "";
+	let backup_sb = "";
+	let backup_cronet = "";
+	let cronet_touched = false;
+	if (current_variant == "tachyon-core" && file_exists("/usr/bin/tachyon-core")) {
+		backup_binary = tmp_dir + "/tachyon-core.routex-backup." + owner_pid();
+		move_file_to_backup("/usr/bin/tachyon-core", backup_binary);
+	}
+	if (had_sing_box) {
+		if (file_exists("/usr/bin/sing-box")) {
+			backup_sb = tmp_dir + "/sing-box.routex-backup." + owner_pid();
+			move_file_to_backup("/usr/bin/sing-box", backup_sb);
+		}
+		if (file_exists("/usr/lib/libcronet.so")) {
+			cronet_touched = true;
+			backup_cronet = tmp_dir + "/libcronet.so.routex-backup." + owner_pid();
+			move_file_to_backup("/usr/lib/libcronet.so", backup_cronet);
+		}
+		updates_log("Removing sing-box core before installing Tachyon Core; RouteX settings are preserved for migration");
+		remove_sing_box_packages_and_files();
+	}
+
+	let installed_ok = false;
+	if (is_tarball)
+		installed_ok = extract_tachyon_core_tarball(package_file);
+	else
+		installed_ok = run_logged_install("Installing Tachyon Core package", pkg_install_files_command([ package_file ]));
+	remove_file(package_file);
+
+	if (!installed_ok || read_tachyon_core_binary_version() == "") {
+		if (backup_binary != "" && file_exists(backup_binary))
+			restore_file_backup("/usr/bin/tachyon-core", backup_binary);
+		if (had_sing_box)
+			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
+		else {
+			restore_sing_box_variant_state(previous_marker, previous_version_state);
+			restore_sing_box_service_from_marker(previous_marker);
+		}
+		restart_routex_after_successful_change();
+		clear_version_caches();
+		action_fail("sing_box", action, package_failure_message("Failed to install Tachyon Core"), current_version, latest_version);
+	}
+
+	let new_version = read_tachyon_core_binary_version();
+	write_sing_box_variant_state("tachyon-core", new_version);
+	install_managed_sing_box_service_script(true);
+	disable_standalone_service("tachyon-core");
+
+	restart_routex_after_successful_change();
+	if (!wait_routex_running_after_sing_box_change() || !finish_selected_core()) {
+		updates_log("Tachyon Core did not start cleanly; restoring previous core", "error");
+		if (file_exists(SERVICE_INIT))
+			command_success_from_args([ SERVICE_INIT, "stop" ]);
+		if (backup_binary != "" && file_exists(backup_binary))
+			restore_file_backup("/usr/bin/tachyon-core", backup_binary);
+		if (had_sing_box) {
+			remove_tachyon_core_packages_and_files();
+			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
+		}
+		else {
+			restore_sing_box_variant_state(previous_marker, previous_version_state);
+			restore_sing_box_service_from_marker(previous_marker);
+		}
+		restart_routex_after_successful_change();
+		clear_version_caches();
+		action_fail("sing_box", action, "Tachyon Core was installed but RouteX did not start cleanly; previous core was restored", current_version, latest_version);
+	}
+
+	remove_file(backup_binary);
+	remove_file(backup_sb);
+	remove_file(backup_cronet);
+	clear_version_caches();
+	updates_log("Installed Tachyon Core " + new_version);
+	action_success("sing_box", action, "Tachyon Core has been installed", new_version, latest_version, 1, "latest", release.release_url);
+}
+
 function dispatch_sing_box(action) {
+	if (action == "remove") {
+		remove_active_core();
+		return;
+	}
 	prepare_selected_core(action);
+	if (action == "install_tachyon_core") {
+		install_tachyon_core(action);
+		return;
+	}
 	if (action == "install_extended") {
 		install_sing_box_extended(action, false);
 		return;
@@ -2984,7 +3419,9 @@ function dispatch_sing_box(action) {
 	}
 
 	let variant = sing_box_runtime_output("variant", []);
-	if (variant == "extended-compressed")
+	if (variant == "tachyon-core")
+		install_tachyon_core(action);
+	else if (variant == "extended-compressed")
 		install_sing_box_extended(action, true);
 	else if (variant == "extended")
 		install_sing_box_extended(action, false);
@@ -3014,7 +3451,8 @@ function component_action(component, action) {
 		component == "zapret2" || component == "byedpi") &&
 		(action == "install" || (component == "sing_box" &&
 		(action == "install_extended" || action == "install_extended_compressed" ||
-		action == "install_tiny" || action == "install_stable"))))
+		action == "install_tiny" || action == "install_stable" ||
+		action == "install_tachyon_core"))))
 		ensure_install_storage(component, action, 0);
 	capture_routex_running_state();
 
@@ -3023,8 +3461,10 @@ function component_action(component, action) {
 	else if (component == "routex" && action == "install")
 		install_routex();
 	else if (component == "sing_box" && (action == "check_update" || action == "install" ||
+		action == "remove" ||
 		action == "install_extended" || action == "install_extended_compressed" ||
-		action == "install_tiny" || action == "install_stable"))
+		action == "install_tiny" || action == "install_stable" ||
+		action == "install_tachyon_core"))
 		dispatch_sing_box(action);
 	else if (component == "zapret" && (action == "check_update" || action == "install"))
 		install_zapret(action);

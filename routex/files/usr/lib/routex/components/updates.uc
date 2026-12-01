@@ -1924,7 +1924,7 @@ function component_version_worker(state_file, output_file) {
 function automatic_component_check_names() {
 	let result = [ "routex" ];
 
-	if (fs.stat("/usr/bin/sing-box") != null)
+	if (fs.stat("/usr/bin/sing-box") != null || fs.stat("/usr/bin/tachyon-core") != null)
 		push(result, "sing_box");
 	if (module_success([ LIB_DIR + "/providers/zapret/runtime.uc", "installed" ]))
 		push(result, "zapret");
@@ -2436,6 +2436,17 @@ function import_builtin_subnets_from_rule(section, settings) {
 	return ok;
 }
 
+function updates_decompile_core_bin() {
+	let variant = trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || ""));
+	if (variant == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	if (uci_core && trim(as_string(uci_core.get("routex.settings.core_engine"))) == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	if (fs.stat("/usr/bin/sing-box") == null && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	return "sing-box";
+}
+
 function import_custom_ruleset_subnets_from_local(path, format, section, label) {
 	if (!file_exists_value(path)) {
 		log_message("Local rule set file " + as_string(path) + " not found", "error");
@@ -2448,7 +2459,7 @@ function import_custom_ruleset_subnets_from_local(path, format, section, label) 
 
 	let ok = true;
 	if (as_string(format) == "binary") {
-		if (!command_success_from_args([ "sing-box", "rule-set", "decompile", path, "-o", json_tmpfile ])) {
+		if (!command_success_from_args([ updates_decompile_core_bin(), "rule-set", "decompile", path, "-o", json_tmpfile ])) {
 			log_message("Failed to decompile rule set " + as_string(path), "error");
 			ok = false;
 		}
@@ -2481,7 +2492,7 @@ function import_custom_ruleset_subnets_from_remote(url, format, section, label, 
 
 	let ok = true;
 	if (as_string(format) == "binary") {
-		if (!command_success_from_args([ "sing-box", "rule-set", "decompile", remote_tmpfile, "-o", json_tmpfile ])) {
+		if (!command_success_from_args([ updates_decompile_core_bin(), "rule-set", "decompile", remote_tmpfile, "-o", json_tmpfile ])) {
 			log_message("Failed to decompile rule set " + label, "error");
 			ok = false;
 		}
@@ -2614,7 +2625,7 @@ function import_subnets_from_remote_srs_file(url, section, settings) {
 		return false;
 	}
 
-	let ok = command_success_from_args([ "sing-box", "rule-set", "decompile", binary_tmpfile, "-o", json_tmpfile ]);
+	let ok = command_success_from_args([ updates_decompile_core_bin(), "rule-set", "decompile", binary_tmpfile, "-o", json_tmpfile ]);
 	if (!ok)
 		log_message("Failed to decompile binary rule set file", "error");
 	if (ok && !add_json_ruleset_subnets_to_nft_for_section(section, json_tmpfile, "Remote SRS rule set " + list_reference_label(section, "remote_subnet_lists", url))) {

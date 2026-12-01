@@ -414,7 +414,8 @@ function pid_is_sing_box(pid) {
 	if (match(pid, /^[0-9]+$/) == null)
 		return false;
 
-	return path_basename(command_trimmed_output_from_args([ "readlink", "/proc/" + pid + "/exe" ])) == "sing-box";
+	let bin = path_basename(command_trimmed_output_from_args([ "readlink", "/proc/" + pid + "/exe" ]));
+	return bin == "sing-box" || bin == "tachyon-core";
 }
 
 function hup_sing_box_runtime() {

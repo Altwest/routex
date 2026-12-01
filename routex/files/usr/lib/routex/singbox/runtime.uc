@@ -199,12 +199,30 @@ function first_line_last_field(value) {
 	return length(fields) > 0 ? as_string(fields[length(fields) - 1]) : "";
 }
 
-function sing_box_version_output() {
-	return command_exists("sing-box") ? command_output_from_args([ "sing-box", "version" ]) : "";
-}
-
 function sing_box_marker_is(value) {
 	return file_first_line(SB_VARIANT_STATE_FILE) == as_string(value);
+}
+
+function tachyon_core_active() {
+	if (!command_exists("tachyon-core"))
+		return false;
+
+	let engine = trim(as_string(uci_core.get(CONFIG_NAME + ".settings.core_engine")));
+	if (engine == "tachyon-core")
+		return true;
+	if (engine != "" && engine != "tachyon-core")
+		return sing_box_marker_is("tachyon-core");
+
+	return sing_box_marker_is("tachyon-core") || !command_exists("sing-box");
+}
+
+function core_binary() {
+	return tachyon_core_active() ? "tachyon-core" : "sing-box";
+}
+
+function sing_box_version_output() {
+	let bin = core_binary();
+	return command_exists(bin) ? command_output_from_args([ bin, "version" ]) : "";
 }
 
 function sing_box_version_state() {
@@ -246,6 +264,10 @@ function sing_box_restore_variant_marker(variant) {
 }
 
 function sing_box_version() {
+	if (tachyon_core_active()) {
+		let detected = first_line_last_field(command_output_from_args([ "tachyon-core", "version" ]));
+		return detected != "" ? detected : sing_box_version_state();
+	}
 	if (!command_exists("sing-box"))
 		return "";
 	if (sing_box_marker_is("extended-compressed"))
@@ -259,6 +281,8 @@ function sing_box_version_is_extended(value) {
 
 function sing_box_is_extended(value) {
 	value = as_string(value);
+	if (tachyon_core_active() && value == "")
+		return false;
 	if (value == "" && command_exists("sing-box") && (sing_box_marker_is("extended-compressed") || sing_box_marker_is("extended")))
 		return true;
 
@@ -280,6 +304,8 @@ function sing_box_supports_tailscale(version, version_output) {
 	version = as_string(version);
 	version_output = as_string(version_output);
 
+	if (tachyon_core_active())
+		return true;
 	if (command_exists("sing-box") && sing_box_marker_is("extended-compressed"))
 		return true;
 	if (sing_box_is_extended(version))
@@ -308,6 +334,8 @@ function sing_box_is_tiny(version, version_output) {
 	version = as_string(version);
 	version_output = as_string(version_output);
 
+	if (tachyon_core_active())
+		return false;
 	if (command_exists("sing-box") && sing_box_marker_is("extended-compressed"))
 		return false;
 	if (sing_box_is_extended(version != "" ? version : sing_box_version()))
@@ -322,6 +350,8 @@ function sing_box_is_tiny(version, version_output) {
 function sing_box_variant() {
 	let version = "";
 
+	if (tachyon_core_active())
+		return "tachyon-core";
 	if (!command_exists("sing-box"))
 		return "not-installed";
 	if (sing_box_marker_is("extended-compressed"))
@@ -390,13 +420,17 @@ function managed_service_installed() {
 }
 
 function managed_service_text() {
+	let is_tachyon = tachyon_core_active();
+	let prog = is_tachyon ? "/usr/bin/tachyon-core" : "/usr/bin/sing-box";
+	let env_line = is_tachyon ? "    procd_set_param env TACHYON_RULESET_SOFT_START=\"1\"\n" : "";
+
 	// sing-box persists the FakeIP allocator metadata during graceful shutdown.
 	// Give large configurations more than procd's five-second default before SIGKILL.
 	return "#!/bin/sh /etc/rc.common\n" +
 		"# " + SB_MANAGED_SERVICE_MARKER + "\n\n" +
 		"USE_PROCD=1\n" +
 		"START=99\n" +
-		"PROG=\"/usr/bin/sing-box\"\n\n" +
+		"PROG=\"" + prog + "\"\n\n" +
 		"start_service() {\n" +
 		"    config_load \"sing-box\"\n" +
 		"    local enabled config_file working_directory\n" +
@@ -405,9 +439,11 @@ function managed_service_text() {
 		"    [ \"$enabled\" -eq \"1\" ] || return 0\n\n" +
 		"    config_get config_file \"main\" \"conffile\" \"/etc/sing-box/config.json\"\n" +
 		"    config_get working_directory \"main\" \"workdir\" \"/usr/share/sing-box\"\n" +
-		"    config_get_bool log_stderr \"main\" \"log_stderr\" \"1\"\n\n" +
+		"    config_get_bool log_stderr \"main\" \"log_stderr\" \"1\"\n" +
+		"    [ -d \"$working_directory\" ] || mkdir -p \"$working_directory\"\n\n" +
 		"    procd_open_instance\n" +
 		"    procd_set_param command \"$PROG\" run -c \"$config_file\" -D \"$working_directory\"\n" +
+		env_line +
 		"    procd_set_param file \"$config_file\"\n" +
 		"    procd_set_param stderr \"$log_stderr\"\n" +
 		"    procd_set_param limits core=\"unlimited\"\n" +
@@ -470,9 +506,14 @@ function prepare_service_disabled() {
 function configure_service() {
 	let settings = uci_settings();
 
-	if (sing_box_compressed_marker_set() && !install_managed_service_script()) {
-		log_message("Failed to install managed sing-box service for compressed binary. Aborted.", "fatal");
+	if ((sing_box_compressed_marker_set() || tachyon_core_active() || managed_service_installed()) && !install_managed_service_script()) {
+		log_message("Failed to install managed sing-box service script. Aborted.", "fatal");
 		exit(1);
+	}
+
+	if (file_exists("/etc/init.d/tachyon-core")) {
+		command_success_from_args([ "/etc/init.d/tachyon-core", "stop" ]);
+		command_success_from_args([ "/etc/init.d/tachyon-core", "disable" ]);
 	}
 
 	if (!ensure_sing_box_main_section())
@@ -665,7 +706,7 @@ function log_file_lines(path, level, prefix) {
 
 function sing_box_check(config_path, output_path) {
 	let status = command_status(
-		command_from_args([ "sing-box", "-c", config_path, "check" ]) +
+		command_from_args([ core_binary(), "-c", config_path, "check" ]) +
 		" >" + shell_quote(output_path) + " 2>&1"
 	);
 	let reason = status == 0 ? "" : first_nonblank_line(output_path);
@@ -818,6 +859,8 @@ function init_config(populate_nft, caches_prepared, no_refresh, prepared_deferre
 		exit(1);
 	}
 
+	let core_version = sing_box_version();
+	let is_tachyon = tachyon_core_active();
 	let generate_status = command_status(
 		module_command([
 			LIB_DIR + "/singbox/generator.uc",
@@ -825,9 +868,9 @@ function init_config(populate_nft, caches_prepared, no_refresh, prepared_deferre
 			temp_config,
 			service_listen_address_value(settings),
 			mwan3_active ? "1" : "0",
-			sing_box_is_extended(sing_box_version()) ? "1" : "0",
+			(sing_box_is_extended(core_version) || is_tachyon) ? "1" : "0",
 			deferred_sections,
-			sing_box_version()
+			is_tachyon ? ("tachyon-core-" + core_version) : core_version
 		]) + " >" + shell_quote(runtime_log) + " 2>&1"
 	);
 	if (generate_status != 0) {
