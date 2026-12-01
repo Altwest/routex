@@ -545,12 +545,56 @@ function run_logged(description, command, capture_install_error) {
 	return status == 0;
 }
 
-function run_logged_install(description, command) {
-	return run_logged(description, command, true);
-}
-
 function is_apk() {
 	return command_exists("apk");
+}
+
+function prune_broken_apk_world_entries() {
+	if (!is_apk())
+		return;
+	let world = fs.readfile("/etc/apk/world");
+	if (world == null || world == "")
+		return;
+	let kept = [];
+	let changed = false;
+	for (let raw in split(world, "\n")) {
+		let line = trim(as_string(raw));
+		if (line == "")
+			continue;
+		let m = match(line, /^([A-Za-z0-9._+-]+)><.+$/);
+		if (m && !command_success_from_args([ "apk", "info", "-e", m[1] ])) {
+			updates_log("Removing stale uninstalled local package pin from /etc/apk/world: " + line, "warn");
+			changed = true;
+			continue;
+		}
+		push(kept, line);
+	}
+	if (!changed)
+		return;
+	let staged = "/etc/apk/world.routex-clean." + owner_pid();
+	let next_world = length(kept) > 0 ? join("\n", kept) + "\n" : "";
+	if (write_file(staged, next_world))
+		fs.rename(staged, "/etc/apk/world");
+	else
+		remove_file(staged);
+}
+
+function run_logged_install(description, command) {
+	let before_world = is_apk() ? fs.readfile("/etc/apk/world") : null;
+	if (is_apk())
+		prune_broken_apk_world_entries();
+	let ok = run_logged(description, command, true);
+	if (!ok && is_apk()) {
+		prune_broken_apk_world_entries();
+		if (before_world != null && fs.readfile("/etc/apk/world") != before_world) {
+			let staged = "/etc/apk/world.routex-revert." + owner_pid();
+			if (write_file(staged, before_world))
+				fs.rename(staged, "/etc/apk/world");
+			else
+				remove_file(staged);
+		}
+	}
+	return ok;
 }
 
 function pkg_is_installed(package_name) {
