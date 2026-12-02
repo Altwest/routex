@@ -20,6 +20,7 @@ function write(value) {
 	let lock=locks.acquire("core-pin");if(!lock)return {success:false,error:"busy"};
 	let old=read(),result;
 	try {
+		try { require("config.history").snapshot_current("core_pin"); } catch(e) {}
 		if(save(value))result={success:true};
 		else {
 			let restored=save(old);

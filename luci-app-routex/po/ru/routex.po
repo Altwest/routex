@@ -3712,3 +3712,180 @@ msgstr "Процесс Tachyon Core запущен"
 
 msgid "Tachyon Core service exist"
 msgstr "Сервис Tachyon Core существует"
+
+msgid "Configuration History"
+msgstr "История конфигурации"
+
+msgid "RouteX automatically saves up to 5 recent configuration versions before changes."
+msgstr "RouteX автоматически сохраняет до 5 последних версий конфигурации перед изменениями."
+
+msgid "Configuration history is empty. Snapshots are created automatically before RouteX configuration changes."
+msgstr "История конфигурации пуста. Снимки создаются автоматически перед изменениями конфигурации RouteX."
+
+msgid "Loading configuration history..."
+msgstr "Загрузка истории конфигурации..."
+
+msgid "Failed to load configuration history."
+msgstr "Не удалось загрузить историю конфигурации."
+
+msgid "Version"
+msgstr "Версия"
+
+msgid "Date & Time"
+msgstr "Дата и время"
+
+msgid "Source"
+msgstr "Источник"
+
+msgid "Action"
+msgstr "Действие"
+
+msgid "Restore"
+msgstr "Восстановить"
+
+msgid "Restore configuration"
+msgstr "Восстановление конфигурации"
+
+msgid "Restore version #%d saved on %s?"
+msgstr "Восстановить версию #%d от %s?"
+
+msgid "The current configuration will be saved to history before restoring, and RouteX will apply the restored configuration."
+msgstr "Перед восстановлением текущая конфигурация будет сохранена в историю, после чего RouteX применит восстановленную конфигурацию."
+
+msgid "Restoring version #%d and applying configuration..."
+msgstr "Восстановление версии #%d и применение конфигурации..."
+
+msgid "Configuration version #%d was restored and applied. Previous configuration was saved as version #%d."
+msgstr "Версия конфигурации #%d восстановлена и применена. Предыдущая конфигурация сохранена как версия #%d."
+
+msgid "LuCI save & apply"
+msgstr "Сохранение в LuCI"
+
+msgid "Before restore"
+msgstr "Перед восстановлением"
+
+msgid "Profile apply"
+msgstr "Применение профиля"
+
+msgid "Gaming preset"
+msgstr "Игровой пресет"
+
+msgid "Core version pin"
+msgstr "Фиксация версии ядра"
+
+msgid "Component change"
+msgstr "Изменение компонентов"
+
+msgid "Configuration apply"
+msgstr "Применение конфигурации"
+
+msgid "Manual snapshot"
+msgstr "Ручной снимок"
+
+msgid "Automatic snapshot"
+msgstr "Автоматический снимок"
+
+msgid "Selected snapshot file was not found."
+msgstr "Выбранный файл снимка не найден."
+
+msgid "Snapshot integrity check failed (file is corrupted)."
+msgstr "Проверка целостности снимка не пройдена (файл повреждён)."
+
+msgid "Snapshot configuration is incompatible with current RouteX."
+msgstr "Конфигурация снимка несовместима с текущей версией RouteX."
+
+msgid "Not enough free disk space to complete the operation."
+msgstr "Недостаточно свободного места на диске для выполнения операции."
+
+msgid "Another configuration operation is currently in progress."
+msgstr "В данный момент выполняется другая операция с конфигурацией."
+
+msgid "Failed to read configuration file."
+msgstr "Ошибка чтения файла конфигурации."
+
+msgid "Failed to write snapshot file."
+msgstr "Ошибка записи файла снимка."
+
+msgid "Restored configuration failed validation."
+msgstr "Восстанавливаемая конфигурация не прошла проверку."
+
+msgid "Failed to apply restored configuration."
+msgstr "Ошибка применения восстановленной конфигурации."
+
+msgid "Configuration changed during operation. Please retry."
+msgstr "Конфигурация изменилась во время операции. Повторите попытку."
+
+msgid "Restore failed: %s"
+msgstr "Ошибка восстановления: %s"
+
+msgid "Previous configuration was automatically restored."
+msgstr "Предыдущая конфигурация была автоматически возвращена."
+
+msgid "Rollback warning: %s"
+msgstr "Предупреждение отката: %s"
+
+msgid "Full System Backup (/overlay)"
+msgstr "Полный бэкап системы (/overlay)"
+
+msgid "Packs all changes made on top of factory (/overlay/: IP addresses, interfaces, Wi-Fi, installed packages and all settings) into /tmp/all_system_backup.tar.gz for saving to a PC/phone and full restoration after reset."
+msgstr "Упаковывает всё, что сделано поверх factory (/overlay/: IP-адреса, интерфейсы, Wi-Fi, установленные пакеты и все настройки) в /tmp/all_system_backup.tar.gz для сохранения на ПК/телефон и полного восстановления после сброса."
+
+msgid "Create /overlay backup"
+msgstr "Создать бэкап /overlay"
+
+msgid "Download archive"
+msgstr "Скачать архив"
+
+msgid "Restore from /tmp"
+msgstr "Восстановить из /tmp"
+
+msgid "Archive ready: %s (%s, %s)"
+msgstr "Архив готов: %s (%s, %s)"
+
+msgid "Archive /tmp/all_system_backup.tar.gz has not been created yet."
+msgstr "Архив /tmp/all_system_backup.tar.gz ещё не создан."
+
+msgid "Creating /tmp/all_system_backup.tar.gz..."
+msgstr "Создание /tmp/all_system_backup.tar.gz..."
+
+msgid "Full /overlay backup created (%s). You can now download it to your PC or phone."
+msgstr "Полный бэкап /overlay создан (%s). Теперь его можно скачать на ПК или телефон."
+
+msgid "Restore full system backup (/overlay)"
+msgstr "Восстановление полного бэкапа (/overlay)"
+
+msgid "Extract /tmp/all_system_backup.tar.gz into /overlay/ and overwrite current system changes?"
+msgstr "Распаковать /tmp/all_system_backup.tar.gz в /overlay/ поверх текущих изменений системы?"
+
+msgid "After restoring /overlay, reboot the router so all interfaces, Wi-Fi, packages and settings take effect."
+msgstr "После восстановления /overlay перезагрузите роутер, чтобы применились все интерфейсы, Wi-Fi, пакеты и настройки."
+
+msgid "Restoring /overlay from /tmp/all_system_backup.tar.gz..."
+msgstr "Восстановление /overlay из /tmp/all_system_backup.tar.gz..."
+
+msgid "Backup restored to /overlay/. Reboot the router to apply all changes."
+msgstr "Бэкап восстановлен в /overlay/. Перезагрузите роутер для применения всех изменений."
+
+msgid "Full /overlay backup restored successfully. Please reboot the router."
+msgstr "Полный бэкап /overlay успешно восстановлен. Перезагрузите роутер."
+
+msgid "SSH backup:"
+msgstr "Бэкап по SSH:"
+
+msgid "SSH restore:"
+msgstr "Восстановление по SSH:"
+
+msgid "Directory /overlay is not available on this system."
+msgstr "Каталог /overlay недоступен в этой системе."
+
+msgid "Backup archive /tmp/all_system_backup.tar.gz was not found."
+msgstr "Архив /tmp/all_system_backup.tar.gz не найден."
+
+msgid "Failed to create /overlay backup archive."
+msgstr "Не удалось создать архив бэкапа /overlay."
+
+msgid "Failed to restore /overlay backup archive."
+msgstr "Не удалось восстановить архив бэкапа /overlay."
+
+msgid "/overlay is empty on this ext4 system (on squashfs routers it contains all changes above factory)"
+msgstr "/overlay пуст на этой ext4-системе (на роутерах со squashfs он содержит все изменения поверх factory)"

@@ -109,6 +109,11 @@ function apply_locked(candidate_path,expected_digest,reason,hooks) {
 	if(!journal(state))return rollback_failure("journal_write_failed",hooks,state.job_id);
 	if(service.running && !hooks.activate(service))return rollback_failure("activation_failed",hooks,state.job_id);
 	if(!keep_previous && !durable_write(PREVIOUS,original))return rollback_failure("previous_backup_failed",hooks,state.job_id);
+	if(!keep_previous && reason!="history-restore") {
+		try {
+			require("config.history").create_snapshot_from_text(original,reason||"config_apply");
+		} catch(e) {}
+	}
 	return finish({success:true,restored:false,job_id:state.job_id});
 }
 function apply(candidate_path,expected_digest,reason,hooks) {

@@ -33,6 +33,9 @@
         "/tmp/run/routex/ui-state/latency-actions/*": [
           "read"
         ],
+        "/tmp/all_system_backup.tar.gz": [
+          "read"
+        ],
         "/usr/bin/routex-read": [
           "exec"
         ]
