@@ -4,14 +4,14 @@ PKG_NAME:=routex
 
 ROUTEX_SOURCE_VERSION:=$(or $(ROUTEX_PACKAGE_VERSION),$(ROUTEX_VERSION))
 ROUTEX_HAS_RELEASE_VERSION:=$(if $(filter dev,$(ROUTEX_SOURCE_VERSION)),,$(ROUTEX_SOURCE_VERSION))
-ROUTEX_COMPILED_VERSION:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(ROUTEX_SOURCE_VERSION),$(or $(ROUTEX_SOURCE_VERSION),3.2.3))
+ROUTEX_COMPILED_VERSION:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(ROUTEX_SOURCE_VERSION),$(or $(ROUTEX_SOURCE_VERSION),3.2.5))
 ROUTEX_RELEASE_VERSION_VALID:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(shell printf '%s\n' '$(ROUTEX_SOURCE_VERSION)' | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' && printf '1'),1)
 
 ifeq ($(ROUTEX_RELEASE_VERSION_VALID),)
 $(error ROUTEX_PACKAGE_VERSION and ROUTEX_VERSION must use x.y.z format)
 endif
 
-PKG_VERSION:=$(or $(ROUTEX_HAS_RELEASE_VERSION),3.2.4)
+PKG_VERSION:=$(or $(ROUTEX_HAS_RELEASE_VERSION),3.2.5)
 PKG_RELEASE:=
 
 PKG_MAINTAINER:=Altwest <altwest64@gmail.com>
@@ -63,6 +63,7 @@ endef
 
 define Package/routex/conffiles
 /etc/config/routex
+/etc/routex/service-check-profiles.json
 endef
 
 define Package/routex/install
@@ -82,6 +83,7 @@ define Package/routex/install
 
 	$(INSTALL_DIR) $(1)/usr/share/routex
 	$(INSTALL_DATA) ./files/usr/share/routex/gaming-presets.json $(1)/usr/share/routex/gaming-presets.json
+	$(INSTALL_DATA) ./files/usr/share/routex/service-check-profiles.json $(1)/usr/share/routex/service-check-profiles.json
 
 	sed -i -e 's/env("ROUTEX_VERSION", "[^"]*")/env("ROUTEX_VERSION", "$(ROUTEX_COMPILED_VERSION)")/g' $(1)/usr/lib/routex/core/constants.uc
 endef

@@ -50,6 +50,7 @@ config settings 'settings'
         option log_level 'warn'
         option exclude_ntp '1'
         option shutdown_correctly '0'
+        option doctor_boot_mode 'disabled'
 
 #config section 'subscription_example'
 #        option label 'Subscription'

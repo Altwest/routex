@@ -2,7 +2,7 @@
 let fs = require("fs");
 
 function create(limit) {
-	limit = limit == null ? 1048576 : int(limit);
+	limit = limit == null ? 8388608 : int(limit);
 	let lines = [], size = 0, failed = limit < 1, closed = false, callbacks = [];
 
 	function append(text) {

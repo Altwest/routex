@@ -3728,17 +3728,8 @@ msgstr "Загрузка истории конфигурации..."
 msgid "Failed to load configuration history."
 msgstr "Не удалось загрузить историю конфигурации."
 
-msgid "Version"
-msgstr "Версия"
-
 msgid "Date & Time"
 msgstr "Дата и время"
-
-msgid "Source"
-msgstr "Источник"
-
-msgid "Action"
-msgstr "Действие"
 
 msgid "Restore"
 msgstr "Восстановить"
@@ -3889,3 +3880,139 @@ msgstr "Не удалось восстановить архив бэкапа /ov
 
 msgid "/overlay is empty on this ext4 system (on squashfs routers it contains all changes above factory)"
 msgstr "/overlay пуст на этой ext4-системе (на роутерах со squashfs он содержит все изменения поверх factory)"
+
+# --- RouteX Service Check ---
+msgid "RouteX Service Check"
+msgstr "RouteX Service Check"
+
+msgid "Working"
+msgstr "Работает"
+
+msgid "Failed"
+msgstr "Не работает"
+
+msgid "Warning"
+msgstr "Предупреждение"
+
+msgid "Unsupported"
+msgstr "Не поддерживается"
+
+msgid "Unverifiable"
+msgstr "Невозможно проверить"
+
+msgid "Route matches expected"
+msgstr "Маршрут соответствует ожиданиям"
+
+msgid "Route mismatch"
+msgstr "Маршрут не соответствует ожиданиям"
+
+msgid "Route unconfirmed"
+msgstr "Маршрут невозможно подтвердить"
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Service Check"
+msgstr "Проверка сервисов"
+
+msgid "DNS Test"
+msgstr "Тест DNS"
+
+msgid "Routing"
+msgstr "Маршрутизация"
+
+msgid "History & Reports"
+msgstr "История и отчёты"
+
+msgid "Light"
+msgstr "Светлая"
+
+msgid "Dark"
+msgstr "Тёмная"
+
+msgid "Diagnoses the full traffic path from the router to target services: DNS, TCP, TLS, HTTP, UDP/QUIC, and routing telemetry."
+msgstr "Диагностика всей цепочки прохождения трафика от роутера до сервисов: DNS, TCP, TLS, HTTP, UDP/QUIC и телеметрия маршрутизации."
+
+msgid "System Diagnostics"
+msgstr "Диагностика системы"
+
+msgid "RouteX Version"
+msgstr "Версия RouteX"
+
+msgid "Active Core"
+msgstr "Активное ядро"
+
+msgid "RouteX Service"
+msgstr "Служба RouteX"
+
+msgid "Config Check"
+msgstr "Проверка конфигурации"
+
+msgid "Network Interfaces"
+msgstr "Сетевые интерфейсы"
+
+msgid "Run Full Check"
+msgstr "Запустить полную проверку"
+
+msgid "Check Parameters"
+msgstr "Параметры проверки"
+
+msgid "Start Service Check"
+msgstr "Запустить проверку"
+
+msgid "Stop Check"
+msgstr "Остановить проверку"
+
+msgid "From router (fast)"
+msgstr "С роутера (быстро)"
+
+msgid "As LAN client (netns)"
+msgstr "От имени клиента в LAN (netns)"
+
+msgid "Check Custom IP or Domain"
+msgstr "Проверить свой IP или домен"
+
+msgid "Custom Targets & Profiles (JSON)"
+msgstr "Редактор пользовательских целей (JSON)"
+
+msgid "Save Profiles"
+msgstr "Сохранить профили"
+
+msgid "Export JSON"
+msgstr "Экспорт JSON"
+
+msgid "Reset Defaults"
+msgstr "Сбросить по умолчанию"
+
+msgid "DNS Benchmark (UDP / DoH / DoT)"
+msgstr "Тест DNS (UDP / DoH / DoT)"
+
+msgid "Start DNS Test"
+msgstr "Запустить тест DNS"
+
+msgid "Check Local DNS Chain"
+msgstr "Проверить локальную DNS-цепочку"
+
+msgid "Local RouteX DNS Chain"
+msgstr "Локальная DNS-цепочка RouteX"
+
+msgid "Routing Verification"
+msgstr "Проверка маршрутизации"
+
+msgid "Re-verify Routes"
+msgstr "Перепроверить маршруты"
+
+msgid "Reports (Sanitized Allowlist)"
+msgstr "Отчёты (без секретов)"
+
+msgid "Copy Text Report"
+msgstr "Копировать текстовый отчёт"
+
+msgid "Comparison with Previous Run"
+msgstr "Сравнение с предыдущим запуском"
+
+msgid "Check History (Last 10 Runs in RAM)"
+msgstr "История проверок (последние 10 в RAM)"
+
+msgid "Clear History"
+msgstr "Очистить историю"

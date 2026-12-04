@@ -1532,6 +1532,12 @@ if(status==0 && index(["main","start","restart","reload"],mode)>=0) {
 	if(!require("service.applied_config").save(checkpoint))
 		log_message("Applied configuration checkpoint unavailable; diagnostics will report incomplete state", "warn");
 	if(!require("service.config_transaction").status().recovery_pending && !require("service.runtime_apply").clear())status=1;
+	if(status==0 && index(["main","start"],mode)>=0) {
+		let doctor_bm = trim(as_string(uci_core.get(CONFIG_NAME + ".settings.doctor_boot_mode") || "disabled"));
+		if(doctor_bm == "check" || doctor_bm == "check_and_fix") {
+			system("(sleep 3; ucode -L " + shell_quote(LIB_DIR) + " " + shell_quote(LIB_DIR + "/doctor/doctor.uc") + " boot-check) >/dev/null 2>&1 &");
+		}
+	}
 }
 if(mode=="stop" && !require("service.config_transaction").status().recovery_pending)
 	require("service.runtime_apply").clear();

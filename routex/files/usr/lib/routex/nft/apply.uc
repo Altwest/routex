@@ -1108,7 +1108,7 @@ function nft_push_chunk_value(chunks, chunk, value, chunk_size) {
 		// appending the already-expanded script to the nft transaction.
 		section_transaction_budget -= length(value) + 1 + (length(chunk) == 0 ? 512 : 0);
 		if (section_transaction_budget < 0)
-			die("Section subnet transaction exceeds the 1 MiB budget\n");
+			die("Section subnet transaction exceeds the 8 MiB budget\n");
 	}
 	push(chunk, value);
 	if (length(chunk) < chunk_size)
@@ -1994,8 +1994,8 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	let directory = trim(command_output_from_args([ "mktemp", "-d", "/tmp/routex-section-nft.XXXXXX" ]));
 	if (directory == "")
 		return false;
-	let sets = section_priority_sets(section), ok = false;
-	section_transaction_budget = 1048576;
+	let sets = section_priority_sets(section), ok = false, err_detail = "";
+	section_transaction_budget = 8388608;
 	try {
 		ok = nft_with_transaction(function() {
 			for (let name in [sets.subnets, sets.subnets6, sets.ip_ports, sets.ip6_ports])
@@ -2015,13 +2015,15 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 			}
 			return true;
 		});
-	} catch (e) {}
+	} catch (e) {
+		err_detail = trim("" + e);
+	}
 	section_transaction_budget = null;
 	unlink_file(directory + "/ips");
 	unlink_file(directory + "/tuples");
 	fs.rmdir(directory);
 	if (!ok)
-		log_fatal("Section subnet replacement failed or exceeded the 1 MiB transaction limit; previous nft sets were kept");
+		log_fatal("Section subnet replacement failed or exceeded the 8 MiB transaction limit; previous nft sets were kept" + (err_detail != "" ? (" (" + err_detail + ")") : ""));
 	return ok;
 }
 

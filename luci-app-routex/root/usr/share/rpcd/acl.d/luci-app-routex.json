@@ -36,6 +36,15 @@
         "/tmp/all_system_backup.tar.gz": [
           "read"
         ],
+        "/tmp/routex-doctor-report.txt": [
+          "read"
+        ],
+        "/var/run/routex/service-check/*": [
+          "read"
+        ],
+        "/tmp/run/routex/service-check/*": [
+          "read"
+        ],
         "/usr/bin/routex-read": [
           "exec"
         ]

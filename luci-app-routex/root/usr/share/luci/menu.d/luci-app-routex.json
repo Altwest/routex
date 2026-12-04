@@ -7,8 +7,8 @@
       "path": "routex/routex"
     },
     "depends": {
-			"acl": [ "luci-app-routex" ],
-			"uci": { "routex": true }
-		}
+      "acl": [ "luci-app-routex" ],
+      "uci": { "routex": true }
+    }
   }
 }
