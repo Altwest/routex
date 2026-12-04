@@ -78,7 +78,15 @@ var COUNTRY_NAMES = {
 	CH: 'Швейцария', AT: 'Австрия', CZ: 'Чехия', NO: 'Норвегия', IT: 'Италия',
 	ES: 'Испания', UA: 'Украина', RU: 'Россия', KZ: 'Казахстан', AE: 'ОАЭ',
 	HK: 'Гонконг', KR: 'Южная Корея', AU: 'Австралия', BG: 'Болгария', RO: 'Румыния',
-	MD: 'Молдова', GE: 'Грузия', AM: 'Армения', IE: 'Ирландия', BE: 'Бельгия', BY: 'Беларусь'
+	MD: 'Молдова', GE: 'Грузия', AM: 'Армения', IE: 'Ирландия', BE: 'Бельгия',
+	BY: 'Беларусь', PT: 'Португалия', GR: 'Греция', HU: 'Венгрия', SK: 'Словакия',
+	SI: 'Словения', HR: 'Хорватия', RS: 'Сербия', DK: 'Дания', IS: 'Исландия',
+	LU: 'Люксембург', MT: 'Мальта', CY: 'Кипр', IL: 'Израиль', BR: 'Бразилия',
+	IN: 'Индия', MX: 'Мексика', AR: 'Аргентина', CL: 'Чили', TW: 'Тайвань',
+	VN: 'Вьетнам', TH: 'Таиланд', ID: 'Индонезия', MY: 'Малайзия', PH: 'Филиппины',
+	NZ: 'Новая Зеландия', ZA: 'ЮАР', EG: 'Египет', SA: 'Саудовская Аравия',
+	QA: 'Катар', UZ: 'Узбекистан', AZ: 'Азербайджан', KG: 'Киргизия', AL: 'Албания',
+	BA: 'Босния и Герцеговина', ME: 'Черногория', MK: 'Северная Македония'
 };
 
 var COUNTRY_KEYWORDS = [
@@ -148,6 +156,15 @@ function detectCountryFromOutbound(outbound) {
 	return null;
 }
 
+function countryCodeToEmoji(code) {
+	if (!code || code.length !== 2) return '';
+	var c = code.toUpperCase();
+	var a = c.charCodeAt(0) - 65;
+	var b = c.charCodeAt(1) - 65;
+	if (a < 0 || a > 25 || b < 0 || b > 25) return '';
+	return String.fromCodePoint(0x1F1E6 + a, 0x1F1E6 + b);
+}
+
 function renderOutboundBadge(outbound) {
 	if (!outbound) return E('span', {}, _('outbound unknown'));
 	var country = detectCountryFromOutbound(outbound);
@@ -156,8 +173,14 @@ function renderOutboundBadge(outbound) {
 	if (FLAG_SVGS[country.code]) {
 		flagEl.innerHTML = FLAG_SVGS[country.code];
 	} else {
-		flagEl.textContent = country.code;
-		flagEl.className = 'rxsc-flag rxsc-flag-code';
+		var emoji = countryCodeToEmoji(country.code);
+		if (emoji) {
+			flagEl.textContent = emoji;
+			flagEl.className = 'rxsc-flag rxsc-flag-emoji';
+		} else {
+			flagEl.textContent = country.code;
+			flagEl.className = 'rxsc-flag rxsc-flag-code';
+		}
 	}
 	return E('span', { 'class': 'rxsc-country-badge', 'title': outbound }, [
 		flagEl,
@@ -168,6 +191,7 @@ function renderOutboundBadge(outbound) {
 function injectStyles() {
 	if (document.getElementById('rxsc-styles')) return;
 	var css = [
+		"@font-face { font-family: 'TwemojiCountryFlags'; src: url('/luci-static/resources/view/routex/fonts/TwemojiCountryFlags.woff2') format('woff2'); font-display: swap; }",
 		'.rxsc-root { --bg: #0f1117; --surface: #161922; --surface-soft: #1d212e; --border: #2a3042; --text: #e6e9f2; --muted: #9aa3b8; --accent: #3b82f6; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --info: #64748b; color: var(--text); font-family: system-ui, -apple-system, sans-serif; max-width: 1120px; margin: 0 auto; padding: 12px 0; }',
 		'.rxsc-root.rxsc-light { --bg: #f8fafc; --surface: #ffffff; --surface-soft: #f1f5f9; --border: #cbd5e1; --text: #0f172a; --muted: #475569; }',
 		'.rxsc-hero { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; text-align: center; margin-bottom: 16px; }',
@@ -207,6 +231,7 @@ function injectStyles() {
 		'.rxsc-svc-icon svg { width: 26px; height: 26px; display: block; }',
 		'.rxsc-country-badge { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; color: var(--text); font-weight: 500; }',
 		'.rxsc-flag { display: inline-flex; align-items: center; border-radius: 2px; overflow: hidden; box-shadow: 0 0 0 1px rgba(255,255,255,0.15); }',
+		'.rxsc-flag-emoji { font-family: "TwemojiCountryFlags", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; font-size: 16px; line-height: 1; box-shadow: none; }',
 		'.rxsc-flag-code { background: var(--surface); padding: 0 4px; font-size: 10px; font-weight: 700; }',
 		'.rxsc-svc-details { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; cursor: default; }',
 		'.rxsc-stage { display: inline-block; padding: 2px 6px; border-radius: 4px; margin-right: 4px; font-size: 11px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); }',
