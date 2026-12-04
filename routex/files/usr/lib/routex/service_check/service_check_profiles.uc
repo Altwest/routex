@@ -9,6 +9,67 @@ const USER_PATH = "/etc/routex/service-check-profiles.json";
 const VALID_KINDS = [ "http", "tcp", "udp", "udp_dns", "quic" ];
 const VALID_ROUTES = [ "any", "proxy", "direct" ];
 
+const DEFAULT_PROFILES = [
+	{ id: "telegram", name: "Telegram", category: "messenger", expected_route: "any", targets: [
+		{ kind: "http", host: "web.telegram.org", port: 443, url: "https://web.telegram.org/" },
+		{ kind: "http", host: "api.telegram.org", port: 443, url: "https://api.telegram.org/" },
+		{ kind: "http", host: "t.me", port: 443, url: "https://t.me/", optional: true }
+	]},
+	{ id: "youtube", name: "YouTube", category: "video", expected_route: "any", targets: [
+		{ kind: "http", host: "www.youtube.com", port: 443, url: "https://www.youtube.com/generate_204" },
+		{ kind: "http", host: "youtubei.googleapis.com", port: 443, url: "https://youtubei.googleapis.com/" },
+		{ kind: "http", host: "i.ytimg.com", port: 443, url: "https://i.ytimg.com/generate_204", optional: true }
+	]},
+	{ id: "instagram", name: "Instagram", category: "social", expected_route: "any", targets: [
+		{ kind: "http", host: "www.instagram.com", port: 443, url: "https://www.instagram.com/" },
+		{ kind: "http", host: "i.instagram.com", port: 443, url: "https://i.instagram.com/" },
+		{ kind: "http", host: "graph.instagram.com", port: 443, url: "https://graph.instagram.com/", optional: true }
+	]},
+	{ id: "discord", name: "Discord", category: "messenger", expected_route: "any", targets: [
+		{ kind: "http", host: "discord.com", port: 443, url: "https://discord.com/" },
+		{ kind: "http", host: "gateway.discord.gg", port: 443, url: "https://gateway.discord.gg/" },
+		{ kind: "http", host: "cdn.discordapp.com", port: 443, url: "https://cdn.discordapp.com/", optional: true }
+	]},
+	{ id: "whatsapp", name: "WhatsApp", category: "messenger", expected_route: "any", targets: [
+		{ kind: "http", host: "web.whatsapp.com", port: 443, url: "https://web.whatsapp.com/" },
+		{ kind: "tcp", host: "g.whatsapp.net", port: 5222 },
+		{ kind: "udp", host: "g.whatsapp.net", port: 443, optional: true }
+	]},
+	{ id: "github", name: "GitHub", category: "dev", expected_route: "any", targets: [
+		{ kind: "http", host: "github.com", port: 443, url: "https://github.com/" },
+		{ kind: "http", host: "api.github.com", port: 443, url: "https://api.github.com/" },
+		{ kind: "http", host: "raw.githubusercontent.com", port: 443, url: "https://raw.githubusercontent.com/", optional: true }
+	]},
+	{ id: "google", name: "Google", category: "search", expected_route: "any", targets: [
+		{ kind: "http", host: "www.gstatic.com", port: 443, url: "https://www.gstatic.com/generate_204" },
+		{ kind: "http", host: "www.google.com", port: 443, url: "https://www.google.com/generate_204" },
+		{ kind: "quic", host: "www.google.com", port: 443, url: "https://www.google.com/generate_204", optional: true }
+	]},
+	{ id: "gemini", name: "Gemini", category: "ai", expected_route: "any", targets: [
+		{ kind: "http", host: "gemini.google.com", port: 443, url: "https://gemini.google.com/" },
+		{ kind: "http", host: "aistudio.google.com", port: 443, url: "https://aistudio.google.com/" },
+		{ kind: "http", host: "generativelanguage.googleapis.com", port: 443, url: "https://generativelanguage.googleapis.com/", optional: true }
+	]},
+	{ id: "tiktok", name: "TikTok", category: "video", expected_route: "any", targets: [
+		{ kind: "http", host: "www.tiktok.com", port: 443, url: "https://www.tiktok.com/" },
+		{ kind: "http", host: "api16-normal-c-useast1a.tiktokv.com", port: 443, url: "https://api16-normal-c-useast1a.tiktokv.com/", optional: true }
+	]},
+	{ id: "facebook", name: "Facebook", category: "social", expected_route: "any", targets: [
+		{ kind: "http", host: "www.facebook.com", port: 443, url: "https://www.facebook.com/" },
+		{ kind: "http", host: "graph.facebook.com", port: 443, url: "https://graph.facebook.com/", optional: true }
+	]},
+	{ id: "x", name: "X", category: "social", expected_route: "any", targets: [
+		{ kind: "http", host: "x.com", port: 443, url: "https://x.com/" },
+		{ kind: "http", host: "api.x.com", port: 443, url: "https://api.x.com/", optional: true }
+	]},
+	{ id: "cloudflare", name: "Cloudflare", category: "network", expected_route: "any", targets: [
+		{ kind: "http", host: "cp.cloudflare.com", port: 443, url: "https://cp.cloudflare.com/generate_204" },
+		{ kind: "tcp", host: "1.1.1.1", port: 443 },
+		{ kind: "udp_dns", host: "1.1.1.1", port: 53, query: "cloudflare.com" },
+		{ kind: "quic", host: "cloudflare.com", port: 443, url: "https://cloudflare.com/", optional: true }
+	]}
+];
+
 function is_valid_host(h) {
 	if (type(h) != "string" || length(h) == 0 || length(h) > 253)
 		return false;
@@ -73,14 +134,16 @@ function validate_profiles(data) {
 function load_profiles() {
 	let path = fs.stat(USER_PATH) != null ? USER_PATH : BUILTIN_PATH;
 	let raw = fs.readfile(path);
-	if (!raw) return { version: 1, profiles: [], custom: false };
-	try {
-		let parsed = json(raw);
-		parsed.custom = (path == USER_PATH);
-		return parsed;
-	} catch (e) {
-		return { version: 1, profiles: [], custom: false };
+	if (raw) {
+		try {
+			let parsed = json(raw);
+			if (parsed && type(parsed.profiles) == "array" && length(parsed.profiles) > 0) {
+				parsed.custom = (path == USER_PATH);
+				return parsed;
+			}
+		} catch (e) {}
 	}
+	return { version: 1, profiles: DEFAULT_PROFILES, custom: false };
 }
 
 function save_profiles(data) {
