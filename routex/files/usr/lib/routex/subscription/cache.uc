@@ -1324,6 +1324,116 @@ function write_source_metadata(cache_dir, format_version, section, source_index,
 	save_cache(cache_dir, section, format_version, cache);
 }
 
+function _sc_norm_name(value) {
+	value = lc(replace(value == null ? "" : "" + value, /^[ \t\r\n]+|[ \t\r\n]+$/g, ""));
+	return replace(value, /[ \t]+/g, " ");
+}
+
+function _sc_short_label(title) {
+	let s = replace(as_string(title), /^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+	if (s == "") return "";
+	// Strip leading protocol/url noise if URL was passed
+	s = replace(s, /^https?:\/\//i, "");
+	s = replace(s, /\/.*$/, "");
+	s = replace(s, /[ \t]+/g, " ");
+	if (length(s) > 28)
+		s = substr(s, 0, 28);
+	return s;
+}
+
+function _sc_source_index(section, file_name) {
+	let prefix = section + "-subscription-";
+	if (index(file_name, prefix) != 0)
+		return 0;
+	let rest = substr(file_name, length(prefix));
+	rest = replace(rest, /\.json$/, "");
+	let value = int(rest, 10);
+	return value > 0 ? value : 0;
+}
+
+function _sc_enrich_sources(section, cache, result) {
+	let sub_dirs = [ "/tmp/sing-box/subscriptions", "/etc/routex/subscription-cache" ];
+	let records = {};
+	let labels = {};
+	let source_count = 0;
+
+	for (let dir in sub_dirs) {
+		let files = fs.lsdir(dir);
+		if (type(files) != "array") continue;
+		for (let name in files) {
+			if (index(name, ".metadata.json") >= 0) {
+				let base = replace(name, /\.metadata\.json$/, ".json");
+				let idx = _sc_source_index(section, base);
+				if (idx < 1) continue;
+				let meta = read_json(dir + "/" + name);
+				if (type(meta) == "object") {
+					let raw_title = meta.profile_title || meta["profile-title"] || meta.title || meta.name || meta.url || "";
+					let lbl = _sc_short_label(raw_title);
+					if (lbl != "" && labels["" + idx] == null)
+						labels["" + idx] = lbl;
+				}
+				continue;
+			}
+			let idx = _sc_source_index(section, name);
+			if (idx < 1) continue;
+			let parsed = read_json(dir + "/" + name);
+			if (type(parsed) != "object" || type(parsed.outbounds) != "array") continue;
+			if (records["" + idx] == null) {
+				records["" + idx] = [];
+				source_count++;
+			}
+			for (let ob in parsed.outbounds) {
+				if (type(ob) == "object")
+					push(records["" + idx], ob);
+			}
+		}
+	}
+
+	if (source_count < 2)
+		return;
+
+	let name_to_idx = {};
+	let link_to_idx = {};
+	for (let idx_str, outbounds in records) {
+		let idx = int(idx_str, 10);
+		if (labels[idx_str] == null)
+			labels[idx_str] = "Sub #" + idx;
+		for (let ob in outbounds) {
+			for (let raw_n in [ ob.remark, ob.tag, ob.name ]) {
+				let k = _sc_norm_name(raw_n);
+				if (k == "") continue;
+				if (name_to_idx[k] == null) name_to_idx[k] = [];
+				if (index(name_to_idx[k], idx) < 0) push(name_to_idx[k], idx);
+			}
+			let link = as_string(ob.share_link != null ? ob.share_link : ob.link);
+			if (link != "")
+				link_to_idx[link] = (link_to_idx[link] != null && link_to_idx[link] != idx) ? 0 : idx;
+		}
+	}
+
+	let links = object_or_empty(cache.links);
+	let sources = {};
+	for (let tag, disp in result.names) {
+		let idx = 0;
+		let link = links[tag];
+		if (link != null && link_to_idx[link])
+			idx = link_to_idx[link];
+		if (idx < 1) {
+			for (let k in [ _sc_norm_name(disp), _sc_norm_name(tag) ]) {
+				if (k != "" && type(name_to_idx[k]) == "array" && length(name_to_idx[k]) == 1) {
+					idx = name_to_idx[k][0];
+					break;
+				}
+			}
+		}
+		if (idx > 0)
+			sources[tag] = idx;
+	}
+
+	result.sources = sources;
+	result.source_labels = labels;
+}
+
 function get_outbound_metadata(cache_dir, section, legacy_path) {
 	let cache = load_cache(cache_dir, section);
 	let metadata = cache.outboundMetadata;
@@ -1362,6 +1472,7 @@ function get_outbound_metadata(cache_dir, section, legacy_path) {
 		}
 	}
 
+	_sc_enrich_sources(section, cache, result);
 	write_stdout_json(result);
 }
 
