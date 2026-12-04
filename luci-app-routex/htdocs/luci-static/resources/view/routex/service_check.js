@@ -78,7 +78,7 @@ var COUNTRY_NAMES = {
 	CH: 'Швейцария', AT: 'Австрия', CZ: 'Чехия', NO: 'Норвегия', IT: 'Италия',
 	ES: 'Испания', UA: 'Украина', RU: 'Россия', KZ: 'Казахстан', AE: 'ОАЭ',
 	HK: 'Гонконг', KR: 'Южная Корея', AU: 'Австралия', BG: 'Болгария', RO: 'Румыния',
-	MD: 'Молдова', GE: 'Грузия', AM: 'Армения', IE: 'Ирландия', BE: 'Бельгия'
+	MD: 'Молдова', GE: 'Грузия', AM: 'Армения', IE: 'Ирландия', BE: 'Бельгия', BY: 'Беларусь'
 };
 
 var COUNTRY_KEYWORDS = [
@@ -95,7 +95,8 @@ var COUNTRY_KEYWORDS = [
 	['ES', /испан|spain|madrid|barcelona/i], ['UA', /украин|ukraine|kyiv/i],
 	['RU', /росси|russia|moscow|москв/i], ['KZ', /казахстан|kazakhstan|almaty/i],
 	['AE', /оаэ|uae|dubai|дубай/i], ['HK', /гонконг|hong kong/i],
-	['BG', /болгар|bulgaria|sofia/i], ['RO', /румын|romania|bucharest/i]
+	['BG', /болгар|bulgaria|sofia/i], ['RO', /румын|romania|bucharest/i],
+	['BY', /беларус|belarus|minsk|минск/i]
 ];
 
 var FLAG_SVGS = {
@@ -120,7 +121,8 @@ var FLAG_SVGS = {
 	BG: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="21" height="5" fill="#fff"/><rect y="5" width="21" height="5" fill="#00966E"/><rect y="10" width="21" height="5" fill="#D62612"/></svg>',
 	RO: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="7" height="15" fill="#002B7F"/><rect x="7" width="7" height="15" fill="#FCD116"/><rect x="14" width="7" height="15" fill="#CE1126"/></svg>',
 	ES: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="21" height="3.8" fill="#AA151B"/><rect y="3.8" width="21" height="7.4" fill="#F1BF00"/><rect y="11.2" width="21" height="3.8" fill="#AA151B"/></svg>',
-	CZ: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="21" height="7.5" fill="#fff"/><rect y="7.5" width="21" height="7.5" fill="#D7141A"/><polygon points="0,0 10,7.5 0,15" fill="#11457E"/></svg>'
+	CZ: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="21" height="7.5" fill="#fff"/><rect y="7.5" width="21" height="7.5" fill="#D7141A"/><polygon points="0,0 10,7.5 0,15" fill="#11457E"/></svg>',
+	BY: '<svg viewBox="0 0 21 15" width="18" height="13"><rect width="21" height="10" fill="#CF101A"/><rect y="10" width="21" height="5" fill="#007C30"/><rect width="3.2" height="15" fill="#fff"/><path d="M0.6 1.5l1 1.5-1 1.5 1 1.5-1 1.5 1 1.5-1 1.5 1 1.5-1 1.5" stroke="#CF101A" stroke-width="0.9" fill="none"/></svg>'
 };
 
 function detectCountryFromOutbound(outbound) {
@@ -210,10 +212,13 @@ function injectStyles() {
 		'.rxsc-stage { display: inline-block; padding: 2px 6px; border-radius: 4px; margin-right: 4px; font-size: 11px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); }',
 		'.rxsc-progress { width: 100%; height: 8px; background: var(--surface-soft); border-radius: 999px; overflow: hidden; margin: 8px 0; }',
 		'.rxsc-progress-bar { height: 100%; background: var(--accent); transition: width 0.2s; }',
-		'.rxsc-table { width: 100%; border-collapse: collapse; font-size: 12px; }',
-		'.rxsc-table th, .rxsc-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }',
-		'.rxsc-table th { color: var(--muted); font-weight: 600; }',
-		'.rxsc-fastest { background: rgba(34,197,94,0.1); }',
+		'.rxsc-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; background: var(--surface-soft) !important; border: 1px solid var(--border) !important; border-radius: 10px; overflow: hidden; color: var(--text) !important; }',
+		'.rxsc-table thead, .rxsc-table tbody, .rxsc-table tr { background: transparent !important; border: none !important; }',
+		'.rxsc-table th, .rxsc-table td { text-align: left; padding: 10px 12px !important; border: none !important; border-bottom: 1px solid var(--border) !important; background: transparent !important; color: var(--text) !important; vertical-align: middle; }',
+		'.rxsc-table thead th { background: var(--surface) !important; color: var(--muted) !important; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; }',
+		'.rxsc-table tbody tr:last-child td { border-bottom: none !important; }',
+		'.rxsc-table tbody tr:hover td { background: rgba(59,130,246,0.08) !important; }',
+		'.rxsc-fastest td { background: rgba(34,197,94,0.12) !important; }',
 		'.rxsc-pre { background: var(--surface-soft); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 11px; overflow-x: auto; white-space: pre-wrap; color: var(--text); }'
 	].join('\n');
 	var style = document.createElement('style');
