@@ -30,7 +30,9 @@ sync_service_triggers_payload() {
 }
 
 start_service() {
-    [ -x /usr/bin/routex ] && /usr/bin/routex dpi_lab_boot_cleanup >/dev/null 2>&1 || true
+    if [ -x /usr/bin/routex ]; then
+        /usr/bin/routex dpi_lab_boot_cleanup >/dev/null 2>&1 || true
+    fi
     initd_ucode start-service "$1" "$$"
     ROUTEX_LAST_START_STATUS="$?"
     return "$ROUTEX_LAST_START_STATUS"

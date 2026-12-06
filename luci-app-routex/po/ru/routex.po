@@ -4062,9 +4062,6 @@ msgstr "Лучшая стратегия"
 msgid "Winner"
 msgstr "Победитель"
 
-msgid "Clear History"
-msgstr "Очистить историю"
-
 msgid "Operating Mode: "
 msgstr "Режим работы: "
 
