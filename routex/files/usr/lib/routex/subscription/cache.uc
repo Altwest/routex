@@ -451,6 +451,9 @@ function user_agent_supported(user_agent, default_user_agent) {
 		return false;
 	if (user_agent == default_user_agent)
 		return true;
+	if (match(user_agent, /^sing-box\/[0-9A-Za-z._-]+$/) != null &&
+			match(default_user_agent, /^sing-box\//) != null)
+		return true;
 
 	return auto_user_agents[user_agent] == true;
 }
