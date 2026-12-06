@@ -123,8 +123,8 @@ function probe_dns(host, mode, resolver) {
 		code = r.code;
 		out = r.out;
 		for (let line in split(out, /\r?\n/)) {
-			let m = match(line, /Address(?:\s+\d+)?:\s*(\d+\.\d+\.\d+\.\d+)/);
-			if (m && m[1] && m[1] != srv) push(ips, m[1]);
+			let m = match(line, /Address(\s+[0-9]+)?:[ \t]*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+			if (m && m[2] && m[2] != srv) push(ips, m[2]);
 		}
 	} else {
 		return { ok: false, ms: 0, ip: null, ips: [], fakeip: false, error_code: "dns_failure", error_detail: "dig/nslookup not installed" };

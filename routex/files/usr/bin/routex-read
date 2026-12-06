@@ -30,7 +30,8 @@ const READ_CONFIG = {
 	gaming_preset_action: [ "catalog", "status", "preview", "preview_remove", "plan" ],
 	history_action: [ "list", "overlay_backup_info" ],
 	doctor_action: [ "status", "history_list", "history_get", "report", "job_status", "service_check_propose" ],
-	service_check_action: [ "overview", "doctor_handoff", "dns_chain", "job_status", "history_list", "history_get", "report_export", "profiles_get", "profiles_validate" ]
+	service_check_action: [ "overview", "doctor_handoff", "dns_chain", "job_status", "history_list", "history_get", "report_export", "profiles_get", "profiles_validate" ],
+	dpi_lab_action: [ "overview", "status", "job_status", "services_list", "catalog_list", "comparison", "history_list", "history_get", "settings_get", "restore_points" ]
 };
 function allowed(args) {
 	if (!length(args)) return false;

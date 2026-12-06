@@ -130,6 +130,12 @@ function show_help() {
 	print("                            Validate an NFQWS2 strategy and print JSON result\n");
 	print("    validate_byedpi_strategy_json\n");
 	print("                            Validate a ByeDPI ciadpi strategy and print JSON result\n");
+	print("    dpi_lab                 Show Smart DPI Lab overview (JSON)\n");
+	print("    dpi_lab_quick           Start Smart DPI Lab quick test\n");
+	print("    dpi_lab_smart           Start Smart DPI Lab smart selection\n");
+	print("    dpi_lab_full            Start Smart DPI Lab full test\n");
+	print("    dpi_lab_cleanup         Clean up Smart DPI Lab sandbox resources\n");
+	print("    dpi_lab_scheduler_tick  Run scheduled Smart DPI Lab check if due\n");
 }
 
 function command_spec(command) {
@@ -209,6 +215,13 @@ function command_spec(command) {
 		doctor_fix: [ "doctor/doctor.uc", "fix", 0 ],
 		doctor_report: [ "doctor/doctor.uc", "report", 0 ],
 		doctor_boot_check: [ "doctor/doctor.uc", "boot-check", 0 ],
+		dpi_lab: [ "dpi_lab/lab.uc", "overview", 0 ],
+		dpi_lab_quick: [ "dpi_lab/lab.uc", "quick", 0 ],
+		dpi_lab_full: [ "dpi_lab/lab.uc", "full", 0 ],
+		dpi_lab_smart: [ "dpi_lab/lab.uc", "smart", 0 ],
+		dpi_lab_cleanup: [ "dpi_lab/lab.uc", "cleanup", 0 ],
+		dpi_lab_boot_cleanup: [ "dpi_lab/lab.uc", "boot-cleanup", 0 ],
+		dpi_lab_scheduler_tick: [ "dpi_lab/lab.uc", "scheduler-tick", 0 ],
 		validate_nfqws_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws-strategy-json", 1 ],
 		validate_nfqws2_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws2-strategy-json", 1 ],
 		validate_byedpi_strategy_json: [ "providers/byedpi/validator.uc", "validate-json", 1 ],

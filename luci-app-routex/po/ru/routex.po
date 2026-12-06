@@ -4016,3 +4016,168 @@ msgstr "История проверок (последние 10 в RAM)"
 
 msgid "Clear History"
 msgstr "Очистить историю"
+
+msgid "Smart DPI Lab"
+msgstr "Smart DPI Lab"
+
+msgid "Lab Status"
+msgstr "Статус лаборатории"
+
+msgid "Tested / Successful"
+msgstr "Протестировано / Успешно"
+
+msgid "Best Quality Rating"
+msgstr "Общий рейтинг качества"
+
+msgid "Quick Test"
+msgstr "Быстрый тест"
+
+msgid "Smart Selection"
+msgstr "Интеллектуальный подбор"
+
+msgid "Full Test"
+msgstr "Полный тест"
+
+msgid "Emergency Stop"
+msgstr "Аварийная остановка"
+
+msgid "Clean Sandbox"
+msgstr "Очистить песочницу"
+
+msgid "Smart Recommendations"
+msgstr "Умные рекомендации"
+
+msgid "Safe Apply"
+msgstr "Безопасное применение"
+
+msgid "Comparison"
+msgstr "Сравнение"
+
+msgid "Best Component"
+msgstr "Лучший компонент"
+
+msgid "Best Strategy"
+msgstr "Лучшая стратегия"
+
+msgid "Winner"
+msgstr "Победитель"
+
+msgid "Clear History"
+msgstr "Очистить историю"
+
+msgid "Operating Mode: "
+msgstr "Режим работы: "
+
+msgid "Enable Automatic Scheduler"
+msgstr "Включить автоматический планировщик"
+
+msgid "Check Interval (hours): "
+msgstr "Интервал проверок (часов): "
+
+msgid "Max CPU Load (%): "
+msgstr "Макс. нагрузка CPU (%): "
+
+msgid "Min Free RAM (MB): "
+msgstr "Мин. свободной RAM (МБ): "
+
+msgid "Save Settings"
+msgstr "Сохранить настройки"
+
+msgid "Smart DPI Lab test started (%s)."
+msgstr "Тест Smart DPI Lab запущен (%s)."
+
+msgid "Failed to start test"
+msgstr "Не удалось запустить тест"
+
+msgid "Apply verified strategy with automatic backup and rollback protection?"
+msgstr "Применить проверенную стратегию с автоматическим резервным копированием и защитой отката?"
+
+msgid "Strategy applied and verified successfully."
+msgstr "Стратегия успешно применена и проверена."
+
+msgid "Apply failed"
+msgstr "Ошибка применения стратегии"
+
+msgid "Services"
+msgstr "Сервисы"
+
+msgid "History"
+msgstr "История"
+
+msgid "Installed"
+msgstr "Установлен"
+
+msgid "Sandbox resources cleaned."
+msgstr "Временные ресурсы песочницы очищены."
+
+msgid "Running isolated test: %s (%d/%d)"
+msgstr "Изолированное тестирование: %s (%d/%d)"
+
+msgid "No verified strategies yet. Run Quick Test or Smart Selection to evaluate Zapret and Zapret 2 in an isolated sandbox."
+msgstr "Подтверждённых стратегий пока нет. Запустите Быстрый тест или Интеллектуальный подбор для проверки Zapret и Zapret 2 в изолированной песочнице."
+
+msgid "Restore Points"
+msgstr "Точки восстановления"
+
+msgid "Created"
+msgstr "Создано"
+
+msgid "Strategy"
+msgstr "Стратегия"
+
+msgid "Roll back RouteX configuration to this restore point?"
+msgstr "Откатить конфигурацию RouteX к этой точке восстановления?"
+
+msgid "Configuration rolled back successfully."
+msgstr "Конфигурация успешно восстановлена."
+
+msgid "Rollback failed."
+msgstr "Ошибка отката конфигурации."
+
+msgid "Rollback"
+msgstr "Откатить"
+
+msgid "Service"
+msgstr "Сервис"
+
+msgid "Score"
+msgstr "Рейтинг"
+
+msgid "Not tested"
+msgstr "Не тестировался"
+
+msgid "Test"
+msgstr "Тест"
+
+msgid "Service Name"
+msgstr "Название сервиса"
+
+msgid "Failed to add service"
+msgstr "Не удалось добавить сервис"
+
+msgid "Add Service"
+msgstr "Добавить сервис"
+
+msgid "Details"
+msgstr "Подробности"
+
+msgid "Retest"
+msgstr "Повторить"
+
+msgid "Manual"
+msgstr "Ручной"
+
+msgid "Automatic"
+msgstr "Автоматический"
+
+msgid "Observer"
+msgstr "Наблюдательный"
+
+msgid "Smart DPI Lab settings saved."
+msgstr "Настройки Smart DPI Lab сохранены."
+
+msgid "Auto-apply verified best strategy (Automatic mode only)"
+msgstr "Автоматически применять лучшую проверенную стратегию (только в автоматическом режиме)"
+
+msgid "Scheduled Test Mode: "
+msgstr "Режим планового теста: "

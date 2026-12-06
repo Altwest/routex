@@ -45,6 +45,12 @@
         "/tmp/run/routex/service-check/*": [
           "read"
         ],
+        "/var/run/routex/dpi-lab/*": [
+          "read"
+        ],
+        "/tmp/run/routex/dpi-lab/*": [
+          "read"
+        ],
         "/usr/bin/routex-read": [
           "exec"
         ]
