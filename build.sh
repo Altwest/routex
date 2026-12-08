@@ -83,9 +83,30 @@ download_sdk_archive() {
   mkdir -p "$SDK_CACHE_DIR"
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
-    local mirror_url="${url/https:\/\/downloads.openwrt.org/https:\/\/mirror-03.infra.openwrt.org}"
-    curl --http1.1 --fail --location --connect-timeout 15 --speed-limit 20000 --speed-time 30 --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$url" || \
-      curl --http1.1 --fail --location --connect-timeout 15 --speed-limit 20000 --speed-time 30 --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$mirror_url"
+    local candidate_urls=()
+    if [[ "$url" == https://downloads.openwrt.org/* ]]; then
+      candidate_urls=(
+        "${url/https:\/\/downloads.openwrt.org/https:\/\/openwrt.mirror.garr.it\/openwrt}"
+        "${url/https:\/\/downloads.openwrt.org/https:\/\/mirrors.tuna.tsinghua.edu.cn\/openwrt}"
+        "${url/https:\/\/downloads.openwrt.org/https:\/\/mirror-03.infra.openwrt.org}"
+        "$url"
+      )
+    else
+      candidate_urls=("$url")
+    fi
+    local downloaded=0 candidate
+    for candidate in "${candidate_urls[@]}"; do
+      echo "Trying SDK mirror: $candidate" >&2
+      if curl --http1.1 --fail --location --connect-timeout 15 --speed-limit 200000 --speed-time 20 --retry 2 --retry-delay 2 --retry-all-errors -C - --output "$archive_path.part" "$candidate"; then
+        downloaded=1
+        break
+      fi
+      echo "Mirror failed or too slow, trying next: $candidate" >&2
+    done
+    if (( ! downloaded )); then
+      echo "Failed to download SDK from all mirrors: $url" >&2
+      exit 1
+    fi
     mv "$archive_path.part" "$archive_path"
   fi
   if [[ ! -f "$sums_path" ]]; then
