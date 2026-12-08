@@ -60,13 +60,11 @@ jobs:
   openwrt-runtime-smoke:
     name: OpenWrt runtime smoke (ucode & busybox ash)
     runs-on: ubuntu-24.04
-    container:
-      image: openwrt/rootfs:x86_64-24.10.0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Run OpenWrt ucode & subscription cache smoke tests
         run: |
-          sh tests/test_openwrt_runtime.sh
-          sh tests/test_install.sh
+          docker run --rm -v "$PWD:/work" -w /work openwrt/rootfs:x86-64-24.10.0 \
+            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_install.sh'
