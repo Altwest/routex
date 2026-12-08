@@ -3212,6 +3212,8 @@ function rollback_routex_self_update(prev_version, rb_files, backup_config, was_
 		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
 	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
 	if (was_running) {
+		if (file_exists(SERVICE_INIT))
+			command_success_from_args([ SERVICE_INIT, "enable" ]);
 		restart_routex_after_successful_change();
 		if (!wait_routex_running_after_sing_box_change())
 			rb_ok = false;
