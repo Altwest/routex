@@ -54,7 +54,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/routex/openwrt-sdk
-          key: openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-${{ hashFiles('build.sh') }}
+          key: openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3
           restore-keys: |
             openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
 

@@ -84,8 +84,8 @@ download_sdk_archive() {
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
     local mirror_url="${url/https:\/\/downloads.openwrt.org/https:\/\/mirror-03.infra.openwrt.org}"
-    curl --http1.1 --fail --location --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$mirror_url" || \
-      curl --http1.1 --fail --location --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$url"
+    curl --http1.1 --fail --location --connect-timeout 15 --speed-limit 20000 --speed-time 30 --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$url" || \
+      curl --http1.1 --fail --location --connect-timeout 15 --speed-limit 20000 --speed-time 30 --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$mirror_url"
     mv "$archive_path.part" "$archive_path"
   fi
   if [[ ! -f "$sums_path" ]]; then
