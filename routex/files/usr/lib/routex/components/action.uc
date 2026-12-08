@@ -2232,18 +2232,74 @@ function restore_sing_box_after_failed_package_install(target_package, previous_
 	return restore_status;
 }
 
+function backup_core_pkg_db(dir) {
+	if (as_string(dir) == "")
+		return false;
+	ensure_dir(dir);
+	if (is_apk()) {
+		if (file_exists("/lib/apk/db/installed"))
+			command_success_from_args([ "cp", "-f", "/lib/apk/db/installed", dir + "/apk.installed.bak" ]);
+		if (file_exists("/etc/apk/world"))
+			command_success_from_args([ "cp", "-f", "/etc/apk/world", dir + "/apk.world.bak" ]);
+		return true;
+	}
+	if (file_exists("/usr/lib/opkg/status"))
+		command_success_from_args([ "cp", "-f", "/usr/lib/opkg/status", dir + "/opkg.status.bak" ]);
+	ensure_dir(dir + "/opkg-info");
+	command_success("cp -a /usr/lib/opkg/info/sing-box* /usr/lib/opkg/info/tachyon-core* " + shell_quote(dir + "/opkg-info/") + " 2>/dev/null || true");
+	return true;
+}
+
+function restore_core_pkg_db(dir) {
+	if (as_string(dir) == "" || !file_exists(dir))
+		return false;
+	if (is_apk()) {
+		if (file_exists(dir + "/apk.installed.bak"))
+			command_success_from_args([ "cp", "-f", dir + "/apk.installed.bak", "/lib/apk/db/installed" ]);
+		if (file_exists(dir + "/apk.world.bak"))
+			command_success_from_args([ "cp", "-f", dir + "/apk.world.bak", "/etc/apk/world" ]);
+		return true;
+	}
+	if (file_exists(dir + "/opkg-info"))
+		command_success("cp -a " + shell_quote(dir + "/opkg-info/.") + " /usr/lib/opkg/info/ 2>/dev/null || true");
+	if (file_exists(dir + "/opkg.status.bak"))
+		return command_success_from_args([ "cp", "-f", dir + "/opkg.status.bak", "/usr/lib/opkg/status" ]);
+	return false;
+}
+
 function fail_package_sing_box_install(action, tiny, reason, current_version, latest_version,
 	target_package, previous_variant, backup_binary, backup_cronet, previous_marker, previous_version_state, cronet_touched) {
 	reason = package_failure_message(reason);
-	let restored = restore_sing_box_after_failed_package_install(
-		target_package,
-		previous_variant,
-		backup_binary,
-		backup_cronet,
-		previous_marker,
-		previous_version_state,
-		cronet_touched
-	);
+	let restored = false;
+	if (previous_variant == "tachyon-core") {
+		pkg_remove_sing_box_conflict(target_package);
+		remove_file("/usr/bin/sing-box");
+		restored = as_string(backup_binary) != "" && restore_file_backup("/usr/bin/tachyon-core", backup_binary);
+		if (restored)
+			command_success_from_args([ "chmod", "0755", "/usr/bin/tachyon-core" ]);
+		restore_core_pkg_db(tmp_dir + "/core-db-bak");
+		restore_sing_box_variant_state(previous_marker, previous_version_state);
+		if (file_exists(tmp_dir + "/core-cfg-bak")) {
+			command_success_from_args([ "cp", "-f", tmp_dir + "/core-cfg-bak", CONFIG_FILE ]);
+			command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
+		}
+		install_managed_sing_box_service_script(true);
+		restart_routex_after_successful_change();
+		clear_version_caches();
+	} else {
+		restored = restore_sing_box_after_failed_package_install(
+			target_package,
+			previous_variant,
+			backup_binary,
+			backup_cronet,
+			previous_marker,
+			previous_version_state,
+			cronet_touched
+		);
+		if (restored && !pkg_is_installed(previous_variant == "tiny" ? "sing-box-tiny" : previous_variant == "extended" ? "sing-box-extended" : "sing-box"))
+			restore_core_pkg_db(tmp_dir + "/core-db-bak");
+		restart_routex_after_successful_change();
+	}
 
 	let prefix = tiny ? "sing-box-tiny" : "Stable sing-box";
 	if (restored)
@@ -2618,6 +2674,9 @@ function install_sing_box_extended_package(action) {
 	if (isolated_extended_apk_update && !isolated_apk_update_ready(package_file))
 		action_fail("sing_box", action, package_failure_message("Cannot prepare verified Extended rollback in RAM; running service was not changed"), current_version, latest_version);
 	stop_routex_before_sing_box_change();
+	backup_core_pkg_db(tmp_dir + "/core-db-bak");
+	if (file_exists(CONFIG_FILE))
+		command_success_from_args([ "cp", "-f", CONFIG_FILE, tmp_dir + "/core-cfg-bak" ]);
 	if (ram_backup && !wait_ram_core_stopped())
 		action_fail("sing_box", action, "Previous sing-box process did not stop; existing package files were not removed", current_version, latest_version);
 	prepare_sing_box_package_service_install();
@@ -2815,6 +2874,9 @@ function install_sing_box_extended(action, compressed) {
 			action_fail("sing_box", action, "Cannot verify exact offline core rollback; running service was not changed", current_version, latest_version);
 	}
 	stop_routex_before_sing_box_change();
+	backup_core_pkg_db(tmp_dir + "/core-db-bak");
+	if (file_exists(CONFIG_FILE))
+		command_success_from_args([ "cp", "-f", CONFIG_FILE, tmp_dir + "/core-cfg-bak" ]);
 	let new_version = validate_sing_box_extended_binary(tmp_binary, tmp_dir);
 	if (new_version == "") {
 		remove_file(tmp_binary);
@@ -2982,6 +3044,9 @@ function install_package_sing_box(action, tiny) {
 			action_fail("sing_box", action, "Cannot verify exact offline core rollback; running service was not changed", current_version, latest_version);
 	}
 	stop_routex_before_sing_box_change();
+	backup_core_pkg_db(tmp_dir + "/core-db-bak");
+	if (file_exists(CONFIG_FILE))
+		command_success_from_args([ "cp", "-f", CONFIG_FILE, tmp_dir + "/core-cfg-bak" ]);
 
 	let backup_binary = "";
 	let backup_cronet = "";
@@ -3647,6 +3712,9 @@ function install_tachyon_core(action) {
 		stage_previous_sing_box_package(current_variant, action, false);
 
 	stop_routex_before_sing_box_change();
+	backup_core_pkg_db(tmp_dir + "/core-db-bak");
+	if (file_exists(CONFIG_FILE))
+		command_success_from_args([ "cp", "-f", CONFIG_FILE, tmp_dir + "/core-cfg-bak" ]);
 
 	let backup_binary = "";
 	let backup_sb = "";
@@ -3685,8 +3753,11 @@ function install_tachyon_core(action) {
 	if (!installed_ok || read_tachyon_core_binary_version() == "") {
 		if (backup_binary != "" && file_exists(backup_binary))
 			restore_file_backup("/usr/bin/tachyon-core", backup_binary);
-		if (had_sing_box)
+		if (had_sing_box) {
 			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
+			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended"))
+				restore_core_pkg_db(tmp_dir + "/core-db-bak");
+		}
 		else {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);
 			restore_sing_box_service_from_marker(previous_marker);
@@ -3715,6 +3786,8 @@ function install_tachyon_core(action) {
 		if (had_sing_box) {
 			remove_tachyon_core_packages_and_files();
 			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
+			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended"))
+				restore_core_pkg_db(tmp_dir + "/core-db-bak");
 		}
 		else {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);

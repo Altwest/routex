@@ -492,7 +492,8 @@ prepare_trafira_migration() {
 	if [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
 		TRAFIRA_PREV_ROUTEX_CFG="$TRAFIRA_RB_DIR/routex.preexisting.config"
 		TRAFIRA_PREV_ROUTEX_CFG_MODE=$(file_mode_octal "$ROUTEX_ROOT/etc/config/routex")
-		cp -f "$ROUTEX_ROOT/etc/config/routex" "$TRAFIRA_PREV_ROUTEX_CFG" 2>/dev/null ||
+		cp -p "$ROUTEX_ROOT/etc/config/routex" "$TRAFIRA_PREV_ROUTEX_CFG" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/config/routex" "$TRAFIRA_PREV_ROUTEX_CFG" 2>/dev/null ||
 			fail 1 "$(t 'Failed to back up pre-existing /etc/config/routex before Trafira migration' 'Не удалось сохранить существующий /etc/config/routex перед миграцией Trafira')"
 		TRAFIRA_CREATED_ROUTEX_CFG=0
 	elif [ -f "$ROUTEX_ROOT/etc/config/trafira" ]; then
@@ -596,8 +597,10 @@ rollback_trafira_migration() {
 	if [ "$TRAFIRA_CREATED_ROUTEX_CFG" = 1 ]; then
 		rm -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/config/trafira.routex-backup"
 	elif [ -n "${TRAFIRA_PREV_ROUTEX_CFG:-}" ] && [ -f "$TRAFIRA_PREV_ROUTEX_CFG" ]; then
-		cp -f "$TRAFIRA_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || rb_ok=0
-		chmod "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		if ! cp -p "$TRAFIRA_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+			cp -f "$TRAFIRA_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || rb_ok=0
+			chmod "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		fi
 	fi
 	if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
 		rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
@@ -1428,7 +1431,7 @@ install_tachyon_core_binary() {
 		fi
 
 		local core_bak="$WORK/core-backup"
-		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha="" stopped_for_switch=0
+		local had_sb_bin=0 had_sb_init=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha="" stopped_for_switch=0
 		rm -rf "$core_bak"
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
 		backup_pkg_db "$core_bak"
@@ -1439,6 +1442,9 @@ install_tachyon_core_binary() {
 		if [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
 			prev_sb_sha=$(compute_sha256 "$ROUTEX_ROOT/usr/bin/sing-box" 2>/dev/null || true)
 			cp -f "$ROUTEX_ROOT/usr/bin/sing-box" "$core_bak/sing-box" 2>/dev/null && had_sb_bin=1
+		fi
+		if [ -f "$ROUTEX_ROOT/etc/init.d/sing-box" ]; then
+			cp -p "$ROUTEX_ROOT/etc/init.d/sing-box" "$core_bak/sing-box.init" 2>/dev/null && had_sb_init=1
 		fi
 		if [ -f "$ROUTEX_ROOT/usr/lib/libcronet.so" ]; then
 			cp -f "$ROUTEX_ROOT/usr/lib/libcronet.so" "$core_bak/libcronet.so" 2>/dev/null && had_cronet=1
@@ -1513,6 +1519,10 @@ install_tachyon_core_binary() {
 						warn "$(t 'Restored sing-box binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника sing-box')"
 				fi
 			fi
+			if [ "$had_sb_init" = 1 ]; then
+				mkdir -p "$ROUTEX_ROOT/etc/init.d"
+				cp -f "$core_bak/sing-box.init" "$ROUTEX_ROOT/etc/init.d/sing-box" && chmod 0755 "$ROUTEX_ROOT/etc/init.d/sing-box"
+			fi
 			if [ "$had_cronet" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/lib"
 				cp -f "$core_bak/libcronet.so" "$ROUTEX_ROOT/usr/lib/libcronet.so"
@@ -1558,8 +1568,7 @@ install_tachyon_core_binary() {
 install_sing_box_core_package() {
 	local prev_marker="" sb_ver=""
 	local core_bak="$WORK/core-sb-backup"
-	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0 prev_tc_sha=""
-
+	local had_tc_bin=0 had_tc_init=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0 prev_tc_sha=""
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
 	rm -rf "$core_bak"
 	mkdir -p "$core_bak"
@@ -1567,6 +1576,9 @@ install_sing_box_core_package() {
 	if [ "$PM" = "opkg" ]; then
 		mkdir -p "$core_bak/opkg-info"
 		cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/tachyon-core"* "$core_bak/opkg-info/" 2>/dev/null || true
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/init.d/tachyon-core" ]; then
+		cp -p "$ROUTEX_ROOT/etc/init.d/tachyon-core" "$core_bak/tachyon-core.init" 2>/dev/null && had_tc_init=1
 	fi
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$core_bak/routex.config" 2>/dev/null && had_cfg=1
@@ -1633,6 +1645,10 @@ install_sing_box_core_package() {
 					[ "$(compute_sha256 "$ROUTEX_ROOT/usr/bin/tachyon-core" 2>/dev/null || true)" = "$prev_tc_sha" ] ||
 						warn "$(t 'Restored tachyon-core binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника tachyon-core')"
 				fi
+			fi
+			if [ "$had_tc_init" = 1 ]; then
+				mkdir -p "$ROUTEX_ROOT/etc/init.d"
+				cp -f "$core_bak/tachyon-core.init" "$ROUTEX_ROOT/etc/init.d/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/etc/init.d/tachyon-core"
 			fi
 			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
