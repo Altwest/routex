@@ -545,13 +545,104 @@ verify_checksum_soft() {
 	[ "$actual" = "$expected" ]
 }
 
+update_state_dir() {
+	printf '%s' "${ROUTEX_STATE_DIR:-$ROUTEX_ROOT/etc/routex/update-state}"
+}
+
+write_update_state() {
+	local phase="$1" sdir sfile tmpfile
+	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
+	sdir=$(update_state_dir)
+	mkdir -p "$sdir"
+	sfile="$sdir/state"
+	tmpfile="$sdir/state.tmp"
+	{
+		printf 'STATE_PHASE=%s\n' "$phase"
+		printf 'STATE_OLD_VER=%s\n' "${ROLLBACK_OLD_VER:-}"
+		printf 'STATE_TARGET_VER=%s\n' "${VERSION:-}"
+		printf 'STATE_WAS_RUNNING=%s\n' "${UPDATE_WAS_RUNNING:-0}"
+		printf 'STATE_WAS_ENABLED=%s\n' "${UPDATE_WAS_ENABLED:-0}"
+		printf 'STATE_PKG_BACKEND=%s\n' "${ROLLBACK_PKG_BACKEND:-}"
+		printf 'STATE_PKG_APP=%s\n' "${ROLLBACK_PKG_APP:-}"
+		printf 'STATE_PKG_I18N=%s\n' "${ROLLBACK_PKG_I18N:-}"
+		printf 'STATE_CFG_BACKUP=%s\n' "${ROLLBACK_CFG_BACKUP:-}"
+		printf 'STATE_CORE_VARIANT=%s\n' "${ROLLBACK_CORE_VARIANT:-}"
+		printf 'STATE_CORE_VERSION=%s\n' "${ROLLBACK_CORE_VERSION:-}"
+	} >"$tmpfile" && mv -f "$tmpfile" "$sfile"
+}
+
+clear_update_state() {
+	local sdir
+	sdir=$(update_state_dir)
+	rm -rf "$sdir" 2>/dev/null || true
+}
+
+recover_interrupted_update() {
+	local sdir sfile
+	local STATE_PHASE="" STATE_OLD_VER="" STATE_TARGET_VER=""
+	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
+	local STATE_PKG_BACKEND="" STATE_PKG_APP="" STATE_PKG_I18N=""
+	local STATE_CFG_BACKUP="" STATE_CORE_VARIANT="" STATE_CORE_VERSION=""
+	local key val
+
+	sdir=$(update_state_dir)
+	sfile="$sdir/state"
+	[ -s "$sfile" ] || return 0
+
+	while IFS='=' read -r key val; do
+		case "$key" in
+		STATE_PHASE) STATE_PHASE="$val" ;;
+		STATE_OLD_VER) STATE_OLD_VER="$val" ;;
+		STATE_TARGET_VER) STATE_TARGET_VER="$val" ;;
+		STATE_WAS_RUNNING) STATE_WAS_RUNNING="$val" ;;
+		STATE_WAS_ENABLED) STATE_WAS_ENABLED="$val" ;;
+		STATE_PKG_BACKEND) STATE_PKG_BACKEND="$val" ;;
+		STATE_PKG_APP) STATE_PKG_APP="$val" ;;
+		STATE_PKG_I18N) STATE_PKG_I18N="$val" ;;
+		STATE_CFG_BACKUP) STATE_CFG_BACKUP="$val" ;;
+		STATE_CORE_VARIANT) STATE_CORE_VARIANT="$val" ;;
+		STATE_CORE_VERSION) STATE_CORE_VERSION="$val" ;;
+		esac
+	done <"$sfile"
+
+	case "$STATE_PHASE" in
+	prepared | "")
+		clear_update_state
+		return 0
+		;;
+	installing | backend_installed | rolling_back)
+		warn "$(t 'Detected interrupted RouteX update (phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (этап: %s); восстановление прежней версии %s' "$STATE_PHASE" "$STATE_OLD_VER")"
+		ROLLBACK_READY=1
+		ROLLBACK_DIR="$sdir/rollback"
+		ROLLBACK_OLD_VER="$STATE_OLD_VER"
+		ROLLBACK_PKG_BACKEND="$STATE_PKG_BACKEND"
+		ROLLBACK_PKG_APP="$STATE_PKG_APP"
+		ROLLBACK_PKG_I18N="$STATE_PKG_I18N"
+		ROLLBACK_CFG_BACKUP="$STATE_CFG_BACKUP"
+		ROLLBACK_CORE_VARIANT="$STATE_CORE_VARIANT"
+		ROLLBACK_CORE_VERSION="$STATE_CORE_VERSION"
+		UPDATE_WAS_RUNNING="$STATE_WAS_RUNNING"
+		UPDATE_WAS_ENABLED="$STATE_WAS_ENABLED"
+		rollback_failed_update "Recovered interrupted update from phase $STATE_PHASE" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
+		if [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
+			info "$(t 'Interrupted update recovery completed; RouteX %s is consistent' 'Восстановление после прерванного обновления завершено; RouteX %s в согласованном состоянии' "$STATE_OLD_VER")"
+			return 2
+		fi
+		fail 4 "$(t 'Failed to recover interrupted update; rollback materials preserved in %s' 'Не удалось восстановить прерванное обновление; материалы восстановления сохранены в %s' "$sdir")"
+		;;
+	esac
+	return 0
+}
+
 prepare_update_rollback_bundle() {
 	local old_ver="$1" old_app_ver="$2" old_i18n_ver="$3"
 	local rb_rel_json="" rb_sums="" rb_pkg_backend rb_pkg_app rb_pkg_i18n
 	local rb_url_backend rb_url_app rb_url_i18n rb_url_sums
+	local sdir
 
 	ROLLBACK_READY=0
-	ROLLBACK_DIR="$WORK/rollback"
+	sdir=$(update_state_dir)
+	ROLLBACK_DIR="$sdir/rollback"
 	ROLLBACK_OLD_VER="$old_ver"
 	ROLLBACK_PKG_BACKEND=""
 	ROLLBACK_PKG_APP=""
@@ -564,6 +655,7 @@ prepare_update_rollback_bundle() {
 	[ "$(vercmp "$old_ver" "$VERSION")" != 0 ] || return 0
 
 	step rollback-prep "$(t 'Preparing rollback bundle for RouteX %s' 'Подготовка комплекта восстановления RouteX %s' "$old_ver")"
+	rm -rf "$ROLLBACK_DIR"
 	mkdir -p "$ROLLBACK_DIR"
 
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
@@ -633,14 +725,17 @@ prepare_update_rollback_bundle() {
 	fi
 
 	ROLLBACK_READY=1
+	write_update_state "prepared"
 }
 
 rollback_failed_update() {
 	local orig_reason="$1" was_running="$2" was_enabled="$3"
 	local rb_ok=1
 
+	ROLLBACK_CONFIRMED=0
 	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
 
+	write_update_state "rolling_back"
 	warn "$(t 'Original update error: %s' 'Исходная ошибка обновления: %s' "$orig_reason")"
 	warn "$(t 'Rolling back RouteX to previous version %s' 'Откат RouteX к предыдущей версии %s' "$ROLLBACK_OLD_VER")"
 
@@ -704,9 +799,12 @@ rollback_failed_update() {
 	fi
 
 	if [ "$rb_ok" = 1 ]; then
+		ROLLBACK_CONFIRMED=1
+		clear_update_state
 		info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
 	else
-		warn "$(t 'Rollback result: automatic rollback to RouteX %s encountered errors; check %s' 'Результат отката: при автоматическом откате к RouteX %s возникли ошибки; проверьте %s' "$ROLLBACK_OLD_VER" "$LOG")"
+		ROLLBACK_CONFIRMED=0
+		warn "$(t 'Rollback result: automatic rollback to RouteX %s encountered errors; rollback materials preserved; check %s' 'Результат отката: при автоматическом откате к RouteX %s возникли ошибки; материалы восстановления сохранены; проверьте %s' "$ROLLBACK_OLD_VER" "$LOG")"
 	fi
 }
 
@@ -1121,7 +1219,12 @@ apply_selected_core_engine() {
 do_install_or_update() {
 	local old_ver old_app_ver old_i18n_ver need_i18n=0 was_running=0 was_enabled=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
-	local cfg_backup="" restart_failed=0
+	local cfg_backup="" restart_failed=0 rec_rc=0
+
+	recover_interrupted_update || rec_rc=$?
+	if [ "$rec_rc" = 2 ]; then
+		return 0
+	fi
 
 	old_ver=$(pkg_installed_version "routex")
 	old_app_ver=$(pkg_installed_version "luci-app-routex")
@@ -1208,6 +1311,8 @@ do_install_or_update() {
 
 	ensure_dependencies
 
+	UPDATE_WAS_RUNNING="$was_running"
+	UPDATE_WAS_ENABLED="$was_enabled"
 	prepare_update_rollback_bundle "$old_ver" "$old_app_ver" "$old_i18n_ver"
 
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
@@ -1218,6 +1323,7 @@ do_install_or_update() {
 	prepare_trafira_migration
 
 	step install "$(t 'Installing RouteX packages' 'Установка пакетов RouteX')"
+	write_update_state "installing"
 	if [ "$PM" = "apk" ]; then
 		if [ -f "$WORK/$pkg_i18n" ]; then
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
@@ -1238,6 +1344,7 @@ do_install_or_update() {
 			rollback_trafira_migration
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
 		fi
+		write_update_state "backend_installed"
 		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
 			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
@@ -1291,6 +1398,7 @@ do_install_or_update() {
 	fi
 
 	finalize_trafira_migration
+	clear_update_state
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"
 	if ! command -v sing-box >/dev/null 2>&1 && ! command -v tachyon-core >/dev/null 2>&1; then

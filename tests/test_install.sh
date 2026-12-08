@@ -259,6 +259,18 @@ install)
 		echo "Collected errors: simulated opkg failure" >&2
 		exit 1
 	fi
+	if [ -n "${MOCK_KILL_ON_PKG:-}" ]; then
+		for arg in "$@"; do
+			case "$arg" in
+			*"$MOCK_KILL_ON_PKG")
+				if [ -f "$ROUTEX_ROOT/var/lock/routex-install.lock/pid" ]; then
+					kill -9 "$(cat "$ROUTEX_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+				fi
+				exit 137
+				;;
+			esac
+		done
+	fi
 	if [ -n "${MOCK_FAIL_PKG:-}" ]; then
 		for arg in "$@"; do
 			case "$arg" in
@@ -599,6 +611,63 @@ assert_eq "$rc" "3" "Partial update on stopped service returns exit code 3"
 assert_file_contains "$SB_EVENTS" "routex_init:disable" "Rollback preserves disabled autostart state"
 assert_file_contains "$SB_EVENTS" "routex_init:stop" "Rollback keeps originally stopped service stopped"
 assert_file_not_contains "$SB_EVENTS" "routex_init:restart" "Rollback does NOT start originally stopped service"
+
+# ------------------------------------------------------------------------------
+# Test 21: Interruption after backend install + simulated reboot recovers cleanly
+# ------------------------------------------------------------------------------
+setup_sandbox "t21_interrupted_after_backend_reboot" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'original-config-before-crash\n' >"$SB_ROOT/etc/config/routex"
+printf 'stable\n' >"$SB_ROOT/etc/routex/sing-box-variant"
+printf '1.12.22\n' >"$SB_ROOT/etc/routex/sing-box-version"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="luci-app-routex_3.2.7.ipk" MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Simulated crash after backend install terminates installer non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=backend_installed" "Persistent state records backend_installed phase"
+routex_mid=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_mid" "3.2.7" "Backend was upgraded to 3.2.7 before crash (mixed state)"
+# Simulate reboot: wipe /tmp and stale lock dir, keeping persistent /etc/routex/update-state
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_OLD_VER=3.2.6" "State journal and rollback bundle survive reboot"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after reboot detects and recovers interrupted update"
+routex_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_rec" "3.2.6" "Recovered backend version is 3.2.6"
+assert_eq "$luci_rec" "3.2.6" "Recovered LuCI version is 3.2.6"
+assert_file_contains "$SB/recover.log" "Detected interrupted RouteX update (phase: backend_installed)" "Recovery logs detected interrupted phase"
+assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "Rollback state cleaned only after confirmed recovery"
+
+# ------------------------------------------------------------------------------
+# Test 22: Interruption during rollback preserves materials until confirmed
+# ------------------------------------------------------------------------------
+setup_sandbox "t22_interrupted_during_rollback_reboot" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'original-config-rollback-crash\n' >"$SB_ROOT/etc/config/routex"
+rc=0
+# LuCI 3.2.7 fails -> triggers rollback -> rollback crashes on routex_3.2.6.ipk
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" MOCK_KILL_ON_PKG="routex_3.2.6.ipk" MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Simulated crash during rollback terminates installer non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rolling_back" "Persistent state records rolling_back phase"
+assert_eq "$([ -f "$SB_ROOT/etc/routex/update-state/rollback/routex_3.2.6.ipk" ] && echo kept || echo gone)" "kept" "Rollback package materials preserved when rollback is interrupted"
+# Simulate reboot
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/recover2.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after rollback crash completes recovery"
+routex_rec2=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_rec2=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_rec2" "3.2.6" "Backend version restored to 3.2.6 after rollback crash"
+assert_eq "$luci_rec2" "3.2.6" "LuCI version restored to 3.2.6 after rollback crash"
+assert_file_contains "$SB/recover2.log" "Detected interrupted RouteX update (phase: rolling_back)" "Recovery logs detected rolling_back phase"
+assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "Rollback materials removed only after confirmed recovery"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
