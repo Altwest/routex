@@ -46,6 +46,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential curl fakeroot file gawk git patch perl tar unzip util-linux xz-utils zstd
 
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/routex/openwrt-sdk
+          key: openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-${{ hashFiles('build.sh') }}
+          restore-keys: |
+            openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
+
       - name: Build packages
         run: ./build.sh "${{ steps.meta.outputs.version }}" "$PWD/release"
 
