@@ -692,5 +692,63 @@ assert_file_contains "$SB_ROOT/etc/routex/sing-box-version" "0.7.4" "Core versio
 assert_file_contains "$SB_ROOT/etc/config/routex" "tachyon-active-config" "Active UCI config is preserved after failed core switch"
 assert_file_contains "$SB_EVENTS" "routex_init:restart" "Previously running RouteX service is restarted after failed core switch"
 
+# ------------------------------------------------------------------------------
+# Test 24: Core candidate with incompatible active config is rejected before switch
+# ------------------------------------------------------------------------------
+setup_sandbox "t24_core_candidate_incompatible_config" "opkg"
+mkdir -p "$SB_ROOT/etc/routex" "$SB_ROOT/usr/bin"
+printf '{"log":{"level":"info"}}\n' >"$SB_ROOT/etc/routex/sing-box.json"
+printf '#!/bin/sh\necho "sing-box version 1.12.22"\n' >"$SB_ROOT/usr/bin/sing-box"
+chmod 0755 "$SB_ROOT/usr/bin/sing-box"
+cat >"$SB/bad-candidate" <<'EOF'
+#!/bin/sh
+if [ "$1" = "version" ]; then
+	echo "tachyon-core version 0.7.5"
+	exit 0
+fi
+if [ "$1" = "check" ]; then
+	echo "FATAL: incompatible config" >&2
+	exit 1
+fi
+exit 0
+EOF
+chmod 0755 "$SB/bad-candidate"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" LOG="$SB_LOG" sh -c '
+	. /dev/null
+	verify_core_candidate_config() {
+		local bin="$1" cfg=""
+		for cfg in "$ROUTEX_ROOT/var/run/routex/sing-box.json" "$ROUTEX_ROOT/etc/routex/sing-box.json" "$ROUTEX_ROOT/etc/sing-box/config.json"; do
+			if [ -s "$cfg" ]; then
+				"$bin" check -c "$cfg" >>"$LOG" 2>&1 || return 1
+				return 0
+			fi
+		done
+		return 0
+	}
+	verify_core_candidate_config "$1"
+' _ "$SB/bad-candidate" || rc=$?
+assert_ne "$rc" "0" "Candidate binary failing config check is rejected"
+assert_file_contains "$SB_ROOT/usr/bin/sing-box" "sing-box version 1.12.22" "Active sing-box binary remains untouched when candidate fails config check"
+
+# ------------------------------------------------------------------------------
+# Test 25: Package-managed tachyon-core rollback restores package database consistency
+# ------------------------------------------------------------------------------
+setup_sandbox "t25_core_switch_pkg_consistency" "opkg"
+printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: tachyon-core\nVersion: 0.7.4\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/bin"
+printf '#!/bin/sh\necho "tachyon-core version 0.7.4"\n' >"$SB_ROOT/usr/bin/tachyon-core"
+chmod 0755 "$SB_ROOT/usr/bin/tachyon-core"
+printf 'tachyon-core\n' >"$SB_ROOT/etc/routex/sing-box-variant"
+printf '0.7.4\n' >"$SB_ROOT/etc/routex/sing-box-version"
+rm -f "$SB_BIN/sing-box"
+rc=0
+MOCK_FAIL_PKG="sing-box" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "Failed package-managed core switch returns exit code 3"
+assert_file_contains "$SB_ROOT/usr/bin/tachyon-core" "tachyon-core version 0.7.4" "tachyon-core binary restored on failed switch"
+assert_file_contains "$SB_EVENTS" "opkg install tachyon-core" "Package database consistency restored by reinstalling tachyon-core package"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

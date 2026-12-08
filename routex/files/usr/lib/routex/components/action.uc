@@ -3115,6 +3115,57 @@ function verify_routex_sha256sums(latest_version, files) {
 	return true;
 }
 
+const UPDATE_STATE_DIR = getenv("ROUTEX_STATE_DIR") || "/etc/routex/update-state";
+
+function write_routex_update_state(phase, prev_version, latest_version, was_running, backup_config, rb_files) {
+	ensure_dir(UPDATE_STATE_DIR);
+	let state_obj = {
+		phase: phase,
+		prev_version: prev_version,
+		latest_version: latest_version,
+		was_running: was_running ? 1 : 0,
+		backup_config: backup_config || "",
+		rb_files: rb_files || []
+	};
+	let tmp_state = UPDATE_STATE_DIR + "/state.json.tmp";
+	if (write_file(tmp_state, sprintf("%J\n", state_obj)))
+		command_success_from_args([ "mv", "-f", tmp_state, UPDATE_STATE_DIR + "/state.json" ]);
+}
+
+function clear_routex_update_state() {
+	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR ]);
+}
+
+function recover_interrupted_routex_self_update() {
+	let state_path = UPDATE_STATE_DIR + "/state.json";
+	if (!file_exists(state_path))
+		return false;
+	let raw = read_file(state_path);
+	let st = null;
+	try {
+		st = json(raw);
+	} catch (e) {
+		st = null;
+	}
+	if (st == null || !st.phase) {
+		clear_routex_update_state();
+		return false;
+	}
+	if (st.phase == "prepared") {
+		clear_routex_update_state();
+		return false;
+	}
+	updates_log("Detected interrupted RouteX self-update (phase: " + st.phase + "); recovering previous version " + st.prev_version, "warn");
+	write_routex_update_state("rolling_back", st.prev_version, st.latest_version, st.was_running == 1, st.backup_config, st.rb_files);
+	let ok = rollback_routex_self_update(st.prev_version, st.rb_files || [], st.backup_config || "", st.was_running == 1, "Recovered interrupted LuCI self-update from phase " + st.phase);
+	if (ok) {
+		clear_routex_update_state();
+		action_success("routex", "install", "Recovered interrupted RouteX self-update and restored " + st.prev_version, st.prev_version, st.latest_version, 0, "recovered");
+	}
+	action_fail("routex", "install", "Failed to recover interrupted RouteX self-update; rollback materials preserved in " + UPDATE_STATE_DIR, st.prev_version, st.latest_version);
+	return true;
+}
+
 function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason) {
 	updates_log("Original RouteX self-update error: " + reason, "error");
 	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
@@ -3150,6 +3201,7 @@ function rollback_routex_self_update(prev_version, rb_files, backup_config, was_
 }
 
 function install_routex() {
+	recover_interrupted_routex_self_update();
 	let latest_version = latest_routex_version();
 	if (latest_version == "")
 		latest_version = "unknown";
@@ -3181,8 +3233,10 @@ function install_routex() {
 		action_fail("routex", "install", "SHA256 verification failed for RouteX release packages", ROUTEX_VERSION, latest_version);
 
 	let backup_config = "";
+	let rb_dir = UPDATE_STATE_DIR + "/rollback";
+	ensure_dir(rb_dir);
 	if (file_exists(CONFIG_FILE)) {
-		backup_config = tmp_dir + "/routex.config.backup." + owner_pid();
+		backup_config = rb_dir + "/routex.config.backup";
 		if (!command_success_from_args([ "cp", "-f", CONFIG_FILE, backup_config ]))
 			action_fail("routex", "install", "Failed to back up /etc/config/routex before self-update", prev_version, latest_version);
 	}
@@ -3193,8 +3247,6 @@ function install_routex() {
 		let prev_release = resolve_routex_release(prev_version);
 		if (prev_release == null)
 			action_fail("routex", "install", "Cannot prepare rollback bundle for RouteX " + prev_version + "; aborting before modifying system", prev_version, latest_version);
-		let rb_dir = tmp_dir + "/rollback";
-		ensure_dir(rb_dir);
 		let rb_backend = rb_dir + "/" + prev_release.backend_name;
 		let rb_app = rb_dir + "/" + prev_release.app_name;
 		let rb_i18n = (installed_package_version("luci-i18n-routex-ru") != "" && prev_release.i18n_url != "") ? rb_dir + "/" + prev_release.i18n_name : "";
@@ -3208,27 +3260,37 @@ function install_routex() {
 			push(rb_files, rb_i18n);
 		if (!verify_routex_sha256sums(prev_version, rb_files))
 			action_fail("routex", "install", "SHA256 verification failed for RouteX " + prev_version + " rollback bundle; aborting before modifying system", prev_version, latest_version);
+		write_routex_update_state("prepared", prev_version, latest_version, was_running, backup_config, rb_files);
 	}
 
+	write_routex_update_state("installing", prev_version, latest_version, was_running, backup_config, rb_files);
 	if (is_apk()) {
 		let files = [ backend_file, app_file ];
 		if (i18n_file != "")
 			push(files, i18n_file);
 		if (!run_logged_install("Installing RouteX release " + latest_version + " packages", pkg_install_files_command(files))) {
-			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "APK package installation failed");
+			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "APK package installation failed"))
+				clear_routex_update_state();
 			action_fail("routex", "install", package_failure_message("Failed to install RouteX release packages"), prev_version, latest_version);
 		}
 	} else {
 		if (!run_logged_install("Installing LuCI app package " + release.app_name, pkg_install_files_command([ app_file ]))) {
-			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI app package");
+			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI app package"))
+				clear_routex_update_state();
 			action_fail("routex", "install", package_failure_message("Failed to install LuCI app package"), prev_version, latest_version);
 		}
 		if (i18n_file != "" && !run_logged_install("Installing LuCI Russian i18n package " + release.i18n_name, pkg_install_files_command([ i18n_file ]))) {
-			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI Russian i18n package");
+			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI Russian i18n package"))
+				clear_routex_update_state();
 			action_fail("routex", "install", package_failure_message("Failed to install LuCI Russian i18n package"), prev_version, latest_version);
 		}
 		if (!run_logged_install("Installing RouteX package " + release.backend_name, pkg_install_files_command([ backend_file ]))) {
-			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install RouteX backend package");
+			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install RouteX backend package"))
+				clear_routex_update_state();
 			action_fail("routex", "install", package_failure_message("Failed to install RouteX package"), prev_version, latest_version);
 		}
 	}
@@ -3243,10 +3305,13 @@ function install_routex() {
 	if (was_running) {
 		restart_routex_after_successful_change();
 		if (!wait_routex_running_after_sing_box_change()) {
-			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "RouteX service failed health check after self-update");
+			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "RouteX service failed health check after self-update"))
+				clear_routex_update_state();
 			action_fail("routex", "install", "RouteX self-update failed health check; previous version restored", prev_version, latest_version);
 		}
 	}
+	clear_routex_update_state();
 	clear_version_caches();
 	let new_version = installed_package_version("routex");
 	if (new_version == "")

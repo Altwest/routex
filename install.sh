@@ -993,6 +993,20 @@ select_core_engine() {
 	fi
 }
 
+verify_core_candidate_config() {
+	local bin="$1" cfg=""
+	for cfg in "$ROUTEX_ROOT/var/run/routex/sing-box.json" "$ROUTEX_ROOT/etc/routex/sing-box.json" "$ROUTEX_ROOT/etc/sing-box/config.json"; do
+		if [ -s "$cfg" ]; then
+			if ! "$bin" check -c "$cfg" >>"$LOG" 2>&1; then
+				warn "$(t 'Core candidate %s failed configuration check against %s' 'Кандидат ядра %s не прошёл проверку с действующей конфигурацией %s' "$bin" "$cfg")"
+				return 1
+			fi
+			return 0
+		fi
+	done
+	return 0
+}
+
 install_tachyon_core_binary() {
 	local releases_json="$WORK/tachyon-core-releases.json"
 	local release_json="$WORK/tachyon-core-release.json"
@@ -1096,10 +1110,13 @@ install_tachyon_core_binary() {
 				warn "$(t 'tachyon-core candidate binary failed execution check (wrong arch or corrupted)' 'Кандидат tachyon-core не прошёл проверку запуска (неверная архитектура или повреждён)')"
 				return 1
 			fi
+			if ! verify_core_candidate_config "$bin_found"; then
+				return 1
+			fi
 		fi
 
 		local core_bak="$WORK/core-backup"
-		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0
+		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg=""
 		rm -rf "$core_bak"
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
 		if [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
@@ -1123,6 +1140,7 @@ install_tachyon_core_binary() {
 			local sb_pkg
 			for sb_pkg in sing-box-extended sing-box-tiny sing-box; do
 				if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
+					prev_sb_pkg="$sb_pkg"
 					pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
 				fi
 			done
@@ -1149,6 +1167,9 @@ install_tachyon_core_binary() {
 		if [ "$tc_install_ok" = 0 ]; then
 			warn "$(t 'Restoring previous sing-box core after failed Tachyon Core switch' 'Восстановление прежнего ядра sing-box после сбоя переключения на Tachyon Core')"
 			rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core"
+			if [ -n "$prev_sb_pkg" ]; then
+				pkg_install_repo "$prev_sb_pkg" >>"$LOG" 2>&1 || true
+			fi
 			if [ "$had_sb_bin" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/bin"
 				cp -f "$core_bak/sing-box" "$ROUTEX_ROOT/usr/bin/sing-box" && chmod 0755 "$ROUTEX_ROOT/usr/bin/sing-box"
@@ -1195,7 +1216,7 @@ install_tachyon_core_binary() {
 install_sing_box_core_package() {
 	local prev_marker="" sb_ver=""
 	local core_bak="$WORK/core-sb-backup"
-	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0
+	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0
 
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
 	rm -rf "$core_bak"
@@ -1225,6 +1246,7 @@ install_sing_box_core_package() {
 			"$ROUTEX_ROOT/etc/init.d/tachyon-core" disable >>"$LOG" 2>&1 || true
 		fi
 		if [ -n "$(pkg_installed_version tachyon-core)" ]; then
+			had_tc_pkg=1
 			pkg_remove tachyon-core >>"$LOG" 2>&1 || true
 		fi
 		rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core" "$ROUTEX_ROOT/etc/init.d/tachyon-core" "$ROUTEX_ROOT/etc/config/tachyon-core"
@@ -1236,6 +1258,9 @@ install_sing_box_core_package() {
 		if ! pkg_install_repo sing-box; then
 			if ! pkg_update_lists || ! pkg_install_repo sing-box; then
 				warn "$(t 'Failed to install sing-box package; restoring previous core state' 'Не удалось установить пакет sing-box; восстановление прежнего состояния ядра')"
+				if [ "$had_tc_pkg" = 1 ]; then
+					pkg_install_repo tachyon-core >>"$LOG" 2>&1 || true
+				fi
 				if [ "$had_tc_bin" = 1 ]; then
 					mkdir -p "$ROUTEX_ROOT/usr/bin"
 					cp -f "$core_bak/tachyon-core" "$ROUTEX_ROOT/usr/bin/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"
