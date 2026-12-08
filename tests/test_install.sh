@@ -284,6 +284,10 @@ install)
 	if [ "${MOCK_OPKG_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
 		for arg in "$@"; do
 			base="${arg##*/}"
+			if [ "${MOCK_OPKG_NO_DOWNGRADE:-0}" = 1 ] && [ "$base" = "routex_3.2.6.ipk" ]; then
+				echo "Not downgrading package routex on root from 3.2.7 to 3.2.6."
+				continue
+			fi
 			case "$base" in
 			routex_*.ipk | luci-app-routex_*.ipk | luci-i18n-routex-ru_*.ipk)
 				pkg_name="${base%%_*}"
@@ -842,6 +846,20 @@ MOCK_ROUTEX_STATUS=1 MOCK_ROUTEX_ENABLED=1 run_installer >/dev/null 2>&1 || rc=$
 assert_eq "$rc" "0" "Migration from stopped Trafira succeeds"
 assert_file_not_contains "$SB_EVENTS" "routex_init:restart" "Stopped Trafira migration does NOT auto-start RouteX"
 assert_file_contains "$SB_EVENTS" "opkg_remove:trafira" "Old Trafira package removed after confirmed migration"
+
+# ------------------------------------------------------------------------------
+# Test 29: opkg returns 0 without downgrading -> rollback fails and preserves state
+# ------------------------------------------------------------------------------
+setup_sandbox "t29_opkg_silent_no_downgrade" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_OPKG_NO_DOWNGRADE=1 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/nodowngrade.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Partial update with silent opkg no-downgrade returns exit code 3"
+assert_file_contains "$SB/nodowngrade.log" "Rollback verification failed: routex is still 3.2.7 instead of 3.2.6" "Rollback detects unchanged package version despite opkg exit 0"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rolling_back" "State journal preserved when opkg silently fails to downgrade"
+assert_eq "$([ -f "$SB_ROOT/etc/routex/update-state/rollback/routex_3.2.6.ipk" ] && echo kept || echo gone)" "kept" "Rollback bundle preserved when opkg silently fails to downgrade"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

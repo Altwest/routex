@@ -3082,6 +3082,32 @@ function resolve_routex_release(latest_version) {
 	};
 }
 
+function verify_routex_manifest_signature(latest_version, sums_file) {
+	let pubkey = getenv("ROUTEX_SIGNING_PUBKEY") || "";
+	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "0";
+	if (req_sig != "1" && pubkey == "")
+		return true;
+	if (pubkey == "" || !file_exists(pubkey)) {
+		updates_log("Trusted signing public key is missing; refusing LuCI self-update", "error");
+		return false;
+	}
+	let sig_url = "https://github.com/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
+	let sig_file = tmp_dir + "/SHA256SUMS." + latest_version + ".sig";
+	if (!download_with_retry(sig_url, sig_file, "SHA256SUMS.sig") || !file_exists(sig_file)) {
+		updates_log("SHA256SUMS.sig is missing; refusing LuCI self-update", "error");
+		return false;
+	}
+	let ok = false;
+	if (command_exists("usign"))
+		ok = command_success_from_args([ "usign", "-V", "-m", sums_file, "-x", sig_file, "-p", pubkey ]);
+	else if (command_exists("openssl"))
+		ok = command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+	remove_file(sig_file);
+	if (!ok)
+		updates_log("Manifest signature verification failed for " + latest_version, "error");
+	return ok;
+}
+
 function verify_routex_sha256sums(latest_version, files) {
 	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1")
 		return true;
@@ -3089,6 +3115,8 @@ function verify_routex_sha256sums(latest_version, files) {
 	let sums_url = "https://github.com/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
 	let sums_file = tmp_dir + "/SHA256SUMS";
 	if (!download_with_retry(sums_url, sums_file, "SHA256SUMS"))
+		return false;
+	if (!verify_routex_manifest_signature(latest_version, sums_file))
 		return false;
 	let raw = read_file(sums_file);
 	if (raw == "")
