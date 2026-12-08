@@ -3189,6 +3189,43 @@ function clear_routex_update_state() {
 	release_routex_state_lock();
 }
 
+function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason) {
+	updates_log("Original RouteX self-update error: " + reason, "error");
+	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
+	let rb_ok = true;
+	if (length(rb_files) > 0) {
+		let rb_cmd = is_apk() ? pkg_install_files_command(rb_files) : command_from_args([ "opkg", "install", "--force-downgrade", "--force-reinstall", ...rb_files ]);
+		if (!run_logged_install("Rolling back RouteX to " + prev_version, rb_cmd))
+			rb_ok = false;
+	}
+	if (prev_version != "" && installed_package_version("routex") != "" && installed_package_version("routex") != prev_version)
+		rb_ok = false;
+	if (backup_config != "" && file_exists(backup_config)) {
+		if (!command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]))
+			rb_ok = false;
+		command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
+	}
+	remove_file("/var/luci-indexcache");
+	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");
+	command_success("rm -rf /tmp/luci-modulecache/ 2>/dev/null");
+	if (file_exists("/etc/init.d/rpcd") && !command_success_from_args([ "/etc/init.d/rpcd", "reload" ]))
+		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
+	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
+	if (was_running) {
+		restart_routex_after_successful_change();
+		if (!wait_routex_running_after_sing_box_change())
+			rb_ok = false;
+	} else if (file_exists(SERVICE_INIT)) {
+		command_success_from_args([ SERVICE_INIT, "stop" ]);
+	}
+	clear_version_caches();
+	if (rb_ok)
+		updates_log("Rollback result: restored RouteX " + prev_version + " and verified previous state");
+	else
+		updates_log("Rollback result: failed to fully restore RouteX " + prev_version, "error");
+	return rb_ok;
+}
+
 function recover_interrupted_routex_self_update() {
 	let state_path = UPDATE_STATE_DIR + "/state.json";
 	let cli_state_path = UPDATE_STATE_DIR + "/state";
@@ -3251,43 +3288,6 @@ function recover_interrupted_routex_self_update() {
 	release_routex_state_lock();
 	action_fail("routex", "install", "Failed to recover interrupted RouteX self-update; rollback materials preserved in " + UPDATE_STATE_DIR, st.prev_version, st.latest_version);
 	return true;
-}
-
-function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason) {
-	updates_log("Original RouteX self-update error: " + reason, "error");
-	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
-	let rb_ok = true;
-	if (length(rb_files) > 0) {
-		let rb_cmd = is_apk() ? pkg_install_files_command(rb_files) : command_from_args([ "opkg", "install", "--force-downgrade", "--force-reinstall", ...rb_files ]);
-		if (!run_logged_install("Rolling back RouteX to " + prev_version, rb_cmd))
-			rb_ok = false;
-	}
-	if (prev_version != "" && installed_package_version("routex") != "" && installed_package_version("routex") != prev_version)
-		rb_ok = false;
-	if (backup_config != "" && file_exists(backup_config)) {
-		if (!command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]))
-			rb_ok = false;
-		command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
-	}
-	remove_file("/var/luci-indexcache");
-	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");
-	command_success("rm -rf /tmp/luci-modulecache/ 2>/dev/null");
-	if (file_exists("/etc/init.d/rpcd") && !command_success_from_args([ "/etc/init.d/rpcd", "reload" ]))
-		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
-	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
-	if (was_running) {
-		restart_routex_after_successful_change();
-		if (!wait_routex_running_after_sing_box_change())
-			rb_ok = false;
-	} else if (file_exists(SERVICE_INIT)) {
-		command_success_from_args([ SERVICE_INIT, "stop" ]);
-	}
-	clear_version_caches();
-	if (rb_ok)
-		updates_log("Rollback result: restored RouteX " + prev_version + " and verified previous state");
-	else
-		updates_log("Rollback result: failed to fully restore RouteX " + prev_version, "error");
-	return rb_ok;
 }
 
 function install_routex() {
