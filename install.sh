@@ -370,17 +370,35 @@ vercmp() {
 	fi
 }
 
+file_mode_octal() {
+	local p="$1" m=""
+	if command -v stat >/dev/null 2>&1; then
+		m=$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || true)
+	fi
+	case "$m" in
+	[0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) printf '%s' "$m" ;;
+	*) printf '0600' ;;
+	esac
+}
+
 detect_trafira() {
 	local pkg
 	TRAFIRA_PRESENT=0
 	TRAFIRA_WAS_RUNNING=0
 	TRAFIRA_WAS_ENABLED=0
 	TRAFIRA_STOPPED=0
+	TRAFIRA_INSTALLED_PKGS=""
+	TRAFIRA_REMOVED_PKGS=0
+	TRAFIRA_RB_DIR=""
+	TRAFIRA_CREATED_ROUTEX_CFG=0
+	TRAFIRA_PREV_ROUTEX_CFG=""
+	TRAFIRA_PREV_ROUTEX_CFG_MODE=""
+	TRAFIRA_CREATED_ROUTEX_DIR=0
 
 	for pkg in $TRAFIRA_PACKAGES; do
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
 			TRAFIRA_PRESENT=1
-			break
+			TRAFIRA_INSTALLED_PKGS="$TRAFIRA_INSTALLED_PKGS $pkg"
 		fi
 	done
 
@@ -399,20 +417,96 @@ detect_trafira() {
 	fi
 }
 
+stage_trafira_offline_rollback() {
+	local sdir rb pkg list_file tar_list p rel
+	sdir=$(update_state_dir)
+	rb="$sdir/trafira-rollback"
+	rm -rf "$rb"
+	mkdir -p "$rb/opkg-info" "$rb/files" || return 1
+
+	backup_pkg_db "$rb"
+	if [ "$PM" = "apk" ] && [ -f "$ROUTEX_ROOT/etc/apk/world" ]; then
+		cp -f "$ROUTEX_ROOT/etc/apk/world" "$rb/apk.world.bak" 2>/dev/null || return 1
+	fi
+
+	for pkg in $TRAFIRA_INSTALLED_PKGS; do
+		printf '%s %s\n' "$pkg" "$(pkg_installed_version "$pkg")" >>"$rb/packages.manifest"
+		tar_list="$rb/${pkg}.list"
+		: >"$tar_list"
+		if [ "$PM" = "opkg" ]; then
+			cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/${pkg}."* "$rb/opkg-info/" 2>/dev/null || true
+			list_file="$ROUTEX_ROOT/usr/lib/opkg/info/${pkg}.list"
+			if [ -s "$list_file" ]; then
+				while IFS= read -r p; do
+					[ -n "$p" ] || continue
+					rel="${p#/}"
+					if [ -e "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						if [ ! -d "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+							printf '%s\n' "$rel" >>"$tar_list"
+						fi
+					fi
+				done <"$list_file"
+			fi
+		elif [ "$PM" = "apk" ]; then
+			apk info -L "$pkg" 2>/dev/null | sed '1d' | while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				rel="${p#/}"
+				if [ -e "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+					if [ ! -d "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						printf '%s\n' "$rel" >>"$tar_list"
+					fi
+				fi
+			done
+		fi
+		if [ -s "$tar_list" ]; then
+			(cd "${ROUTEX_ROOT:-/}" && tar -cf "$rb/files/${pkg}.tar" -T "$tar_list") >>"$LOG" 2>&1 || return 1
+		fi
+	done
+
+	if [ -f "$ROUTEX_ROOT/etc/config/trafira" ]; then
+		cp -p "$ROUTEX_ROOT/etc/config/trafira" "$rb/trafira.config.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/config/trafira" "$rb/trafira.config.bak" || return 1
+	fi
+	if [ -d "$ROUTEX_ROOT/etc/trafira" ]; then
+		cp -a "$ROUTEX_ROOT/etc/trafira" "$rb/etc-trafira" 2>/dev/null || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
+		cp -p "$ROUTEX_ROOT/etc/init.d/trafira" "$rb/trafira.init.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/init.d/trafira" "$rb/trafira.init.bak" || return 1
+	fi
+
+	TRAFIRA_RB_DIR="$rb"
+	return 0
+}
+
 prepare_trafira_migration() {
+	local pkg
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
 
 	step migrate "$(t 'Preparing migration from Trafira to RouteX' 'Подготовка переноса данных из Trafira в RouteX')"
 
-	if [ -f "$ROUTEX_ROOT/etc/config/trafira" ] && [ ! -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+	if ! stage_trafira_offline_rollback; then
+		fail 1 "$(t 'Cannot prepare local offline rollback bundle for Trafira; aborting before modifying system' 'Невозможно подготовить локальный комплект восстановления Trafira; миграция прервана до изменения системы')"
+	fi
+
+	if [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		TRAFIRA_PREV_ROUTEX_CFG="$TRAFIRA_RB_DIR/routex.preexisting.config"
+		TRAFIRA_PREV_ROUTEX_CFG_MODE=$(file_mode_octal "$ROUTEX_ROOT/etc/config/routex")
+		cp -f "$ROUTEX_ROOT/etc/config/routex" "$TRAFIRA_PREV_ROUTEX_CFG" 2>/dev/null ||
+			fail 1 "$(t 'Failed to back up pre-existing /etc/config/routex before Trafira migration' 'Не удалось сохранить существующий /etc/config/routex перед миграцией Trafira')"
+		TRAFIRA_CREATED_ROUTEX_CFG=0
+	elif [ -f "$ROUTEX_ROOT/etc/config/trafira" ]; then
 		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/trafira.routex-backup"
 		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/routex"
+		chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		TRAFIRA_CREATED_ROUTEX_CFG=1
 		info "$(t 'Copied /etc/config/trafira -> /etc/config/routex' 'Скопирован /etc/config/trafira -> /etc/config/routex')"
 	fi
 
 	if [ -d "$ROUTEX_ROOT/etc/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/routex" ]; then
 		mkdir -p "$ROUTEX_ROOT/etc/routex"
 		cp -a "$ROUTEX_ROOT/etc/trafira/." "$ROUTEX_ROOT/etc/routex/" 2>/dev/null || true
+		TRAFIRA_CREATED_ROUTEX_DIR=1
 		info "$(t 'Copied /etc/trafira -> /etc/routex' 'Скопирован /etc/trafira -> /etc/routex')"
 	fi
 
@@ -421,6 +515,18 @@ prepare_trafira_migration() {
 		"$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1 || true
 		TRAFIRA_STOPPED=1
 	fi
+
+	# Remove conflicting Trafira packages before installing RouteX (routex declares Conflicts: trafira)
+	# Order: LuCI packages first, then base trafira package.
+	for pkg in luci-app-trafira-warp luci-app-trafira trafira; do
+		if [ -n "$(pkg_installed_version "$pkg")" ]; then
+			if ! pkg_remove "$pkg"; then
+				rollback_trafira_migration
+				fail 3 "$(t 'Failed to remove conflicting Trafira package %s before RouteX install' 'Не удалось удалить конфликтующий пакет Trafira %s перед установкой RouteX' "$pkg")"
+			fi
+			TRAFIRA_REMOVED_PKGS=1
+		fi
+	done
 }
 
 finalize_trafira_migration() {
@@ -432,26 +538,100 @@ finalize_trafira_migration() {
 			pkg_remove "$pkg" || warn "$(t 'Could not remove old package %s' 'Не удалось удалить старый пакет %s' "$pkg")"
 		fi
 	done
+	if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
+		rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+		TRAFIRA_RB_DIR=""
+	fi
 }
 
 rollback_trafira_migration() {
-	[ "$TRAFIRA_PRESENT" = 1 ] && [ "$TRAFIRA_STOPPED" = 1 ] || return 0
+	local pkg rb="${TRAFIRA_RB_DIR:-}" rb_ok=1
+	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
+	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$TRAFIRA_REMOVED_PKGS" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
+		return 0
+	fi
 
-	warn "$(t 'Rolling back to previous Trafira service state' 'Откат к прежнему состоянию сервиса Trafira')"
+	warn "$(t 'Rolling back to previous Trafira package and service state offline' 'Офлайн-откат к прежним пакетам, настройкам и состоянию сервиса Trafira')"
 	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
 		"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
 		"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
 	fi
+	for pkg in luci-i18n-routex-ru luci-app-routex routex; do
+		if [ -n "$(pkg_installed_version "$pkg")" ]; then
+			pkg_remove "$pkg" >>"$LOG" 2>&1 || true
+		fi
+	done
+
+	if [ "$TRAFIRA_REMOVED_PKGS" = 1 ] && [ -n "$rb" ] && [ -d "$rb" ]; then
+		for pkg in $TRAFIRA_INSTALLED_PKGS; do
+			if [ -s "$rb/files/${pkg}.tar" ]; then
+				(cd "${ROUTEX_ROOT:-/}" && tar -xf "$rb/files/${pkg}.tar") >>"$LOG" 2>&1 || rb_ok=0
+			fi
+		done
+		if [ "$PM" = "opkg" ] && [ -d "$rb/opkg-info" ]; then
+			mkdir -p "$ROUTEX_ROOT/usr/lib/opkg/info"
+			cp -a "$rb/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
+		fi
+		if [ "$PM" = "apk" ] && [ -f "$rb/apk.world.bak" ]; then
+			cp -f "$rb/apk.world.bak" "$ROUTEX_ROOT/etc/apk/world" 2>/dev/null || rb_ok=0
+		fi
+		restore_pkg_db_exact "$rb" || rb_ok=0
+	fi
+
+	if [ -n "$rb" ] && [ -f "$rb/trafira.config.bak" ]; then
+		cp -p "$rb/trafira.config.bak" "$ROUTEX_ROOT/etc/config/trafira" 2>/dev/null ||
+			cp -f "$rb/trafira.config.bak" "$ROUTEX_ROOT/etc/config/trafira" || rb_ok=0
+	fi
+	if [ -n "$rb" ] && [ -d "$rb/etc-trafira" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/trafira"
+		cp -a "$rb/etc-trafira/." "$ROUTEX_ROOT/etc/trafira/" 2>/dev/null || true
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/trafira.init.bak" ] && [ ! -f "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/init.d"
+		cp -p "$rb/trafira.init.bak" "$ROUTEX_ROOT/etc/init.d/trafira" 2>/dev/null ||
+			cp -f "$rb/trafira.init.bak" "$ROUTEX_ROOT/etc/init.d/trafira" || true
+		chmod 0755 "$ROUTEX_ROOT/etc/init.d/trafira" 2>/dev/null || true
+	fi
+
+	if [ "$TRAFIRA_CREATED_ROUTEX_CFG" = 1 ]; then
+		rm -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/config/trafira.routex-backup"
+	elif [ -n "${TRAFIRA_PREV_ROUTEX_CFG:-}" ] && [ -f "$TRAFIRA_PREV_ROUTEX_CFG" ]; then
+		cp -f "$TRAFIRA_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || rb_ok=0
+		chmod "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+	fi
+	if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
+		rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
+	fi
+
 	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
 		if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
 			"$ROUTEX_ROOT/etc/init.d/trafira" enable >>"$LOG" 2>&1 || true
+		else
+			"$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1 || true
 		fi
 		if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
 			"$ROUTEX_ROOT/etc/init.d/trafira" start >>"$LOG" 2>&1 ||
 				warn "$(t 'Failed to restore Trafira service automatically' 'Не удалось автоматически восстановить сервис Trafira')"
+		else
+			"$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1 || true
 		fi
 	fi
+
+	for pkg in $TRAFIRA_INSTALLED_PKGS; do
+		if [ -z "$(pkg_installed_version "$pkg")" ]; then
+			rb_ok=0
+		fi
+	done
+	if [ "$rb_ok" = 1 ] && [ -n "$rb" ]; then
+		rm -rf "$rb" 2>/dev/null || true
+		TRAFIRA_RB_DIR=""
+	elif [ -n "$rb" ]; then
+		warn "$(t 'Trafira rollback incomplete; preserving rollback materials in %s' 'Откат Trafira не подтверждён; материалы сохранены в %s' "$rb")"
+	fi
 	TRAFIRA_STOPPED=0
+	TRAFIRA_REMOVED_PKGS=0
+	TRAFIRA_CREATED_ROUTEX_CFG=0
+	TRAFIRA_CREATED_ROUTEX_DIR=0
 }
 
 check_conflicts() {
@@ -1143,7 +1323,7 @@ install_tachyon_core_binary() {
 	local releases_json="$WORK/tachyon-core-releases.json"
 	local release_json="$WORK/tachyon-core-release.json"
 	local updater="/usr/lib/routex/components/updater.uc"
-	local arch distrib_arch arch_suffix tag url file name
+	local arch="" distrib_arch="" arch_suffix="" tag="" url="" file="" name=""
 	local current_ver="" new_ver="" tmp_extract="" bin_found=""
 
 	step core "$(t 'Installing Tachyon Core (Dushnilin/tachyon-core)' 'Установка Tachyon Core (Dushnilin/tachyon-core)')"
@@ -1248,10 +1428,14 @@ install_tachyon_core_binary() {
 		fi
 
 		local core_bak="$WORK/core-backup"
-		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha=""
+		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha="" stopped_for_switch=0
 		rm -rf "$core_bak"
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
 		backup_pkg_db "$core_bak"
+		if [ "$PM" = "opkg" ]; then
+			mkdir -p "$core_bak/opkg-info"
+			cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/sing-box"* "$core_bak/opkg-info/" 2>/dev/null || true
+		fi
 		if [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
 			prev_sb_sha=$(compute_sha256 "$ROUTEX_ROOT/usr/bin/sing-box" 2>/dev/null || true)
 			cp -f "$ROUTEX_ROOT/usr/bin/sing-box" "$core_bak/sing-box" 2>/dev/null && had_sb_bin=1
@@ -1268,6 +1452,11 @@ install_tachyon_core_binary() {
 		fi
 		if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-version" ]; then
 			cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$core_bak/sing-box-version" 2>/dev/null && had_ver=1
+		fi
+
+		if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
+			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+			stopped_for_switch=1
 		fi
 
 		if command -v sing-box >/dev/null 2>&1 || [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ] || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ]; then
@@ -1298,9 +1487,21 @@ install_tachyon_core_binary() {
 			;;
 		esac
 
+		if [ "$tc_install_ok" = 1 ]; then
+			local tc_bin="$ROUTEX_ROOT/usr/bin/tachyon-core"
+			if [ ! -x "$tc_bin" ] || ! "$tc_bin" version >>"$LOG" 2>&1 || ! verify_core_candidate_config "$tc_bin"; then
+				warn "$(t 'Installed tachyon-core failed post-install verification' 'Установленный tachyon-core не прошёл проверку после установки')"
+				pkg_remove tachyon-core >>"$LOG" 2>&1 || true
+				tc_install_ok=0
+			fi
+		fi
+
 		if [ "$tc_install_ok" = 0 ]; then
 			warn "$(t 'Restoring previous sing-box core after failed Tachyon Core switch' 'Восстановление прежнего ядра sing-box после сбоя переключения на Tachyon Core')"
 			rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core"
+			if [ "$PM" = "opkg" ] && [ -d "$core_bak/opkg-info" ]; then
+				cp -a "$core_bak/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
+			fi
 			if [ -n "$prev_sb_pkg" ]; then
 				restore_pkg_db_exact "$core_bak" || true
 			fi
@@ -1319,6 +1520,9 @@ install_tachyon_core_binary() {
 			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
 			[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+			if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+				"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
+			fi
 			return 1
 		fi
 	fi
@@ -1360,6 +1564,10 @@ install_sing_box_core_package() {
 	rm -rf "$core_bak"
 	mkdir -p "$core_bak"
 	backup_pkg_db "$core_bak"
+	if [ "$PM" = "opkg" ]; then
+		mkdir -p "$core_bak/opkg-info"
+		cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/tachyon-core"* "$core_bak/opkg-info/" 2>/dev/null || true
+	fi
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$core_bak/routex.config" 2>/dev/null && had_cfg=1
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
@@ -1394,29 +1602,45 @@ install_sing_box_core_package() {
 	fi
 
 	if [ ! -x "$ROUTEX_ROOT/usr/bin/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
+		local sb_install_ok=1
 		step core "$(t 'Installing sing-box core package' 'Установка ядра sing-box')"
 		if ! pkg_install_repo sing-box; then
 			if ! pkg_update_lists || ! pkg_install_repo sing-box; then
-				warn "$(t 'Failed to install sing-box package; restoring previous core state' 'Не удалось установить пакет sing-box; восстановление прежнего состояния ядра')"
-				if [ "$had_tc_pkg" = 1 ]; then
-					restore_pkg_db_exact "$core_bak" || true
-				fi
-				if [ "$had_tc_bin" = 1 ]; then
-					mkdir -p "$ROUTEX_ROOT/usr/bin"
-					cp -f "$core_bak/tachyon-core" "$ROUTEX_ROOT/usr/bin/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"
-					if [ -n "$prev_tc_sha" ]; then
-						[ "$(compute_sha256 "$ROUTEX_ROOT/usr/bin/tachyon-core" 2>/dev/null || true)" = "$prev_tc_sha" ] ||
-							warn "$(t 'Restored tachyon-core binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника tachyon-core')"
-					fi
-				fi
-				[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
-				[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
-				[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
-				if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
-					"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
-				fi
-				return 1
+				sb_install_ok=0
 			fi
+		fi
+		if [ "$sb_install_ok" = 1 ]; then
+			local sb_bin="$ROUTEX_ROOT/usr/bin/sing-box"
+			if [ ! -x "$sb_bin" ] || ! "$sb_bin" version >>"$LOG" 2>&1 || ! verify_core_candidate_config "$sb_bin"; then
+				warn "$(t 'Installed sing-box failed post-install verification' 'Установленный sing-box не прошёл проверку после установки')"
+				pkg_remove sing-box >>"$LOG" 2>&1 || true
+				rm -f "$ROUTEX_ROOT/usr/bin/sing-box"
+				sb_install_ok=0
+			fi
+		fi
+		if [ "$sb_install_ok" = 0 ]; then
+			warn "$(t 'Failed to install sing-box package; restoring previous core state' 'Не удалось установить пакет sing-box; восстановление прежнего состояния ядра')"
+			if [ "$PM" = "opkg" ] && [ -d "$core_bak/opkg-info" ]; then
+				cp -a "$core_bak/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
+			fi
+			if [ "$had_tc_pkg" = 1 ]; then
+				restore_pkg_db_exact "$core_bak" || true
+			fi
+			if [ "$had_tc_bin" = 1 ]; then
+				mkdir -p "$ROUTEX_ROOT/usr/bin"
+				cp -f "$core_bak/tachyon-core" "$ROUTEX_ROOT/usr/bin/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"
+				if [ -n "$prev_tc_sha" ]; then
+					[ "$(compute_sha256 "$ROUTEX_ROOT/usr/bin/tachyon-core" 2>/dev/null || true)" = "$prev_tc_sha" ] ||
+						warn "$(t 'Restored tachyon-core binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника tachyon-core')"
+				fi
+			fi
+			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
+			[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+			if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+				"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
+			fi
+			return 1
 		fi
 	fi
 
@@ -1448,7 +1672,12 @@ install_sing_box_core_package() {
 
 apply_selected_core_engine() {
 	if [ "$CORE_ENGINE" = "tachyon-core" ]; then
-		install_tachyon_core_binary || warn "$(t 'You can finish installing Tachyon Core in LuCI -> Services -> RouteX -> Components' 'Вы можете завершить установку Tachyon Core в LuCI -> Сервисы -> RouteX -> Компоненты')"
+		if ! install_tachyon_core_binary; then
+			if [ "${CORE_ENGINE_EXPLICIT:-0}" = 1 ]; then
+				return 1
+			fi
+			warn "$(t 'You can finish installing Tachyon Core in LuCI -> Services -> RouteX -> Components' 'Вы можете завершить установку Tachyon Core в LuCI -> Сервисы -> RouteX -> Компоненты')"
+		fi
 	else
 		install_sing_box_core_package
 	fi

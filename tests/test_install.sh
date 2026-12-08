@@ -72,7 +72,7 @@ USE_WRAPPERS=0
 case "$(uname -s 2>/dev/null || true)" in
 MINGW* | MSYS* | CYGWIN*) USE_WRAPPERS=1 ;;
 esac
-for tool in sh awk sed grep sha256sum openssl usign mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill; do
+for tool in sh awk sed grep sha256sum openssl usign mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill tar stat; do
 	tool_path=$(command -v "$tool" 2>/dev/null || true)
 	if [ -n "$tool_path" ] && [ -x "$tool_path" ]; then
 		if [ "$USE_WRAPPERS" = 1 ]; then
@@ -249,6 +249,14 @@ compare-versions)
 	;;
 remove)
 	echo "opkg_remove:$2" >>"$SB_EVENTS"
+	if [ "${MOCK_OPKG_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
+		awk -v p="$2" 'BEGIN{RS=""; ORS="\n\n"} $0 !~ ("Package: " p "(\n|$)") { print }' \
+			"$ROUTEX_ROOT/usr/lib/opkg/status" >"$ROUTEX_ROOT/usr/lib/opkg/status.tmp"
+		mv "$ROUTEX_ROOT/usr/lib/opkg/status.tmp" "$ROUTEX_ROOT/usr/lib/opkg/status"
+		if [ "$2" = "trafira" ]; then
+			rm -f "$ROUTEX_ROOT/usr/bin/trafira" "$ROUTEX_ROOT/etc/init.d/trafira"
+		fi
+	fi
 	exit 0
 	;;
 update)
@@ -445,11 +453,11 @@ exit 0
 EOF
 chmod 0755 "$SB_ROOT/etc/init.d/trafira"
 rc=0
-MOCK_ROUTEX_RESTART_FAIL=1 run_installer >/dev/null 2>&1 || rc=$?
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_RESTART_FAIL=1 run_installer >/dev/null 2>&1 || rc=$?
 assert_eq "$rc" "4" "RouteX restart failure during Trafira migration returns exit code 4"
 assert_file_contains "$SB_EVENTS" "trafira_init:enable" "Rollback re-enables Trafira autostart"
 assert_file_contains "$SB_EVENTS" "trafira_init:start" "Rollback restarts Trafira service"
-assert_file_not_contains "$SB_EVENTS" "opkg_remove:trafira" "Trafira packages are kept when RouteX restart fails"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira package is restored offline when RouteX restart fails"
 
 # ------------------------------------------------------------------------------
 # Test 9: RouteX update restart failure is NOT suppressed and restores config
@@ -860,6 +868,109 @@ assert_eq "$rc" "3" "Partial update with silent opkg no-downgrade returns exit c
 assert_file_contains "$SB/nodowngrade.log" "Rollback verification failed: routex is still 3.2.7 instead of 3.2.6" "Rollback detects unchanged package version despite opkg exit 0"
 assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rolling_back" "State journal preserved when opkg silently fails to downgrade"
 assert_eq "$([ -f "$SB_ROOT/etc/routex/update-state/rollback/routex_3.2.6.ipk" ] && echo kept || echo gone)" "kept" "Rollback bundle preserved when opkg silently fails to downgrade"
+
+# ------------------------------------------------------------------------------
+# Test 30: Unavailable GitHub API during --tachyon-core does not crash with unset tag
+# ------------------------------------------------------------------------------
+setup_sandbox "t30_tachyon_api_unavailable_no_nounset" "opkg"
+printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: sing-box\nVersion: 1.12.22-r1\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+cat >"$SB_BIN/ucode" <<'EOF'
+#!/bin/sh
+echo "x86_64"
+EOF
+chmod 0755 "$SB_BIN/ucode"
+mkdir -p "$SB_ROOT/usr/lib/routex/components"
+touch "$SB_ROOT/usr/lib/routex/components/updater.uc"
+# Make curl fail for github.com API/latest fallback while mirror file:// still works
+cat >"$SB_BIN/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	http://*|https://*) url="$1"; shift ;;
+	file://*) url="$1"; shift ;;
+	*) shift ;;
+	esac
+done
+case "$url" in
+file://*)
+	cp "${url#file://}" "$out" 2>/dev/null || exit 37
+	exit 0
+	;;
+*)
+	exit 7
+	;;
+esac
+EOF
+chmod 0755 "$SB_BIN/curl"
+rc=0
+ROUTEX_API_URL="https://127.0.0.1:1/unreachable" run_installer --version 3.2.7 --tachyon-core >"$SB/tc_api_unavail.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Unavailable Tachyon Core API exits cleanly with code 3 (not nounset crash 2)"
+assert_file_not_contains "$SB/tc_api_unavail.log" "parameter not set" "No unset tag/url crash when Tachyon Core API is unreachable"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: sing-box" "Existing sing-box package untouched when Tachyon Core API is unreachable"
+
+# ------------------------------------------------------------------------------
+# Test 31: Trafira migration failure AFTER trafira removal restores Trafira offline
+#          and deletes /etc/config/routex created by current migration
+# ------------------------------------------------------------------------------
+setup_sandbox "t31_trafira_rollback_created_cfg" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="routex_3.2.7.ipk" run_installer >"$SB/trafira_rb1.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Failed RouteX install after Trafira removal exits with code 3"
+assert_file_contains "$SB_EVENTS" "opkg_remove:trafira" "Conflicting trafira package was removed before routex install"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored in opkg DB offline after failed migration"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "Exact Trafira 3.2.2 version restored offline"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2" "Trafira binary restored offline from staged rollback bundle"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_orig" "Original /etc/config/trafira preserved"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "/etc/config/routex created by migration is removed on rollback"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:start" "Originally stopped Trafira is NOT started on rollback"
+
+# ------------------------------------------------------------------------------
+# Test 32: Trafira migration rollback preserves PRE-EXISTING /etc/config/routex
+# ------------------------------------------------------------------------------
+setup_sandbox "t32_trafira_rollback_preexisting_cfg" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_orig\n' >"$SB_ROOT/etc/config/trafira"
+printf 'config main preexisting_routex_cfg\n' >"$SB_ROOT/etc/config/routex"
+chmod 0640 "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="routex_3.2.7.ipk" run_installer >"$SB/trafira_rb2.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Failed RouteX install with preexisting /etc/config/routex exits with code 3"
+assert_file_contains "$SB_ROOT/etc/config/routex" "preexisting_routex_cfg" "Pre-existing /etc/config/routex is NOT deleted and its content is restored"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored offline alongside preexisting /etc/config/routex"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
