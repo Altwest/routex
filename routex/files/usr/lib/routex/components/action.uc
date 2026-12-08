@@ -9,6 +9,8 @@ const BIN_PATH = getenv("ROUTEX_BIN") || constants.ROUTEX_BIN || "/usr/bin/route
 const SERVICE_INIT = getenv("ROUTEX_SERVICE_INIT") || constants.ROUTEX_SERVICE_INIT || "/etc/init.d/routex";
 const ROUTEX_VERSION = getenv("ROUTEX_VERSION") || constants.ROUTEX_VERSION || "";
 const ROUTEX_RELEASE_REPO = getenv("ROUTEX_RELEASE_REPO") || constants.ROUTEX_RELEASE_REPO || "Altwest/routex";
+const ROUTEX_API_URL = getenv("ROUTEX_API_URL") || "https://api.github.com";
+const ROUTEX_DOWNLOAD_URL = getenv("ROUTEX_DOWNLOAD_URL") || "https://github.com";
 const RUNTIME_STATE_DIR = getenv("ROUTEX_RUNTIME_STATE_DIR") || "/var/run/routex";
 const SYSTEM_INFO_CACHE_FILE = getenv("ROUTEX_SYSTEM_INFO_CACHE_FILE") || RUNTIME_STATE_DIR + "/system-info.json";
 const COMPONENT_LOCK_DIR = getenv("UPDATES_LOCK_DIR") || RUNTIME_STATE_DIR + "/component-action.lock";
@@ -947,14 +949,21 @@ function download_with_retry(url, output_path, label) {
 }
 
 function fetch_github_release_json(owner, repo) {
-	let response = http_get("https://api.github.com/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases/latest");
+	let response = http_get(ROUTEX_API_URL + "/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases/latest");
+	if (response == "" || !helper_success_input(response, "github-response-ok", []))
+		return "";
+	return response;
+}
+
+function fetch_github_release_tag_json(owner, repo, tag) {
+	let response = http_get(ROUTEX_API_URL + "/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases/tags/" + as_string(tag));
 	if (response == "" || !helper_success_input(response, "github-response-ok", []))
 		return "";
 	return response;
 }
 
 function fetch_github_releases_json(owner, repo, per_page) {
-	let response = http_get("https://api.github.com/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases?per_page=" + as_string(per_page || "30"));
+	let response = http_get(ROUTEX_API_URL + "/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases?per_page=" + as_string(per_page || "30"));
 	if (response == "" || !helper_success_input(response, "github-response-ok", []))
 		return "";
 	return response;
@@ -3059,15 +3068,20 @@ function check_routex() {
 	action_success("routex", "check_update", "Installed version is newer than release", ROUTEX_VERSION, latest_version, 0, status, release_url);
 }
 
-function resolve_routex_release(latest_version) {
-	let release_json = latest_routex_release_json();
+function resolve_routex_release(target_version) {
+	let release_json = "";
+	let parts = split(ROUTEX_RELEASE_REPO, "/");
+	if (length(parts) == 2 && as_string(target_version) != "")
+		release_json = fetch_github_release_tag_json(parts[0], parts[1], target_version);
+	if (release_json == "")
+		release_json = latest_routex_release_json();
 	if (release_json == "")
 		return null;
 	let asset_ext = is_apk() ? "apk" : "ipk";
 	let i18n_required = pkg_is_installed("luci-i18n-routex-ru") ? "1" : "0";
 	// The final two TSV columns are deliberately empty without the optional
 	// translation. Strip the line ending, preserving their tab separators.
-	let plan = replace(helper_output_input(release_json, "routex-release-plan", [ latest_version, asset_ext, i18n_required ]), /[\r\n]+$/, "");
+	let plan = replace(helper_output_input(release_json, "routex-release-plan", [ target_version, asset_ext, i18n_required ]), /[\r\n]+$/, "");
 	let fields = split(plan, "\t");
 	if (length(fields) < 7 || as_string(fields[1]) == "" || as_string(fields[2]) == "" || as_string(fields[3]) == "" || as_string(fields[4]) == "")
 		return null;
@@ -3091,7 +3105,7 @@ function verify_routex_manifest_signature(latest_version, sums_file) {
 		updates_log("Trusted signing public key is missing; refusing LuCI self-update", "error");
 		return false;
 	}
-	let sig_url = "https://github.com/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
+	let sig_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
 	let sig_file = tmp_dir + "/SHA256SUMS." + latest_version + ".sig";
 	if (!download_with_retry(sig_url, sig_file, "SHA256SUMS.sig") || !file_exists(sig_file)) {
 		updates_log("SHA256SUMS.sig is missing; refusing LuCI self-update", "error");
@@ -3112,7 +3126,7 @@ function verify_routex_sha256sums(latest_version, files) {
 	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1")
 		return true;
 	let hash = require("singbox.provenance").hash_file;
-	let sums_url = "https://github.com/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
+	let sums_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
 	let sums_file = tmp_dir + "/SHA256SUMS";
 	if (!download_with_retry(sums_url, sums_file, "SHA256SUMS"))
 		return false;
