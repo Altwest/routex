@@ -522,6 +522,194 @@ asset_url() {
 	fi
 }
 
+asset_url_for_version() {
+	local ver="$1" name="$2" rel_json="$3"
+	if [ -n "$MIRROR" ]; then
+		printf '%s/%s/releases/download/%s/%s' "$MIRROR" "$ROUTEX_REPO" "$ver" "$name"
+	else
+		jsonfilter -i "$rel_json" -e "@.assets[@.name=\"$name\"].browser_download_url" 2>/dev/null
+	fi
+}
+
+verify_checksum_soft() {
+	local file="$1" sums="$2" name="${1##*/}" expected actual
+	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
+		return 0
+	fi
+	if [ -z "$sums" ] || [ ! -s "$sums" ]; then
+		return 1
+	fi
+	expected=$(awk -v n="$name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums")
+	[ -n "$expected" ] || return 1
+	actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f') || return 1
+	[ "$actual" = "$expected" ]
+}
+
+prepare_update_rollback_bundle() {
+	local old_ver="$1" old_app_ver="$2" old_i18n_ver="$3"
+	local rb_rel_json="" rb_sums="" rb_pkg_backend rb_pkg_app rb_pkg_i18n
+	local rb_url_backend rb_url_app rb_url_i18n rb_url_sums
+
+	ROLLBACK_READY=0
+	ROLLBACK_DIR="$WORK/rollback"
+	ROLLBACK_OLD_VER="$old_ver"
+	ROLLBACK_PKG_BACKEND=""
+	ROLLBACK_PKG_APP=""
+	ROLLBACK_PKG_I18N=""
+	ROLLBACK_CFG_BACKUP=""
+	ROLLBACK_CORE_VARIANT=""
+	ROLLBACK_CORE_VERSION=""
+
+	[ -n "$old_ver" ] || return 0
+	[ "$(vercmp "$old_ver" "$VERSION")" != 0 ] || return 0
+
+	step rollback-prep "$(t 'Preparing rollback bundle for RouteX %s' 'Подготовка комплекта восстановления RouteX %s' "$old_ver")"
+	mkdir -p "$ROLLBACK_DIR"
+
+	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
+		ROLLBACK_CFG_BACKUP="$ROLLBACK_DIR/routex.config.backup"
+		cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROLLBACK_CFG_BACKUP" 2>/dev/null ||
+			fail 1 "$(t 'Failed to back up /etc/config/routex before update; aborting before modifying system' 'Не удалось сохранить резервную копию /etc/config/routex; обновление прервано до изменения системы')"
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ]; then
+		ROLLBACK_CORE_VARIANT="$ROLLBACK_DIR/sing-box-variant"
+		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" "$ROLLBACK_CORE_VARIANT" 2>/dev/null || ROLLBACK_CORE_VARIANT=""
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-version" ]; then
+		ROLLBACK_CORE_VERSION="$ROLLBACK_DIR/sing-box-version"
+		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$ROLLBACK_CORE_VERSION" 2>/dev/null || ROLLBACK_CORE_VERSION=""
+	fi
+
+	if [ -z "$MIRROR" ]; then
+		rb_rel_json="$ROLLBACK_DIR/release.json"
+		if ! download_retry "$API_URL/repos/$ROUTEX_REPO/releases/tags/$old_ver" "$rb_rel_json"; then
+			fail 1 "$(t 'Cannot prepare rollback bundle for %s (release metadata unavailable); aborting before modifying system' 'Невозможно подготовить комплект восстановления для %s (метаданные релиза недоступны); обновление прервано до изменения системы' "$old_ver")"
+		fi
+	fi
+
+	rb_pkg_backend="routex_${old_ver}.${EXT}"
+	rb_pkg_app="luci-app-routex_${old_ver}.${EXT}"
+	rb_pkg_i18n="luci-i18n-routex-ru_${old_ver}.${EXT}"
+
+	rb_url_backend=$(asset_url_for_version "$old_ver" "$rb_pkg_backend" "$rb_rel_json")
+	rb_url_app=$(asset_url_for_version "$old_ver" "$rb_pkg_app" "$rb_rel_json")
+	rb_url_i18n=$(asset_url_for_version "$old_ver" "$rb_pkg_i18n" "$rb_rel_json")
+	rb_url_sums=$(asset_url_for_version "$old_ver" "SHA256SUMS" "$rb_rel_json")
+
+	if [ -z "$rb_url_backend" ] || ! download_retry "$rb_url_backend" "$ROLLBACK_DIR/$rb_pkg_backend"; then
+		fail 1 "$(t 'Cannot prepare rollback bundle: failed to download %s; aborting before modifying system' 'Невозможно подготовить комплект восстановления: не удалось скачать %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
+	fi
+	ROLLBACK_PKG_BACKEND="$ROLLBACK_DIR/$rb_pkg_backend"
+
+	if [ -n "$old_app_ver" ]; then
+		if [ -z "$rb_url_app" ] || ! download_retry "$rb_url_app" "$ROLLBACK_DIR/$rb_pkg_app"; then
+			fail 1 "$(t 'Cannot prepare rollback bundle: failed to download %s; aborting before modifying system' 'Невозможно подготовить комплект восстановления: не удалось скачать %s; обновление прервано до изменения системы' "$rb_pkg_app")"
+		fi
+		ROLLBACK_PKG_APP="$ROLLBACK_DIR/$rb_pkg_app"
+	fi
+
+	if [ -n "$old_i18n_ver" ] && [ -n "$rb_url_i18n" ]; then
+		if download_retry "$rb_url_i18n" "$ROLLBACK_DIR/$rb_pkg_i18n"; then
+			ROLLBACK_PKG_I18N="$ROLLBACK_DIR/$rb_pkg_i18n"
+		fi
+	fi
+
+	if [ -n "$rb_url_sums" ]; then
+		rb_sums="$ROLLBACK_DIR/SHA256SUMS"
+		if ! download_retry "$rb_url_sums" "$rb_sums"; then
+			rb_sums=""
+		fi
+	fi
+
+	if ! verify_checksum_soft "$ROLLBACK_PKG_BACKEND" "$rb_sums"; then
+		fail 1 "$(t 'Cannot verify rollback package %s; aborting before modifying system' 'Не удалось проверить контрольную сумму пакета восстановления %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
+	fi
+	if [ -n "$ROLLBACK_PKG_APP" ] && ! verify_checksum_soft "$ROLLBACK_PKG_APP" "$rb_sums"; then
+		fail 1 "$(t 'Cannot verify rollback package %s; aborting before modifying system' 'Не удалось проверить контрольную сумму пакета восстановления %s; обновление прервано до изменения системы' "$rb_pkg_app")"
+	fi
+	if [ -n "$ROLLBACK_PKG_I18N" ] && ! verify_checksum_soft "$ROLLBACK_PKG_I18N" "$rb_sums"; then
+		rm -f "$ROLLBACK_PKG_I18N"
+		ROLLBACK_PKG_I18N=""
+	fi
+
+	ROLLBACK_READY=1
+}
+
+rollback_failed_update() {
+	local orig_reason="$1" was_running="$2" was_enabled="$3"
+	local rb_ok=1
+
+	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
+
+	warn "$(t 'Original update error: %s' 'Исходная ошибка обновления: %s' "$orig_reason")"
+	warn "$(t 'Rolling back RouteX to previous version %s' 'Откат RouteX к предыдущей версии %s' "$ROLLBACK_OLD_VER")"
+
+	if [ "$PM" = "apk" ]; then
+		if [ -n "$ROLLBACK_PKG_APP" ] && [ -n "$ROLLBACK_PKG_I18N" ]; then
+			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || rb_ok=0
+		elif [ -n "$ROLLBACK_PKG_APP" ]; then
+			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" || rb_ok=0
+		else
+			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" || rb_ok=0
+		fi
+	else
+		if ! pkg_install_files 1 "$ROLLBACK_PKG_BACKEND"; then
+			rb_ok=0
+		fi
+		if [ -n "$ROLLBACK_PKG_APP" ]; then
+			if ! pkg_install_files 1 "$ROLLBACK_PKG_APP"; then
+				rb_ok=0
+			fi
+		fi
+		if [ -n "$ROLLBACK_PKG_I18N" ]; then
+			pkg_install_files 1 "$ROLLBACK_PKG_I18N" || true
+		fi
+	fi
+
+	if [ -n "$ROLLBACK_CFG_BACKUP" ] && [ -s "$ROLLBACK_CFG_BACKUP" ]; then
+		if cp -f "$ROLLBACK_CFG_BACKUP" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+			chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		else
+			rb_ok=0
+		fi
+	fi
+	if [ -n "$ROLLBACK_CORE_VARIANT" ] && [ -f "$ROLLBACK_CORE_VARIANT" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/routex"
+		cp -f "$ROLLBACK_CORE_VARIANT" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || rb_ok=0
+	fi
+	if [ -n "$ROLLBACK_CORE_VERSION" ] && [ -f "$ROLLBACK_CORE_VERSION" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/routex"
+		cp -f "$ROLLBACK_CORE_VERSION" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || rb_ok=0
+	fi
+
+	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
+	rm -rf "$ROUTEX_ROOT/tmp/luci-modulecache/"
+	if [ -x "$ROUTEX_ROOT/etc/init.d/rpcd" ]; then
+		"$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || "$ROUTEX_ROOT/etc/init.d/rpcd" restart >>"$LOG" 2>&1 || true
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+		if [ "$was_enabled" = 1 ]; then
+			"$ROUTEX_ROOT/etc/init.d/routex" enable >>"$LOG" 2>&1 || rb_ok=0
+		else
+			"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
+		fi
+		if [ "$was_running" = 1 ]; then
+			if ! "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || ! verify_service_health; then
+				rb_ok=0
+			fi
+		else
+			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+		fi
+	fi
+
+	if [ "$rb_ok" = 1 ]; then
+		info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
+	else
+		warn "$(t 'Rollback result: automatic rollback to RouteX %s encountered errors; check %s' 'Результат отката: при автоматическом откате к RouteX %s возникли ошибки; проверьте %s' "$ROLLBACK_OLD_VER" "$LOG")"
+	fi
+}
+
 compute_sha256() {
 	local file="$1"
 	if command -v sha256sum >/dev/null 2>&1; then
@@ -931,16 +1119,18 @@ apply_selected_core_engine() {
 }
 
 do_install_or_update() {
-	local old_ver need_i18n=0 was_running=0 was_enabled=0
+	local old_ver old_app_ver old_i18n_ver need_i18n=0 was_running=0 was_enabled=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
 	local cfg_backup="" restart_failed=0
 
 	old_ver=$(pkg_installed_version "routex")
+	old_app_ver=$(pkg_installed_version "luci-app-routex")
+	old_i18n_ver=$(pkg_installed_version "luci-i18n-routex-ru")
 	check_conflicts
 	select_core_engine
 	resolve_release
 
-	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$(pkg_installed_version "luci-app-routex")" ]; then
+	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$old_app_ver" ]; then
 		info "$(t 'RouteX %s is already installed and up to date' 'RouteX %s уже установлен и актуален' "$VERSION")"
 		if [ "$CORE_ENGINE_EXPLICIT" = 1 ]; then
 			if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
@@ -970,8 +1160,13 @@ do_install_or_update() {
 		need_i18n=1
 	fi
 
-	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
-		was_running=1
+	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+		if "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
+			was_running=1
+		fi
+		if "$ROUTEX_ROOT/etc/init.d/routex" enabled >>"$LOG" 2>&1; then
+			was_enabled=1
+		fi
 	fi
 	detect_trafira
 	if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
@@ -1013,6 +1208,8 @@ do_install_or_update() {
 
 	ensure_dependencies
 
+	prepare_update_rollback_bundle "$old_ver" "$old_app_ver" "$old_i18n_ver"
+
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		cfg_backup="$WORK/routex.config.backup"
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$cfg_backup" 2>/dev/null || cfg_backup=""
@@ -1024,21 +1221,25 @@ do_install_or_update() {
 	if [ "$PM" = "apk" ]; then
 		if [ -f "$WORK/$pkg_i18n" ]; then
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
+				rollback_failed_update "Failed to install $pkg_backend, $pkg_app, $pkg_i18n" "$was_running" "$was_enabled"
 				rollback_trafira_migration
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
 		else
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app"; then
+				rollback_failed_update "Failed to install $pkg_backend, $pkg_app" "$was_running" "$was_enabled"
 				rollback_trafira_migration
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
 		fi
 	else
 		if ! pkg_install_files 1 "$WORK/$pkg_backend"; then
+			rollback_failed_update "Failed to install $pkg_backend" "$was_running" "$was_enabled"
 			rollback_trafira_migration
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
 		fi
 		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
+			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
 		fi
@@ -1078,6 +1279,8 @@ do_install_or_update() {
 		if [ "$restart_failed" = 1 ]; then
 			if [ "$TRAFIRA_PRESENT" = 1 ] && [ "$TRAFIRA_STOPPED" = 1 ]; then
 				rollback_trafira_migration
+			elif [ "${ROLLBACK_READY:-0}" = 1 ]; then
+				rollback_failed_update "RouteX service failed to restart or pass health check" "$was_running" "$was_enabled"
 			elif [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
 				warn "$(t 'Restoring previous /etc/config/routex after failed restart' 'Восстановление прежнего /etc/config/routex после сбоя перезапуска')"
 				cp -f "$cfg_backup" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true

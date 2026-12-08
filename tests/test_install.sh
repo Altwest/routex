@@ -68,10 +68,19 @@ assert_file_not_contains() {
 # Build a clean PATH directory without host apk/opkg so opkg tests run cleanly on apk hosts and vice versa.
 SYS_BIN="$TMP_BASE/sysbin"
 mkdir -p "$SYS_BIN"
+USE_WRAPPERS=0
+case "$(uname -s 2>/dev/null || true)" in
+MINGW* | MSYS* | CYGWIN*) USE_WRAPPERS=1 ;;
+esac
 for tool in sh awk sed grep sha256sum openssl mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill; do
 	tool_path=$(command -v "$tool" 2>/dev/null || true)
 	if [ -n "$tool_path" ] && [ -x "$tool_path" ]; then
-		ln -sf "$tool_path" "$SYS_BIN/$tool"
+		if [ "$USE_WRAPPERS" = 1 ]; then
+			printf '#!/bin/sh\nexec "%s" "$@"\n' "$tool_path" >"$SYS_BIN/$tool"
+			chmod 0755 "$SYS_BIN/$tool"
+		else
+			ln -sf "$tool_path" "$SYS_BIN/$tool"
+		fi
 	fi
 done
 
@@ -99,6 +108,7 @@ setup_sandbox() {
 		"$SB_ROOT/usr/lib/opkg" \
 		"$SB_BIN" \
 		"$SB_MIRROR/Altwest/routex/releases/latest/download" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6" \
 		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7"
 
 	: >"$SB_EVENTS"
@@ -119,16 +129,17 @@ setup_sandbox() {
 		} >"$SB_ROOT/usr/lib/opkg/status"
 	fi
 
-	# Fake release artifacts + valid SHA256SUMS
+	# Fake release artifacts + valid SHA256SUMS (both previous 3.2.6 for rollback and target 3.2.7)
 	printf '{"version":"3.2.7"}\n' >"$SB_MIRROR/Altwest/routex/releases/latest/download/release.json"
-	printf 'routex-3.2.7-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/routex_3.2.7.$SB_EXT"
-	printf 'luci-app-routex-3.2.7-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/luci-app-routex_3.2.7.$SB_EXT"
-	printf 'luci-i18n-routex-ru-3.2.7-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/luci-i18n-routex-ru_3.2.7.$SB_EXT"
-
-	(
-		cd "$SB_MIRROR/Altwest/routex/releases/download/3.2.7"
-		sha256sum "routex_3.2.7.$SB_EXT" "luci-app-routex_3.2.7.$SB_EXT" "luci-i18n-routex-ru_3.2.7.$SB_EXT" >SHA256SUMS
-	)
+	for ver in 3.2.6 3.2.7; do
+		printf 'routex-%s-payload\n' "$ver" >"$SB_MIRROR/Altwest/routex/releases/download/$ver/routex_${ver}.$SB_EXT"
+		printf 'luci-app-routex-%s-payload\n' "$ver" >"$SB_MIRROR/Altwest/routex/releases/download/$ver/luci-app-routex_${ver}.$SB_EXT"
+		printf 'luci-i18n-routex-ru-%s-payload\n' "$ver" >"$SB_MIRROR/Altwest/routex/releases/download/$ver/luci-i18n-routex-ru_${ver}.$SB_EXT"
+		(
+			cd "$SB_MIRROR/Altwest/routex/releases/download/$ver"
+			sha256sum "routex_${ver}.$SB_EXT" "luci-app-routex_${ver}.$SB_EXT" "luci-i18n-routex-ru_${ver}.$SB_EXT" >SHA256SUMS
+		)
+	done
 
 	# Mock curl reading from local mirror directory (file-backed)
 	cat >"$SB_BIN/curl" <<'EOF'
@@ -248,6 +259,40 @@ install)
 		echo "Collected errors: simulated opkg failure" >&2
 		exit 1
 	fi
+	if [ -n "${MOCK_FAIL_PKG:-}" ]; then
+		for arg in "$@"; do
+			case "$arg" in
+			*"$MOCK_FAIL_PKG")
+				echo "Collected errors: simulated failure on $MOCK_FAIL_PKG" >&2
+				exit 1
+				;;
+			esac
+		done
+	fi
+	if [ "${MOCK_OPKG_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
+		for arg in "$@"; do
+			base="${arg##*/}"
+			case "$base" in
+			routex_*.ipk | luci-app-routex_*.ipk | luci-i18n-routex-ru_*.ipk)
+				pkg_name="${base%%_*}"
+				pkg_ver="${base#*_}"
+				pkg_ver="${pkg_ver%.ipk}"
+				awk -v p="$pkg_name" -v v="$pkg_ver" '
+					BEGIN { RS=""; ORS="\n\n"; updated=0 }
+					$0 ~ ("Package: " p "(\n|$)") {
+						sub(/Version: [^\n]+/, "Version: " v)
+						updated=1
+					}
+					{ print }
+					END {
+						if (!updated) printf "Package: %s\nVersion: %s\nStatus: install user installed\n\n", p, v
+					}
+				' "$ROUTEX_ROOT/usr/lib/opkg/status" >"$ROUTEX_ROOT/usr/lib/opkg/status.tmp"
+				mv "$ROUTEX_ROOT/usr/lib/opkg/status.tmp" "$ROUTEX_ROOT/usr/lib/opkg/status"
+				;;
+			esac
+		done
+	fi
 	exit 0
 	;;
 esac
@@ -263,6 +308,10 @@ echo "routex_init:$1" >>"$SB_EVENTS"
 case "$1" in
 status)
 	[ "${MOCK_ROUTEX_STATUS:-0}" = 0 ]
+	exit $?
+	;;
+enabled)
+	[ "${MOCK_ROUTEX_ENABLED:-0}" = 0 ]
 	exit $?
 	;;
 restart)
@@ -499,6 +548,57 @@ chmod 0755 "$SB_BIN/nft"
 rc=0
 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
 assert_eq "$rc" "4" "Missing nftables RouteXTable after restart fails health check with exit code 4"
+
+# ------------------------------------------------------------------------------
+# Test 18: Missing rollback bundle aborts update before modifying system
+# ------------------------------------------------------------------------------
+setup_sandbox "t18_rollback_bundle_missing" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+rm -rf "$SB_MIRROR/Altwest/routex/releases/download/3.2.6"
+rc=0
+MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "Missing rollback bundle aborts update with exit code 1"
+assert_file_not_contains "$SB_EVENTS" "opkg install" "No new package installed when rollback bundle cannot be prepared"
+
+# ------------------------------------------------------------------------------
+# Test 19: Partial update (backend installed, LuCI failed) rolls back consistently
+# ------------------------------------------------------------------------------
+setup_sandbox "t19_partial_update_luci_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'original-routex-config-3.2.6\n' >"$SB_ROOT/etc/config/routex"
+printf 'stable\n' >"$SB_ROOT/etc/routex/sing-box-variant"
+printf '1.12.22\n' >"$SB_ROOT/etc/routex/sing-box-version"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/out.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Partial update (LuCI failure after backend install) returns exit code 3"
+routex_ver_after=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_ver_after=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_ver_after" "3.2.6" "Backend package rolled back to consistent version 3.2.6"
+assert_eq "$luci_ver_after" "3.2.6" "LuCI package remains consistent at version 3.2.6"
+assert_file_contains "$SB_ROOT/etc/config/routex" "original-routex-config-3.2.6" "UCI config restored after partial update rollback"
+assert_file_contains "$SB_ROOT/etc/routex/sing-box-variant" "stable" "Core variant marker restored after partial update rollback"
+assert_file_contains "$SB_ROOT/etc/routex/sing-box-version" "1.12.22" "Core version marker restored after partial update rollback"
+assert_file_contains "$SB_EVENTS" "routex_init:enable" "Rollback restores previous autostart enabled state"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "Rollback restarts previously running RouteX service"
+assert_file_contains "$SB/out.log" "Original update error:" "Output reports original update error separately"
+assert_file_contains "$SB/out.log" "Rollback result: restored RouteX 3.2.6" "Output reports rollback result separately"
+
+# ------------------------------------------------------------------------------
+# Test 20: Partial update rollback preserves originally stopped & disabled service
+# ------------------------------------------------------------------------------
+setup_sandbox "t20_partial_update_stopped_service" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" MOCK_ROUTEX_STATUS=1 MOCK_ROUTEX_ENABLED=1 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "Partial update on stopped service returns exit code 3"
+assert_file_contains "$SB_EVENTS" "routex_init:disable" "Rollback preserves disabled autostart state"
+assert_file_contains "$SB_EVENTS" "routex_init:stop" "Rollback keeps originally stopped service stopped"
+assert_file_not_contains "$SB_EVENTS" "routex_init:restart" "Rollback does NOT start originally stopped service"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
