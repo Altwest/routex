@@ -83,7 +83,7 @@
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.9"
+VER="3.2.10"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -93,7 +93,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.9"
+VER="3.2.10"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
