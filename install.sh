@@ -812,9 +812,9 @@ prepare_update_rollback_bundle() {
 
 pkg_install_rollback_files() {
 	if [ "$PM" = "apk" ]; then
-		run_pm_cmd apk add --allow-untrusted "$@"
+		run_logged apk add --allow-untrusted "$@"
 	else
-		run_pm_cmd opkg install --force-downgrade --force-reinstall "$@"
+		run_logged opkg install --force-downgrade --force-reinstall "$@"
 	fi
 }
 
