@@ -83,11 +83,13 @@ download_sdk_archive() {
   mkdir -p "$SDK_CACHE_DIR"
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
-    curl --fail --location --retry 3 --output "$archive_path.part" "$url"
+    local mirror_url="${url/https:\/\/downloads.openwrt.org/https:\/\/mirror-03.infra.openwrt.org}"
+    curl --http1.1 --fail --location --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$mirror_url" || \
+      curl --http1.1 --fail --location --retry 5 --retry-delay 3 --retry-all-errors -C - --output "$archive_path.part" "$url"
     mv "$archive_path.part" "$archive_path"
   fi
   if [[ ! -f "$sums_path" ]]; then
-    curl --fail --location --retry 3 --output "$sums_path.part" "$sums_url"
+    curl --http1.1 --fail --location --retry 5 --retry-delay 2 --output "$sums_path.part" "$sums_url"
     mv "$sums_path.part" "$sums_path"
   fi
   local expected actual
