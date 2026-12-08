@@ -3115,12 +3115,49 @@ function verify_routex_sha256sums(latest_version, files) {
 	return true;
 }
 
+function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason) {
+	updates_log("Original RouteX self-update error: " + reason, "error");
+	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
+	let rb_ok = true;
+	if (length(rb_files) > 0) {
+		if (!run_logged_install("Rolling back RouteX to " + prev_version, pkg_install_files_command(rb_files)))
+			rb_ok = false;
+	}
+	if (backup_config != "" && file_exists(backup_config)) {
+		if (!command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]))
+			rb_ok = false;
+		command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
+	}
+	remove_file("/var/luci-indexcache");
+	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");
+	command_success("rm -rf /tmp/luci-modulecache/ 2>/dev/null");
+	if (file_exists("/etc/init.d/rpcd") && !command_success_from_args([ "/etc/init.d/rpcd", "reload" ]))
+		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
+	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
+	if (was_running) {
+		restart_routex_after_successful_change();
+		if (!wait_routex_running_after_sing_box_change())
+			rb_ok = false;
+	} else if (file_exists(SERVICE_INIT)) {
+		command_success_from_args([ SERVICE_INIT, "stop" ]);
+	}
+	clear_version_caches();
+	if (rb_ok)
+		updates_log("Rollback result: restored RouteX " + prev_version + " and verified previous state");
+	else
+		updates_log("Rollback result: failed to fully restore RouteX " + prev_version, "error");
+	return rb_ok;
+}
+
 function install_routex() {
 	let latest_version = latest_routex_version();
 	if (latest_version == "")
 		latest_version = "unknown";
 	if (latest_version == "unknown")
 		action_fail("routex", "install", "Failed to resolve RouteX release", ROUTEX_VERSION, latest_version);
+
+	let prev_version = installed_package_version("routex") || ROUTEX_VERSION;
+	let was_running = routex_status_running_with_timeout();
 
 	write_routex_latest_version_cache(latest_version, now_seconds());
 	init_tmp_dir() || action_fail("routex", "install", "Failed to create temporary directory", ROUTEX_VERSION, latest_version);
@@ -3143,22 +3180,57 @@ function install_routex() {
 	if (!verify_routex_sha256sums(latest_version, verify_files))
 		action_fail("routex", "install", "SHA256 verification failed for RouteX release packages", ROUTEX_VERSION, latest_version);
 
+	let backup_config = "";
+	if (file_exists(CONFIG_FILE)) {
+		backup_config = tmp_dir + "/routex.config.backup." + owner_pid();
+		if (!command_success_from_args([ "cp", "-f", CONFIG_FILE, backup_config ]))
+			action_fail("routex", "install", "Failed to back up /etc/config/routex before self-update", prev_version, latest_version);
+	}
+
+	let rb_files = [];
+	if (prev_version != "" && prev_version != "unknown" && prev_version != latest_version) {
+		updates_log("Preparing rollback bundle for RouteX " + prev_version);
+		let prev_release = resolve_routex_release(prev_version);
+		if (prev_release == null)
+			action_fail("routex", "install", "Cannot prepare rollback bundle for RouteX " + prev_version + "; aborting before modifying system", prev_version, latest_version);
+		let rb_dir = tmp_dir + "/rollback";
+		ensure_dir(rb_dir);
+		let rb_backend = rb_dir + "/" + prev_release.backend_name;
+		let rb_app = rb_dir + "/" + prev_release.app_name;
+		let rb_i18n = (installed_package_version("luci-i18n-routex-ru") != "" && prev_release.i18n_url != "") ? rb_dir + "/" + prev_release.i18n_name : "";
+		if (!download_with_retry(prev_release.backend_url, rb_backend, prev_release.backend_name) ||
+			!download_with_retry(prev_release.app_url, rb_app, prev_release.app_name) ||
+			(rb_i18n != "" && !download_with_retry(prev_release.i18n_url, rb_i18n, prev_release.i18n_name)))
+			action_fail("routex", "install", "Cannot download rollback bundle for RouteX " + prev_version + "; aborting before modifying system", prev_version, latest_version);
+		push(rb_files, rb_backend);
+		push(rb_files, rb_app);
+		if (rb_i18n != "")
+			push(rb_files, rb_i18n);
+		if (!verify_routex_sha256sums(prev_version, rb_files))
+			action_fail("routex", "install", "SHA256 verification failed for RouteX " + prev_version + " rollback bundle; aborting before modifying system", prev_version, latest_version);
+	}
+
 	if (is_apk()) {
-		// APK includes broken-script status from unchanged installed packages
-		// in its exit code. A separate UI transaction can therefore fail before
-		// the backend upgrade gets a chance to repair its previous script error.
 		let files = [ backend_file, app_file ];
 		if (i18n_file != "")
 			push(files, i18n_file);
-		if (!run_logged_install("Installing RouteX release " + latest_version + " packages", pkg_install_files_command(files)))
-			action_fail("routex", "install", package_failure_message("Failed to install RouteX release packages"), ROUTEX_VERSION, latest_version);
+		if (!run_logged_install("Installing RouteX release " + latest_version + " packages", pkg_install_files_command(files))) {
+			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "APK package installation failed");
+			action_fail("routex", "install", package_failure_message("Failed to install RouteX release packages"), prev_version, latest_version);
+		}
 	} else {
-		if (!run_logged_install("Installing LuCI app package " + release.app_name, pkg_install_files_command([ app_file ])))
-			action_fail("routex", "install", package_failure_message("Failed to install LuCI app package"), ROUTEX_VERSION, latest_version);
-		if (i18n_file != "" && !run_logged_install("Installing LuCI Russian i18n package " + release.i18n_name, pkg_install_files_command([ i18n_file ])))
-			action_fail("routex", "install", package_failure_message("Failed to install LuCI Russian i18n package"), ROUTEX_VERSION, latest_version);
-		if (!run_logged_install("Installing RouteX package " + release.backend_name, pkg_install_files_command([ backend_file ])))
-			action_fail("routex", "install", package_failure_message("Failed to install RouteX package"), ROUTEX_VERSION, latest_version);
+		if (!run_logged_install("Installing LuCI app package " + release.app_name, pkg_install_files_command([ app_file ]))) {
+			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI app package");
+			action_fail("routex", "install", package_failure_message("Failed to install LuCI app package"), prev_version, latest_version);
+		}
+		if (i18n_file != "" && !run_logged_install("Installing LuCI Russian i18n package " + release.i18n_name, pkg_install_files_command([ i18n_file ]))) {
+			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI Russian i18n package");
+			action_fail("routex", "install", package_failure_message("Failed to install LuCI Russian i18n package"), prev_version, latest_version);
+		}
+		if (!run_logged_install("Installing RouteX package " + release.backend_name, pkg_install_files_command([ backend_file ]))) {
+			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install RouteX backend package");
+			action_fail("routex", "install", package_failure_message("Failed to install RouteX package"), prev_version, latest_version);
+		}
 	}
 
 	remove_file("/var/luci-indexcache");
@@ -3168,7 +3240,13 @@ function install_routex() {
 		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
 	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
 
-	restart_routex_after_successful_change();
+	if (was_running) {
+		restart_routex_after_successful_change();
+		if (!wait_routex_running_after_sing_box_change()) {
+			rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "RouteX service failed health check after self-update");
+			action_fail("routex", "install", "RouteX self-update failed health check; previous version restored", prev_version, latest_version);
+		}
+	}
 	clear_version_caches();
 	let new_version = installed_package_version("routex");
 	if (new_version == "")
