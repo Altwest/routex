@@ -3230,9 +3230,12 @@ function rollback_routex_self_update(prev_version, rb_files, backup_config, was_
 	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
 	let rb_ok = true;
 	if (length(rb_files) > 0) {
-		if (!run_logged_install("Rolling back RouteX to " + prev_version, pkg_install_files_command(rb_files)))
+		let rb_cmd = is_apk() ? pkg_install_files_command(rb_files) : command_from_args([ "opkg", "install", "--force-downgrade", "--force-reinstall", ...rb_files ]);
+		if (!run_logged_install("Rolling back RouteX to " + prev_version, rb_cmd))
 			rb_ok = false;
 	}
+	if (prev_version != "" && installed_package_version("routex") != "" && installed_package_version("routex") != prev_version)
+		rb_ok = false;
 	if (backup_config != "" && file_exists(backup_config)) {
 		if (!command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]))
 			rb_ok = false;

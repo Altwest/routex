@@ -810,6 +810,14 @@ prepare_update_rollback_bundle() {
 	write_update_state "prepared"
 }
 
+pkg_install_rollback_files() {
+	if [ "$PM" = "apk" ]; then
+		run_pm_cmd apk add --allow-untrusted "$@"
+	else
+		run_pm_cmd opkg install --force-downgrade --force-reinstall "$@"
+	fi
+}
+
 rollback_failed_update() {
 	local orig_reason="$1" was_running="$2" was_enabled="$3"
 	local rb_ok=1
@@ -823,23 +831,39 @@ rollback_failed_update() {
 
 	if [ "$PM" = "apk" ]; then
 		if [ -n "$ROLLBACK_PKG_APP" ] && [ -n "$ROLLBACK_PKG_I18N" ]; then
-			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || rb_ok=0
 		elif [ -n "$ROLLBACK_PKG_APP" ]; then
-			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" || rb_ok=0
 		else
-			pkg_install_files 1 "$ROLLBACK_PKG_BACKEND" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" || rb_ok=0
 		fi
 	else
-		if ! pkg_install_files 1 "$ROLLBACK_PKG_BACKEND"; then
+		if ! pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND"; then
 			rb_ok=0
 		fi
 		if [ -n "$ROLLBACK_PKG_APP" ]; then
-			if ! pkg_install_files 1 "$ROLLBACK_PKG_APP"; then
+			if ! pkg_install_rollback_files "$ROLLBACK_PKG_APP"; then
 				rb_ok=0
 			fi
 		fi
 		if [ -n "$ROLLBACK_PKG_I18N" ]; then
-			pkg_install_files 1 "$ROLLBACK_PKG_I18N" || true
+			pkg_install_rollback_files "$ROLLBACK_PKG_I18N" || true
+		fi
+	fi
+
+	if [ -n "$ROLLBACK_OLD_VER" ]; then
+		local cur_be_ver cur_app_ver
+		cur_be_ver=$(pkg_installed_version "routex")
+		if [ -n "$cur_be_ver" ] && [ "$cur_be_ver" != "$ROLLBACK_OLD_VER" ]; then
+			warn "$(t 'Rollback verification failed: routex is still %s instead of %s' 'Проверка отката не пройдена: routex остался %s вместо %s' "$cur_be_ver" "$ROLLBACK_OLD_VER")"
+			rb_ok=0
+		fi
+		if [ -n "$ROLLBACK_PKG_APP" ]; then
+			cur_app_ver=$(pkg_installed_version "luci-app-routex")
+			if [ -n "$cur_app_ver" ] && [ "$cur_app_ver" != "$ROLLBACK_OLD_VER" ]; then
+				warn "$(t 'Rollback verification failed: luci-app-routex is still %s instead of %s' 'Проверка отката не пройдена: luci-app-routex остался %s вместо %s' "$cur_app_ver" "$ROLLBACK_OLD_VER")"
+				rb_ok=0
+			fi
 		fi
 	fi
 

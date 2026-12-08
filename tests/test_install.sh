@@ -72,7 +72,7 @@ USE_WRAPPERS=0
 case "$(uname -s 2>/dev/null || true)" in
 MINGW* | MSYS* | CYGWIN*) USE_WRAPPERS=1 ;;
 esac
-for tool in sh awk sed grep sha256sum openssl mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill; do
+for tool in sh awk sed grep sha256sum openssl usign mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill; do
 	tool_path=$(command -v "$tool" 2>/dev/null || true)
 	if [ -n "$tool_path" ] && [ -x "$tool_path" ]; then
 		if [ "$USE_WRAPPERS" = 1 ]; then
@@ -780,26 +780,47 @@ assert_file_contains "$SB_ROOT/etc/config/routex" "luci-saved-config" "CLI resto
 # Test 27: Manifest signature verification (valid, missing, invalid, untrusted key)
 # ------------------------------------------------------------------------------
 setup_sandbox "t27_manifest_signature" "opkg"
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/trusted.key" >/dev/null 2>&1
-openssl pkey -in "$SB/trusted.key" -pubout -out "$SB/trusted.pub" >/dev/null 2>&1
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/other.key" >/dev/null 2>&1
-# 27a: Missing signature aborts when required
-rc=0
-ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
-assert_eq "$rc" "1" "Missing SHA256SUMS.sig aborts when signature is required"
-assert_file_not_contains "$SB_EVENTS" "opkg install" "No package installed when signature is missing"
-# 27b: Untrusted key signature aborts
-openssl dgst -sha256 -sign "$SB/other.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
-	"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
-rc=0
-ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
-assert_eq "$rc" "1" "Signature from untrusted key aborts installation"
-# 27c: Valid signature from trusted key succeeds
-openssl dgst -sha256 -sign "$SB/trusted.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
-	"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
-rc=0
-ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
-assert_eq "$rc" "0" "Valid SHA256SUMS.sig from trusted key passes and installs"
+if command -v openssl >/dev/null 2>&1; then
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/trusted.key" >/dev/null 2>&1
+	openssl pkey -in "$SB/trusted.key" -pubout -out "$SB/trusted.pub" >/dev/null 2>&1
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/other.key" >/dev/null 2>&1
+	sig_tool="openssl"
+elif command -v usign >/dev/null 2>&1; then
+	usign -G -s "$SB/trusted.key" -p "$SB/trusted.pub" >/dev/null 2>&1
+	usign -G -s "$SB/other.key" -p "$SB/other.pub" >/dev/null 2>&1
+	sig_tool="usign"
+else
+	sig_tool=""
+fi
+if [ -n "$sig_tool" ]; then
+	# 27a: Missing signature aborts when required
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "Missing SHA256SUMS.sig aborts when signature is required"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "No package installed when signature is missing"
+	# 27b: Untrusted key signature aborts
+	if [ "$sig_tool" = "openssl" ]; then
+		openssl dgst -sha256 -sign "$SB/other.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+			"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	else
+		usign -S -m "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" -s "$SB/other.key" \
+			-x "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	fi
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "Signature from untrusted key aborts installation"
+	# 27c: Valid signature from trusted key succeeds
+	if [ "$sig_tool" = "openssl" ]; then
+		openssl dgst -sha256 -sign "$SB/trusted.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+			"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	else
+		usign -S -m "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" -s "$SB/trusted.key" \
+			-x "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	fi
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "Valid SHA256SUMS.sig from trusted key passes and installs"
+fi
 
 # ------------------------------------------------------------------------------
 # Test 28: Migration from originally stopped & disabled Trafira preserves stopped state
