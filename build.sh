@@ -76,12 +76,31 @@ ensure_host_deps() {
 
 download_sdk_archive() {
   local url="$1"
-  local archive_path="$SDK_CACHE_DIR/${url##*/}"
+  local archive_name="${url##*/}"
+  local archive_path="$SDK_CACHE_DIR/$archive_name"
+  local sums_url="${url%/*}/sha256sums"
+  local sums_path="$SDK_CACHE_DIR/${archive_name}.sha256sums"
   mkdir -p "$SDK_CACHE_DIR"
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
     curl --fail --location --retry 3 --output "$archive_path.part" "$url"
     mv "$archive_path.part" "$archive_path"
+  fi
+  if [[ ! -f "$sums_path" ]]; then
+    curl --fail --location --retry 3 --output "$sums_path.part" "$sums_url"
+    mv "$sums_path.part" "$sums_path"
+  fi
+  local expected actual
+  expected="$(awk -v n="$archive_name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums_path")"
+  if [[ -z "$expected" ]]; then
+    echo "Missing SHA256 entry for $archive_name in $sums_url" >&2
+    exit 1
+  fi
+  actual="$(sha256sum "$archive_path" | awk '{ print tolower($1) }')"
+  if [[ "$actual" != "$expected" ]]; then
+    rm -f "$archive_path"
+    echo "SHA256 mismatch for $archive_name (expected $expected, got $actual)" >&2
+    exit 1
   fi
   printf '%s\n' "$archive_path"
 }

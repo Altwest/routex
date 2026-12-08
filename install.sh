@@ -767,6 +767,46 @@ install_tachyon_core_binary() {
 			return 1
 		}
 
+		# Verify SHA256 digest BEFORE removing sing-box or extracting/installing (covers .tar.gz, .ipk, .apk)
+		local tc_digest="" tc_expected="" tc_actual="" tc_allow_untrusted=0
+		if [ -s "$release_json" ]; then
+			tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
+		fi
+		case "$tc_digest" in
+		sha256:*)
+			tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f')
+			tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
+			if [ -z "$tc_actual" ] || [ "$tc_actual" != "$tc_expected" ]; then
+				warn "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
+				return 1
+			fi
+			tc_allow_untrusted=1
+			;;
+		*)
+			if [ "$ALLOW_UNVERIFIED" != 1 ]; then
+				warn "$(t 'No SHA256 digest available for %s; refusing to install unverified package' 'Отсутствует SHA256-хеш для %s; установка непроверенного пакета отменена' "$name")"
+				return 1
+			fi
+			tc_allow_untrusted=1
+			;;
+		esac
+
+		# Pre-extract .tar.gz and verify binary exists BEFORE removing sing-box
+		if [ "${name%.tar.gz}" != "$name" ]; then
+			tmp_extract="$WORK/tachyon-extract"
+			rm -rf "$tmp_extract"
+			mkdir -p "$tmp_extract"
+			tar -xzf "$file" -C "$tmp_extract" >>"$LOG" 2>&1 || {
+				warn "$(t 'Failed to extract %s' 'Не удалось распаковать %s' "$name")"
+				return 1
+			}
+			bin_found=$(find "$tmp_extract" -type f -name 'tachyon-core' 2>/dev/null | head -n 1)
+			[ -n "$bin_found" ] || {
+				warn "$(t 'tachyon-core binary not found in archive' 'Бинарный файл tachyon-core не найден в архиве')"
+				return 1
+			}
+		fi
+
 		mkdir -p /etc/routex
 		[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
 
@@ -782,46 +822,12 @@ install_tachyon_core_binary() {
 
 		case "$name" in
 		*.tar.gz)
-			tmp_extract="$WORK/tachyon-extract"
-			rm -rf "$tmp_extract"
-			mkdir -p "$tmp_extract"
-			tar -xzf "$file" -C "$tmp_extract" >>"$LOG" 2>&1 || {
-				warn "$(t 'Failed to extract %s' 'Не удалось распаковать %s' "$name")"
-				return 1
-			}
-			bin_found=$(find "$tmp_extract" -type f -name 'tachyon-core' 2>/dev/null | head -n 1)
-			[ -n "$bin_found" ] || {
-				warn "$(t 'tachyon-core binary not found in archive' 'Бинарный файл tachyon-core не найден в архиве')"
-				return 1
-			}
 			if ! cp "$bin_found" /usr/bin/tachyon-core || ! chmod 0755 /usr/bin/tachyon-core; then
 				warn "$(t 'Failed to install /usr/bin/tachyon-core' 'Не удалось установить /usr/bin/tachyon-core')"
 				return 1
 			fi
 			;;
 		*)
-			local tc_digest="" tc_expected="" tc_actual="" tc_allow_untrusted=0
-			if [ -s "$release_json" ]; then
-				tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
-			fi
-			case "$tc_digest" in
-			sha256:*)
-				tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f')
-				tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
-				if [ -z "$tc_actual" ] || [ "$tc_actual" != "$tc_expected" ]; then
-					warn "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
-					return 1
-				fi
-				tc_allow_untrusted=1
-				;;
-			*)
-				if [ "$ALLOW_UNVERIFIED" != 1 ]; then
-					warn "$(t 'No SHA256 digest available for %s; refusing to install unverified package' 'Отсутствует SHA256-хеш для %s; установка непроверенного пакета отменена' "$name")"
-					return 1
-				fi
-				tc_allow_untrusted=1
-				;;
-			esac
 			pkg_install_files "$tc_allow_untrusted" "$file" || {
 				warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$name")"
 				return 1

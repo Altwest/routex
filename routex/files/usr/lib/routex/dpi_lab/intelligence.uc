@@ -911,6 +911,114 @@ const ZAPRET2_CANDIDATES = [
 		source: "flowseal_z2",
 		priority: 1,
 		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=0x00000000:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=6 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multisplit:pos=sld,sld+3,endhost-1:seqovl=600:ip_id=zero"
+	},
+	{
+		id: "z2_ig_golden_1",
+		component: "zapret2",
+		name: "Igareck Golden #1: fake + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld"
+	},
+	{
+		id: "z2_ig_golden_2",
+		component: "zapret2",
+		name: "Igareck Golden #2: fake + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,midsld,1220"
+	},
+	{
+		id: "z2_ig_golden_3",
+		component: "zapret2",
+		name: "Igareck Golden #3: fake + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multisplit:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+	},
+	{
+		id: "z2_ig_golden_6",
+		component: "zapret2",
+		name: "Igareck Golden #6: fake + multisplit (SEQ)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=1000000:repeats=1 --lua-desync=multisplit:pos=1,midsld"
+	},
+	{
+		id: "z2_ig_golden_10",
+		component: "zapret2",
+		name: "Igareck Golden #10: fake + multisplit (SEQ)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=1000000:repeats=1 --lua-desync=multisplit:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+	},
+	{
+		id: "z2_ig_golden_12",
+		component: "zapret2",
+		name: "Igareck Golden #12: fake + multisplit (TS+SEQ)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:tcp_seq=1000000:repeats=1 --lua-desync=multisplit:pos=1,midsld"
+	},
+	{
+		id: "z2_ig_golden_13",
+		component: "zapret2",
+		name: "Igareck Golden #13: fake + multisplit (TS+SEQ)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:tcp_seq=1000000:repeats=1 --lua-desync=multisplit:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+	},
+	{
+		id: "z2_ig_golden_14",
+		component: "zapret2",
+		name: "Igareck Golden #14: multisplit + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:tcp_ts=-1000:pos=2:nodrop:repeats=1 --lua-desync=multisplit:pos=1,midsld"
+	},
+	{
+		id: "z2_ig_golden_15",
+		component: "zapret2",
+		name: "Igareck Golden #15: multisplit + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:tcp_ts=-1000:pos=2:nodrop:repeats=1 --lua-desync=multisplit:pos=1,midsld,1220"
+	},
+	{
+		id: "z2_ig_golden_16",
+		component: "zapret2",
+		name: "Igareck Golden #16: multisplit + multisplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:blob=fake_default_tls:tcp_ts=-1000:pos=2:nodrop:repeats=1 --lua-desync=multisplit:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"
+	},
+	{
+		id: "z2_ig_golden_21",
+		component: "zapret2",
+		name: "Igareck Golden #21: fake + multidisorder (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-1000:repeats=1 --lua-desync=multidisorder:pos=2,midsld:seqovl=1"
+	},
+	{
+		id: "z2_ig_golden_22",
+		component: "zapret2",
+		name: "Igareck Golden #22: hostfakesplit (TS)",
+		version: "2.0",
+		source: "igareck_golden",
+		priority: 1,
+		opt: "--filter-tcp=443 --payload=tls_client_hello --lua-desync=hostfakesplit:host=google.com:tcp_ts=-1000:repeats=1"
 	}
 ];
 
