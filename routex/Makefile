@@ -75,6 +75,7 @@ define Package/routex/install
 
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) ./files/usr/bin/routex $(1)/usr/bin/routex
+	$(INSTALL_BIN) ./files/usr/bin/routex-backup $(1)/usr/bin/routex-backup
 	$(INSTALL_BIN) ./files/usr/bin/routex-config $(1)/usr/bin/routex-config
 	$(INSTALL_BIN) ./files/usr/bin/routex-read $(1)/usr/bin/routex-read
 

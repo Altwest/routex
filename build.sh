@@ -124,7 +124,8 @@ ensure_po2lmo() {
     cd "$ipk_sdk_dir"
     if [[ ! -f "$luci_src_dir/po2lmo.c" ]]; then
       rm -rf feeds/luci
-      ./scripts/feeds update luci >&2
+      mkdir -p feeds
+      git clone --depth 1 --branch openwrt-24.10 https://github.com/openwrt/luci.git feeds/luci >&2 || ./scripts/feeds update luci >&2
     fi
   )
 
@@ -158,8 +159,9 @@ build_backend_root() {
   make_dir "$output_root/usr/share/routex"
 
   install -m 0755 "$ROOT_DIR/routex/files/etc/init.d/routex" "$output_root/etc/init.d/routex"
-  install -m 0644 "$ROOT_DIR/routex/files/etc/config/routex" "$output_root/etc/config/routex"
+  install -m 0600 "$ROOT_DIR/routex/files/etc/config/routex" "$output_root/etc/config/routex"
   install -m 0755 "$ROOT_DIR/routex/files/usr/bin/routex" "$output_root/usr/bin/routex"
+  install -m 0755 "$ROOT_DIR/routex/files/usr/bin/routex-backup" "$output_root/usr/bin/routex-backup"
   install -m 0755 "$ROOT_DIR/routex/files/usr/bin/routex-config" "$output_root/usr/bin/routex-config"
   install -m 0755 "$ROOT_DIR/routex/files/usr/bin/routex-read" "$output_root/usr/bin/routex-read"
   cp -a "$ROOT_DIR/routex/files/usr/lib/routex/." "$output_root/usr/lib/routex/"
@@ -169,6 +171,7 @@ build_backend_root() {
     "$output_root/usr/lib/routex/core/constants.uc"
 
   normalize_package_root_modes "$output_root"
+  chmod 0600 "$output_root/etc/config/routex"
   chmod 0755 \
     "$output_root/etc/init.d/routex" \
     "$output_root/usr/bin/routex" \
