@@ -66,5 +66,5 @@ jobs:
 
       - name: Run OpenWrt ucode & subscription cache smoke tests
         run: |
-          docker run --rm -v "$PWD:/work" -w /work openwrt/rootfs:x86-64-24.10.0 \
+          docker run --rm -v "$PWD:/work" -w /work openwrt/rootfs:x86_64-openwrt-24.10 \
             sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_install.sh'
