@@ -23,7 +23,9 @@ function dispatch(request) {
 	return fail("unsupported_action");
 }
 
-function action(text) {
+const OVERLAY_BACKUP_ACTIONS = [ "overlay_backup_info", "overlay_backup_create", "overlay_backup_restore" ];
+
+function action(text, allow_overlay_backup) {
 	if (type(text) != "string" || length(text) > 65536)
 		return fail("invalid_request");
 	let request;
@@ -39,10 +41,16 @@ function action(text) {
 		if (index(["action", "id", "source"], key) < 0)
 			return fail("invalid_request");
 
-	if (request.action == "list" || request.action == "restore" ||
-		request.action == "overlay_backup_info" ||
-		request.action == "overlay_backup_create" ||
-		request.action == "overlay_backup_restore")
+	let is_overlay_backup = index(OVERLAY_BACKUP_ACTIONS, request.action) >= 0;
+	if (allow_overlay_backup) {
+		if (!is_overlay_backup)
+			return fail("permission_denied");
+		return dispatch(request);
+	}
+	if (is_overlay_backup)
+		return fail("permission_denied");
+
+	if (request.action == "list" || request.action == "restore")
 		return dispatch(request);
 
 	let lock = locks.acquire("history-action");
@@ -59,4 +67,7 @@ function action(text) {
 	return result;
 }
 
-print(sprintf("%J\n", ARGV[0] == "action" ? action(ARGV[1]) : fail("unsupported_action")));
+let out = ARGV[0] == "action" ? action(ARGV[1], false) :
+	ARGV[0] == "backup-action" ? action(ARGV[1], true) :
+	fail("unsupported_action");
+print(sprintf("%J\n", out));

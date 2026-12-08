@@ -22,6 +22,7 @@ jq -e '
 	(.["luci-app-routex-status"].read.file["/tmp/routex-backup/all_system_backup.tar.gz"] == null) and
 	(.["luci-app-routex-status"].read.file["/usr/bin/routex-read"] == null) and
 	(.["luci-app-routex"].read.file["/tmp/routex-backup/all_system_backup.tar.gz"] == null) and
+	(.["luci-app-routex"].write.file["/usr/bin/routex-backup"] == null) and
 	(.["luci-app-routex-backup"].read.file["/tmp/routex-backup/all_system_backup.tar.gz"] == ["read"]) and
 	(.["luci-app-routex-backup"].write.file["/usr/bin/routex-backup"] == ["exec"]) and
 	(.["luci-app-routex-backup"].write.file["/usr/bin/routex-config"] == null)

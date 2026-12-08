@@ -23,10 +23,11 @@ function quote(value) {
 	return "'" + replace(value, /'/g, "'\\''") + "'";
 }
 
+const LIB = getenv("ROUTEX_LIB") || "/usr/lib/routex";
 if (!allowed(ARGV)) {
 	print('{"success":false,"error":"permission_denied"}\n');
 	exit(1);
 }
 
-let status = system("/usr/bin/routex-config " + quote(ARGV[0]) + " " + quote(ARGV[1]));
+let status = system("ucode -L " + quote(LIB) + " " + quote(LIB + "/config/history_cli.uc") + " backup-action " + quote(ARGV[1]));
 exit(status > 255 ? status >> 8 : status);
