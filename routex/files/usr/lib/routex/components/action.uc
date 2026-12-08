@@ -3117,9 +3117,33 @@ function verify_routex_sha256sums(latest_version, files) {
 
 const UPDATE_STATE_DIR = getenv("ROUTEX_STATE_DIR") || "/etc/routex/update-state";
 
+function acquire_routex_state_lock() {
+	ensure_dir(UPDATE_STATE_DIR);
+	let lock_dir = UPDATE_STATE_DIR + "/op.lock";
+	if (command_success_from_args([ "mkdir", lock_dir ])) {
+		write_file(lock_dir + "/owner", "luci:" + owner_pid() + "\n");
+		return true;
+	}
+	let owner_info = trim(read_file(lock_dir + "/owner"));
+	let parts = split(owner_info, ":");
+	let pid = length(parts) >= 2 ? parts[1] : "";
+	if (pid != "" && command_success_from_args([ "kill", "-0", pid ]))
+		return false;
+	command_success_from_args([ "rm", "-rf", lock_dir ]);
+	if (!command_success_from_args([ "mkdir", lock_dir ]))
+		return false;
+	write_file(lock_dir + "/owner", "luci:" + owner_pid() + "\n");
+	return true;
+}
+
+function release_routex_state_lock() {
+	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR + "/op.lock" ]);
+}
+
 function write_routex_update_state(phase, prev_version, latest_version, was_running, backup_config, rb_files) {
 	ensure_dir(UPDATE_STATE_DIR);
 	let state_obj = {
+		owner: "luci",
 		phase: phase,
 		prev_version: prev_version,
 		latest_version: latest_version,
@@ -3133,13 +3157,46 @@ function write_routex_update_state(phase, prev_version, latest_version, was_runn
 }
 
 function clear_routex_update_state() {
-	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR ]);
+	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR + "/state", UPDATE_STATE_DIR + "/state.json", UPDATE_STATE_DIR + "/rollback" ]);
+	release_routex_state_lock();
 }
 
 function recover_interrupted_routex_self_update() {
 	let state_path = UPDATE_STATE_DIR + "/state.json";
-	if (!file_exists(state_path))
+	let cli_state_path = UPDATE_STATE_DIR + "/state";
+	if (!file_exists(state_path) && !file_exists(cli_state_path))
 		return false;
+	if (!acquire_routex_state_lock())
+		action_fail("routex", "install", "Another update operation is already holding " + UPDATE_STATE_DIR);
+	if (file_exists(cli_state_path) && !file_exists(state_path)) {
+		let lines = split(read_file(cli_state_path), "\n");
+		let phase = "", old_ver = "", target_ver = "", was_run = 0, cfg_bak = "";
+		let rb_files = [];
+		for (let line in lines) {
+			let m = match(line, /^([A-Z0-9_]+)=(.*)$/);
+			if (!m) continue;
+			if (m[1] == "STATE_PHASE") phase = m[2];
+			else if (m[1] == "STATE_OLD_VER") old_ver = m[2];
+			else if (m[1] == "STATE_TARGET_VER") target_ver = m[2];
+			else if (m[1] == "STATE_WAS_RUNNING") was_run = int(m[2]);
+			else if (m[1] == "STATE_CFG_BACKUP") cfg_bak = m[2];
+			else if ((m[1] == "STATE_PKG_BACKEND" || m[1] == "STATE_PKG_APP" || m[1] == "STATE_PKG_I18N") && m[2] != "")
+				push(rb_files, m[2]);
+		}
+		if (phase == "" || phase == "prepared") {
+			clear_routex_update_state();
+			return false;
+		}
+		updates_log("Detected interrupted CLI RouteX update (owner: cli, phase: " + phase + "); recovering previous version " + old_ver, "warn");
+		let ok = rollback_routex_self_update(old_ver, rb_files, cfg_bak, was_run == 1, "Recovered interrupted CLI update from phase " + phase);
+		if (ok) {
+			clear_routex_update_state();
+			action_success("routex", "install", "Recovered interrupted CLI RouteX update and restored " + old_ver, old_ver, target_ver, 0, "recovered");
+		}
+		release_routex_state_lock();
+		action_fail("routex", "install", "Failed to recover interrupted CLI RouteX update; rollback materials preserved in " + UPDATE_STATE_DIR, old_ver, target_ver);
+		return true;
+	}
 	let raw = read_file(state_path);
 	let st = null;
 	try {
@@ -3155,13 +3212,15 @@ function recover_interrupted_routex_self_update() {
 		clear_routex_update_state();
 		return false;
 	}
-	updates_log("Detected interrupted RouteX self-update (phase: " + st.phase + "); recovering previous version " + st.prev_version, "warn");
+	let st_owner = st.owner || "luci";
+	updates_log("Detected interrupted RouteX self-update (owner: " + st_owner + ", phase: " + st.phase + "); recovering previous version " + st.prev_version, "warn");
 	write_routex_update_state("rolling_back", st.prev_version, st.latest_version, st.was_running == 1, st.backup_config, st.rb_files);
 	let ok = rollback_routex_self_update(st.prev_version, st.rb_files || [], st.backup_config || "", st.was_running == 1, "Recovered interrupted LuCI self-update from phase " + st.phase);
 	if (ok) {
 		clear_routex_update_state();
 		action_success("routex", "install", "Recovered interrupted RouteX self-update and restored " + st.prev_version, st.prev_version, st.latest_version, 0, "recovered");
 	}
+	release_routex_state_lock();
 	action_fail("routex", "install", "Failed to recover interrupted RouteX self-update; rollback materials preserved in " + UPDATE_STATE_DIR, st.prev_version, st.latest_version);
 	return true;
 }

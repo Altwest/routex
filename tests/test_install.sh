@@ -639,7 +639,7 @@ routex_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Ver
 luci_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
 assert_eq "$routex_rec" "3.2.6" "Recovered backend version is 3.2.6"
 assert_eq "$luci_rec" "3.2.6" "Recovered LuCI version is 3.2.6"
-assert_file_contains "$SB/recover.log" "Detected interrupted RouteX update (phase: backend_installed)" "Recovery logs detected interrupted phase"
+assert_file_contains "$SB/recover.log" "Detected interrupted RouteX update (owner: cli, phase: backend_installed)" "Recovery logs detected interrupted phase"
 assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "Rollback state cleaned only after confirmed recovery"
 
 # ------------------------------------------------------------------------------
@@ -666,7 +666,7 @@ routex_rec2=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Ve
 luci_rec2=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
 assert_eq "$routex_rec2" "3.2.6" "Backend version restored to 3.2.6 after rollback crash"
 assert_eq "$luci_rec2" "3.2.6" "LuCI version restored to 3.2.6 after rollback crash"
-assert_file_contains "$SB/recover2.log" "Detected interrupted RouteX update (phase: rolling_back)" "Recovery logs detected rolling_back phase"
+assert_file_contains "$SB/recover2.log" "Detected interrupted RouteX update (owner: cli, phase: rolling_back)" "Recovery logs detected rolling_back phase"
 assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "Rollback materials removed only after confirmed recovery"
 
 # ------------------------------------------------------------------------------
@@ -732,7 +732,7 @@ assert_ne "$rc" "0" "Candidate binary failing config check is rejected"
 assert_file_contains "$SB_ROOT/usr/bin/sing-box" "sing-box version 1.12.22" "Active sing-box binary remains untouched when candidate fails config check"
 
 # ------------------------------------------------------------------------------
-# Test 25: Package-managed tachyon-core rollback restores package database consistency
+# Test 25: Package-managed tachyon-core rollback restores exact package DB + binary SHA256 offline
 # ------------------------------------------------------------------------------
 setup_sandbox "t25_core_switch_pkg_consistency" "opkg"
 printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
@@ -741,14 +741,86 @@ printf 'Package: tachyon-core\nVersion: 0.7.4\nStatus: install user installed\n\
 mkdir -p "$SB_ROOT/usr/bin"
 printf '#!/bin/sh\necho "tachyon-core version 0.7.4"\n' >"$SB_ROOT/usr/bin/tachyon-core"
 chmod 0755 "$SB_ROOT/usr/bin/tachyon-core"
+orig_tc_sha=$(sha256sum "$SB_ROOT/usr/bin/tachyon-core" | awk '{print $1}')
 printf 'tachyon-core\n' >"$SB_ROOT/etc/routex/sing-box-variant"
 printf '0.7.4\n' >"$SB_ROOT/etc/routex/sing-box-version"
 rm -f "$SB_BIN/sing-box"
 rc=0
-MOCK_FAIL_PKG="sing-box" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
-assert_eq "$rc" "3" "Failed package-managed core switch returns exit code 3"
-assert_file_contains "$SB_ROOT/usr/bin/tachyon-core" "tachyon-core version 0.7.4" "tachyon-core binary restored on failed switch"
-assert_file_contains "$SB_EVENTS" "opkg install tachyon-core" "Package database consistency restored by reinstalling tachyon-core package"
+MOCK_PM_FAIL=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "Failed package-managed core switch (offline repo) returns exit code 3"
+restored_tc_sha=$(sha256sum "$SB_ROOT/usr/bin/tachyon-core" | awk '{print $1}')
+assert_eq "$restored_tc_sha" "$orig_tc_sha" "Exact tachyon-core binary SHA256 restored offline"
+tc_pkg_ver=$(awk 'BEGIN{RS=""} $0 ~ /Package: tachyon-core(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$tc_pkg_ver" "0.7.4" "Exact tachyon-core package version 0.7.4 preserved in opkg DB offline"
+
+# ------------------------------------------------------------------------------
+# Test 26: Shared /etc/routex/update-state lock & cross-owner (LuCI -> CLI) recovery
+# ------------------------------------------------------------------------------
+setup_sandbox "t26_shared_state_lock_and_owner" "opkg"
+printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/etc/routex/update-state/rollback" "$SB_ROOT/etc/routex/update-state/op.lock"
+cp "$SB_MIRROR/Altwest/routex/releases/download/3.2.6/routex_3.2.6.ipk" "$SB_ROOT/etc/routex/update-state/rollback/"
+cp "$SB_MIRROR/Altwest/routex/releases/download/3.2.6/luci-app-routex_3.2.6.ipk" "$SB_ROOT/etc/routex/update-state/rollback/"
+printf 'luci-saved-config\n' >"$SB_ROOT/etc/routex/update-state/rollback/routex.config.backup"
+printf '{"owner":"luci","phase":"installing","prev_version":"3.2.6","latest_version":"3.2.7","was_running":1,"backup_config":"%s"}\n' \
+	"$SB_ROOT/etc/routex/update-state/rollback/routex.config.backup" >"$SB_ROOT/etc/routex/update-state/state.json"
+printf 'luci:%s\n' "$$" >"$SB_ROOT/etc/routex/update-state/op.lock/owner"
+rc=0
+run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "Active LuCI lock on /etc/routex/update-state blocks concurrent CLI update"
+rm -rf "$SB_ROOT/etc/routex/update-state/op.lock"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 run_installer >"$SB/cross.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "CLI recognizes and recovers interrupted LuCI state.json"
+assert_file_contains "$SB/cross.log" "owner: luci" "CLI logs detected owner: luci from shared state journal"
+assert_file_contains "$SB_ROOT/etc/config/routex" "luci-saved-config" "CLI restores LuCI-backed config"
+
+# ------------------------------------------------------------------------------
+# Test 27: Manifest signature verification (valid, missing, invalid, untrusted key)
+# ------------------------------------------------------------------------------
+setup_sandbox "t27_manifest_signature" "opkg"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/trusted.key" >/dev/null 2>&1
+openssl pkey -in "$SB/trusted.key" -pubout -out "$SB/trusted.pub" >/dev/null 2>&1
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/other.key" >/dev/null 2>&1
+# 27a: Missing signature aborts when required
+rc=0
+ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "Missing SHA256SUMS.sig aborts when signature is required"
+assert_file_not_contains "$SB_EVENTS" "opkg install" "No package installed when signature is missing"
+# 27b: Untrusted key signature aborts
+openssl dgst -sha256 -sign "$SB/other.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+	"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+rc=0
+ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "Signature from untrusted key aborts installation"
+# 27c: Valid signature from trusted key succeeds
+openssl dgst -sha256 -sign "$SB/trusted.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+	"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+rc=0
+ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/trusted.pub" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "Valid SHA256SUMS.sig from trusted key passes and installs"
+
+# ------------------------------------------------------------------------------
+# Test 28: Migration from originally stopped & disabled Trafira preserves stopped state
+# ------------------------------------------------------------------------------
+setup_sandbox "t28_stopped_trafira_migration" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'config main settings\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_ROUTEX_STATUS=1 MOCK_ROUTEX_ENABLED=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "Migration from stopped Trafira succeeds"
+assert_file_not_contains "$SB_EVENTS" "routex_init:restart" "Stopped Trafira migration does NOT auto-start RouteX"
+assert_file_contains "$SB_EVENTS" "opkg_remove:trafira" "Old Trafira package removed after confirmed migration"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

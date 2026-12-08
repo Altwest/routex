@@ -545,8 +545,66 @@ verify_checksum_soft() {
 	[ "$actual" = "$expected" ]
 }
 
+verify_manifest_signature() {
+	local sums="$1" sig="$2" pubkey="${ROUTEX_SIGNING_PUBKEY:-}"
+	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-0}"
+
+	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
+		return 0
+	fi
+	if [ "$req_sig" != 1 ] && [ -z "$pubkey" ]; then
+		return 0
+	fi
+	if [ -z "$pubkey" ] || [ ! -s "$pubkey" ]; then
+		fail 1 "$(t 'Trusted signing public key is missing; refusing to install unverified manifest' 'Отсутствует доверенный публичный ключ подписи; установка отменена до изменения системы')"
+	fi
+	if [ -z "$sig" ] || [ ! -s "$sig" ]; then
+		fail 1 "$(t 'SHA256SUMS.sig signature file is missing or empty; refusing to install' 'Файл подписи SHA256SUMS.sig отсутствует или пуст; установка отменена')"
+	fi
+
+	if command -v openssl >/dev/null 2>&1; then
+		if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
+			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
+		fi
+		return 0
+	elif command -v usign >/dev/null 2>&1; then
+		if ! usign -V -m "$sums" -x "$sig" -p "$pubkey" >>"$LOG" 2>&1; then
+			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
+		fi
+		return 0
+	fi
+
+	fail 1 "$(t 'No signature verification tool (openssl/usign) available' 'Отсутствует инструмент проверки подписи (openssl/usign)')"
+}
+
 update_state_dir() {
 	printf '%s' "${ROUTEX_STATE_DIR:-$ROUTEX_ROOT/etc/routex/update-state}"
+}
+
+acquire_state_lock() {
+	local sdir lockdir pid
+	sdir=$(update_state_dir)
+	mkdir -p "$sdir"
+	lockdir="$sdir/op.lock"
+	if mkdir "$lockdir" 2>/dev/null; then
+		printf 'cli:%s\n' "$$" >"$lockdir/owner"
+		return 0
+	fi
+	if [ -f "$lockdir/owner" ]; then
+		pid=$(cut -d: -f2 "$lockdir/owner" 2>/dev/null || true)
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$(cat "$lockdir/owner" 2>/dev/null)" "$lockdir")"
+		fi
+	fi
+	rm -rf "$lockdir" 2>/dev/null || true
+	mkdir "$lockdir" 2>/dev/null || fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
+	printf 'cli:%s\n' "$$" >"$lockdir/owner"
+}
+
+release_state_lock() {
+	local sdir
+	sdir=$(update_state_dir)
+	rm -rf "$sdir/op.lock" 2>/dev/null || true
 }
 
 write_update_state() {
@@ -557,6 +615,7 @@ write_update_state() {
 	sfile="$sdir/state"
 	tmpfile="$sdir/state.tmp"
 	{
+		printf 'STATE_OWNER=cli\n'
 		printf 'STATE_PHASE=%s\n' "$phase"
 		printf 'STATE_OLD_VER=%s\n' "${ROLLBACK_OLD_VER:-}"
 		printf 'STATE_TARGET_VER=%s\n' "${VERSION:-}"
@@ -578,8 +637,8 @@ clear_update_state() {
 }
 
 recover_interrupted_update() {
-	local sdir sfile
-	local STATE_PHASE="" STATE_OLD_VER="" STATE_TARGET_VER=""
+	local sdir sfile jfile
+	local STATE_OWNER="cli" STATE_PHASE="" STATE_OLD_VER="" STATE_TARGET_VER=""
 	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
 	local STATE_PKG_BACKEND="" STATE_PKG_APP="" STATE_PKG_I18N=""
 	local STATE_CFG_BACKUP="" STATE_CORE_VARIANT="" STATE_CORE_VERSION=""
@@ -587,23 +646,43 @@ recover_interrupted_update() {
 
 	sdir=$(update_state_dir)
 	sfile="$sdir/state"
-	[ -s "$sfile" ] || return 0
+	jfile="$sdir/state.json"
+	if [ ! -s "$sfile" ] && [ ! -s "$jfile" ]; then
+		return 0
+	fi
 
-	while IFS='=' read -r key val; do
-		case "$key" in
-		STATE_PHASE) STATE_PHASE="$val" ;;
-		STATE_OLD_VER) STATE_OLD_VER="$val" ;;
-		STATE_TARGET_VER) STATE_TARGET_VER="$val" ;;
-		STATE_WAS_RUNNING) STATE_WAS_RUNNING="$val" ;;
-		STATE_WAS_ENABLED) STATE_WAS_ENABLED="$val" ;;
-		STATE_PKG_BACKEND) STATE_PKG_BACKEND="$val" ;;
-		STATE_PKG_APP) STATE_PKG_APP="$val" ;;
-		STATE_PKG_I18N) STATE_PKG_I18N="$val" ;;
-		STATE_CFG_BACKUP) STATE_CFG_BACKUP="$val" ;;
-		STATE_CORE_VARIANT) STATE_CORE_VARIANT="$val" ;;
-		STATE_CORE_VERSION) STATE_CORE_VERSION="$val" ;;
-		esac
-	done <"$sfile"
+	acquire_state_lock
+
+	if [ -s "$jfile" ] && [ ! -s "$sfile" ]; then
+		STATE_OWNER=$(sed -n 's/.*"owner"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		[ -n "$STATE_OWNER" ] || STATE_OWNER="luci"
+		STATE_PHASE=$(sed -n 's/.*"phase"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_OLD_VER=$(sed -n 's/.*"prev_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_TARGET_VER=$(sed -n 's/.*"latest_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_WAS_RUNNING=$(sed -n 's/.*"was_running"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$jfile" | head -n 1)
+		STATE_WAS_ENABLED="$STATE_WAS_RUNNING"
+		STATE_CFG_BACKUP=$(sed -n 's/.*"backup_config"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		[ -f "$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_BACKEND="$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}"
+		[ -f "$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_APP="$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}"
+		[ -f "$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_I18N="$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}"
+	else
+		while IFS='=' read -r key val; do
+			case "$key" in
+			STATE_OWNER) STATE_OWNER="$val" ;;
+			STATE_PHASE) STATE_PHASE="$val" ;;
+			STATE_OLD_VER) STATE_OLD_VER="$val" ;;
+			STATE_TARGET_VER) STATE_TARGET_VER="$val" ;;
+			STATE_WAS_RUNNING) STATE_WAS_RUNNING="$val" ;;
+			STATE_WAS_ENABLED) STATE_WAS_ENABLED="$val" ;;
+			STATE_PKG_BACKEND) STATE_PKG_BACKEND="$val" ;;
+			STATE_PKG_APP) STATE_PKG_APP="$val" ;;
+			STATE_PKG_I18N) STATE_PKG_I18N="$val" ;;
+			STATE_CFG_BACKUP) STATE_CFG_BACKUP="$val" ;;
+			STATE_CORE_VARIANT) STATE_CORE_VARIANT="$val" ;;
+			STATE_CORE_VERSION) STATE_CORE_VERSION="$val" ;;
+			esac
+		done <"$sfile"
+	fi
 
 	case "$STATE_PHASE" in
 	prepared | "")
@@ -611,7 +690,7 @@ recover_interrupted_update() {
 		return 0
 		;;
 	installing | backend_installed | rolling_back)
-		warn "$(t 'Detected interrupted RouteX update (phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (этап: %s); восстановление прежней версии %s' "$STATE_PHASE" "$STATE_OLD_VER")"
+		warn "$(t 'Detected interrupted RouteX update (owner: %s, phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (владелец: %s, этап: %s); восстановление прежней версии %s' "$STATE_OWNER" "$STATE_PHASE" "$STATE_OLD_VER")"
 		ROLLBACK_READY=1
 		ROLLBACK_DIR="$sdir/rollback"
 		ROLLBACK_OLD_VER="$STATE_OLD_VER"
@@ -623,14 +702,16 @@ recover_interrupted_update() {
 		ROLLBACK_CORE_VERSION="$STATE_CORE_VERSION"
 		UPDATE_WAS_RUNNING="$STATE_WAS_RUNNING"
 		UPDATE_WAS_ENABLED="$STATE_WAS_ENABLED"
-		rollback_failed_update "Recovered interrupted update from phase $STATE_PHASE" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
+		rollback_failed_update "Recovered interrupted update (owner: $STATE_OWNER, phase: $STATE_PHASE)" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
 		if [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
 			info "$(t 'Interrupted update recovery completed; RouteX %s is consistent' 'Восстановление после прерванного обновления завершено; RouteX %s в согласованном состоянии' "$STATE_OLD_VER")"
 			return 2
 		fi
+		release_state_lock
 		fail 4 "$(t 'Failed to recover interrupted update; rollback materials preserved in %s' 'Не удалось восстановить прерванное обновление; материалы восстановления сохранены в %s' "$sdir")"
 		;;
 	esac
+	release_state_lock
 	return 0
 }
 
@@ -654,6 +735,7 @@ prepare_update_rollback_bundle() {
 	[ -n "$old_ver" ] || return 0
 	[ "$(vercmp "$old_ver" "$VERSION")" != 0 ] || return 0
 
+	acquire_state_lock
 	step rollback-prep "$(t 'Preparing rollback bundle for RouteX %s' 'Подготовка комплекта восстановления RouteX %s' "$old_ver")"
 	rm -rf "$ROLLBACK_DIR"
 	mkdir -p "$ROLLBACK_DIR"
@@ -994,7 +1076,7 @@ select_core_engine() {
 }
 
 verify_core_candidate_config() {
-	local bin="$1" cfg=""
+	local bin="$1" cfg="" min_cfg=""
 	for cfg in "$ROUTEX_ROOT/var/run/routex/sing-box.json" "$ROUTEX_ROOT/etc/routex/sing-box.json" "$ROUTEX_ROOT/etc/sing-box/config.json"; do
 		if [ -s "$cfg" ]; then
 			if ! "$bin" check -c "$cfg" >>"$LOG" 2>&1; then
@@ -1004,6 +1086,32 @@ verify_core_candidate_config() {
 			return 0
 		fi
 	done
+	warn "$(t 'No rendered core config file found; running candidate check against minimal config' 'Файл конфигурации ядра не найден; выполняется проверка кандидата на минимальном конфиге')"
+	min_cfg="$WORK/min-core-check.json"
+	printf '{}\n' >"$min_cfg"
+	if ! "$bin" check -c "$min_cfg" >>"$LOG" 2>&1; then
+		warn "$(t 'Core candidate %s failed minimal config check; keeping current core' 'Кандидат ядра %s не прошёл проверку минимального конфига; сохраняется текущее ядро' "$bin")"
+		return 1
+	fi
+	return 0
+}
+
+backup_pkg_db() {
+	local dst="$1"
+	if [ "$PM" = "apk" ] && [ -f "$ROUTEX_ROOT/lib/apk/db/installed" ]; then
+		cp -f "$ROUTEX_ROOT/lib/apk/db/installed" "$dst/apk.installed.bak" 2>/dev/null || true
+	elif [ "$PM" = "opkg" ] && [ -f "$ROUTEX_ROOT/usr/lib/opkg/status" ]; then
+		cp -f "$ROUTEX_ROOT/usr/lib/opkg/status" "$dst/opkg.status.bak" 2>/dev/null || true
+	fi
+}
+
+restore_pkg_db_exact() {
+	local dst="$1"
+	if [ "$PM" = "apk" ] && [ -f "$dst/apk.installed.bak" ]; then
+		cp -f "$dst/apk.installed.bak" "$ROUTEX_ROOT/lib/apk/db/installed" 2>/dev/null || return 1
+	elif [ "$PM" = "opkg" ] && [ -f "$dst/opkg.status.bak" ]; then
+		cp -f "$dst/opkg.status.bak" "$ROUTEX_ROOT/usr/lib/opkg/status" 2>/dev/null || return 1
+	fi
 	return 0
 }
 
@@ -1116,10 +1224,12 @@ install_tachyon_core_binary() {
 		fi
 
 		local core_bak="$WORK/core-backup"
-		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg=""
+		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha=""
 		rm -rf "$core_bak"
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
+		backup_pkg_db "$core_bak"
 		if [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
+			prev_sb_sha=$(compute_sha256 "$ROUTEX_ROOT/usr/bin/sing-box" 2>/dev/null || true)
 			cp -f "$ROUTEX_ROOT/usr/bin/sing-box" "$core_bak/sing-box" 2>/dev/null && had_sb_bin=1
 		fi
 		if [ -f "$ROUTEX_ROOT/usr/lib/libcronet.so" ]; then
@@ -1168,11 +1278,15 @@ install_tachyon_core_binary() {
 			warn "$(t 'Restoring previous sing-box core after failed Tachyon Core switch' 'Восстановление прежнего ядра sing-box после сбоя переключения на Tachyon Core')"
 			rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core"
 			if [ -n "$prev_sb_pkg" ]; then
-				pkg_install_repo "$prev_sb_pkg" >>"$LOG" 2>&1 || true
+				restore_pkg_db_exact "$core_bak" || true
 			fi
 			if [ "$had_sb_bin" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/bin"
 				cp -f "$core_bak/sing-box" "$ROUTEX_ROOT/usr/bin/sing-box" && chmod 0755 "$ROUTEX_ROOT/usr/bin/sing-box"
+				if [ -n "$prev_sb_sha" ]; then
+					[ "$(compute_sha256 "$ROUTEX_ROOT/usr/bin/sing-box" 2>/dev/null || true)" = "$prev_sb_sha" ] ||
+						warn "$(t 'Restored sing-box binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника sing-box')"
+				fi
 			fi
 			if [ "$had_cronet" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/lib"
@@ -1216,11 +1330,12 @@ install_tachyon_core_binary() {
 install_sing_box_core_package() {
 	local prev_marker="" sb_ver=""
 	local core_bak="$WORK/core-sb-backup"
-	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0
+	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0 prev_tc_sha=""
 
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
 	rm -rf "$core_bak"
 	mkdir -p "$core_bak"
+	backup_pkg_db "$core_bak"
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$core_bak/routex.config" 2>/dev/null && had_cfg=1
 		cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
@@ -1232,6 +1347,7 @@ install_sing_box_core_package() {
 		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$core_bak/sing-box-version" 2>/dev/null && had_ver=1
 	fi
 	if [ -f "$ROUTEX_ROOT/usr/bin/tachyon-core" ]; then
+		prev_tc_sha=$(compute_sha256 "$ROUTEX_ROOT/usr/bin/tachyon-core" 2>/dev/null || true)
 		cp -f "$ROUTEX_ROOT/usr/bin/tachyon-core" "$core_bak/tachyon-core" 2>/dev/null && had_tc_bin=1
 	fi
 
@@ -1259,11 +1375,15 @@ install_sing_box_core_package() {
 			if ! pkg_update_lists || ! pkg_install_repo sing-box; then
 				warn "$(t 'Failed to install sing-box package; restoring previous core state' 'Не удалось установить пакет sing-box; восстановление прежнего состояния ядра')"
 				if [ "$had_tc_pkg" = 1 ]; then
-					pkg_install_repo tachyon-core >>"$LOG" 2>&1 || true
+					restore_pkg_db_exact "$core_bak" || true
 				fi
 				if [ "$had_tc_bin" = 1 ]; then
 					mkdir -p "$ROUTEX_ROOT/usr/bin"
 					cp -f "$core_bak/tachyon-core" "$ROUTEX_ROOT/usr/bin/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"
+					if [ -n "$prev_tc_sha" ]; then
+						[ "$(compute_sha256 "$ROUTEX_ROOT/usr/bin/tachyon-core" 2>/dev/null || true)" = "$prev_tc_sha" ] ||
+							warn "$(t 'Restored tachyon-core binary checksum mismatch' 'Не совпала контрольная сумма восстановленного бинарника tachyon-core')"
+					fi
 				fi
 				[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 				[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
@@ -1399,6 +1519,15 @@ do_install_or_update() {
 			sums_file=""
 		fi
 	fi
+	local url_sig sig_file=""
+	url_sig=$(asset_url "SHA256SUMS.sig")
+	if [ -n "$url_sig" ] && [ -n "$sums_file" ]; then
+		sig_file="$WORK/SHA256SUMS.sig"
+		if ! download_retry "$url_sig" "$sig_file"; then
+			sig_file=""
+		fi
+	fi
+	verify_manifest_signature "$sums_file" "$sig_file"
 	verify_checksum "$WORK/$pkg_backend" "$sums_file"
 	verify_checksum "$WORK/$pkg_app" "$sums_file"
 	[ ! -f "$WORK/$pkg_i18n" ] || verify_checksum "$WORK/$pkg_i18n" "$sums_file"
