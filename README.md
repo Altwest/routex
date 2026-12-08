@@ -80,17 +80,28 @@
 
 ## Установка и обновление
 
-Подключитесь к роутеру по SSH и выполните:
+Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-sh -c "$(curl -fsSL https://raw.githubusercontent.com/Altwest/routex/master/install.sh)"
+VER="3.2.9"
+curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
+curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
+awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
+sh /tmp/routex-install.sh --version "${VER}"
 ```
 
 Или через `wget`:
 
 ```sh
-sh -c "$(wget -qO- https://raw.githubusercontent.com/Altwest/routex/master/install.sh)"
+VER="3.2.9"
+wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
+wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
+awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
+sh /tmp/routex-install.sh --version "${VER}"
 ```
+
+> [!IMPORTANT]
+> Установщик **требует** наличия `SHA256SUMS` и совпадения контрольных сумм для всех обязательных пакетов RouteX (иначе установка прерывается). При миграции с Trafira пакеты загружаются и проверяются **до** остановки старого сервиса, а при сбое запуска RouteX выполняется автоматический откат.
 
 ### Полезные параметры `install.sh`
 
@@ -104,7 +115,15 @@ sh -c "$(wget -qO- https://raw.githubusercontent.com/Altwest/routex/master/insta
 | `--lang <ru\|en>` | Язык вывода установщика |
 | `--uninstall` | Удалить пакеты RouteX (конфигурация сохраняется) |
 | `--uninstall --purge` | Полностью удалить пакеты и конфигурацию (`/etc/config/routex`, `/etc/routex`) |
+| `--allow-unverified` | Отключить обязательную проверку `SHA256SUMS` (только для отладки, не рекомендуется) |
 | `--quiet` | Тихий режим для автоматизации |
+
+### Разделение прав LuCI (ACL)
+
+При делегировании доступа в `/etc/config/rpcd` доступны три независимые роли:
+- `luci-app-routex-status` — только просмотр состояния и диагностики (без доступа к UCI `routex` и бэкапам).
+- `luci-app-routex` — просмотр и настройка RouteX (без доступа к полному системному архиву `/tmp/all_system_backup.tar.gz`).
+- `luci-app-routex-backup` — привилегированный доступ к экспорту и восстановлению полного бэкапа `/overlay` (`/tmp/all_system_backup.tar.gz`, создаётся с правами `0600`).
 
 > [!TIP]
 > При интерактивном запуске `install.sh` предложит выбрать ядро (**`sing-box`** или **`tachyon-core`**). Поменять ядро также можно в любое время в веб-интерфейсе: **Сервисы → RouteX → Компоненты** (или **Настройки → Ядро маршрутизации**).

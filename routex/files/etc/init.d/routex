@@ -30,6 +30,7 @@ sync_service_triggers_payload() {
 }
 
 start_service() {
+    [ ! -f /etc/config/routex ] || chmod 600 /etc/config/routex 2>/dev/null || true
     if [ -x /usr/bin/routex ]; then
         /usr/bin/routex dpi_lab_boot_cleanup >/dev/null 2>&1 || true
     fi

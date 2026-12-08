@@ -1,0 +1,32 @@
+#!/usr/bin/ucode
+
+// Dedicated backup-only wrapper for luci-app-routex-backup ACL.
+// Never forward core, profile, DPI Lab, or arbitrary config actions.
+const ALLOWED_ACTIONS = [ "overlay_backup_info", "overlay_backup_create", "overlay_backup_restore" ];
+
+function allowed(args) {
+	if (length(args) != 2 || args[0] != "history_action")
+		return false;
+	if (type(args[1]) != "string" || length(args[1]) > 4096)
+		return false;
+	let request;
+	try {
+		request = json(args[1]);
+	}
+	catch (e) {
+		return false;
+	}
+	return type(request) == "object" && index(ALLOWED_ACTIONS, request.action) >= 0;
+}
+
+function quote(value) {
+	return "'" + replace(value, /'/g, "'\\''") + "'";
+}
+
+if (!allowed(ARGV)) {
+	print('{"success":false,"error":"permission_denied"}\n');
+	exit(1);
+}
+
+let status = system("/usr/bin/routex-config " + quote(ARGV[0]) + " " + quote(ARGV[1]));
+exit(status > 255 ? status >> 8 : status);

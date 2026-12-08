@@ -414,18 +414,38 @@ function restore_snapshot(id) {
 }
 
 const OVERLAY_DIR = getenv("ROUTEX_OVERLAY_DIR") || "/overlay";
-const OVERLAY_BACKUP_PATH = getenv("ROUTEX_OVERLAY_BACKUP_PATH") || "/tmp/all_system_backup.tar.gz";
+const OVERLAY_BACKUP_DIR = getenv("ROUTEX_OVERLAY_BACKUP_DIR") || "/tmp/routex-backup";
+const OVERLAY_BACKUP_PATH = getenv("ROUTEX_OVERLAY_BACKUP_PATH") || (OVERLAY_BACKUP_DIR + "/all_system_backup.tar.gz");
+
+function backup_dir_is_safe(create_if_missing) {
+	let st = fs.lstat(OVERLAY_BACKUP_DIR);
+	if (!st) {
+		if (!create_if_missing)
+			return false;
+		if (!fs.mkdir(OVERLAY_BACKUP_DIR, 0700))
+			return false;
+		st = fs.lstat(OVERLAY_BACKUP_DIR);
+	}
+	if (!st || st.type != "directory" || int(st.uid) != 0)
+		return false;
+	let p = st.perm;
+	if (!p || p.group_read || p.group_write || p.group_exec || p.other_read || p.other_write || p.other_exec)
+		return false;
+	return true;
+}
 
 function overlay_backup_info() {
 	let ov = fs.lstat(OVERLAY_DIR);
-	let info = fs.lstat(OVERLAY_BACKUP_PATH);
+	let dir_ok = backup_dir_is_safe(false);
+	let info = dir_ok ? fs.lstat(OVERLAY_BACKUP_PATH) : null;
+	let file_ok = info != null && info.type == "file" && int(info.uid) == 0;
 	return {
 		success: true,
 		overlay_available: ov != null && ov.type == "directory",
-		exists: info != null && info.type == "file",
+		exists: file_ok,
 		path: OVERLAY_BACKUP_PATH,
-		size: info && info.type == "file" ? info.size : 0,
-		mtime: info && info.type == "file" ? int(info.mtime || 0) : 0
+		size: file_ok ? info.size : 0,
+		mtime: file_ok ? int(info.mtime || 0) : 0
 	};
 }
 
@@ -439,10 +459,14 @@ function overlay_backup_create() {
 		let ov = fs.lstat(OVERLAY_DIR);
 		if (!ov || ov.type != "directory") {
 			result = failure("overlay_unavailable");
+		} else if (!backup_dir_is_safe(true)) {
+			result = failure("untrusted_backup_dir");
 		} else {
 			let tmp_path = OVERLAY_BACKUP_PATH + ".tmp";
 			fs.unlink(tmp_path);
-			let cmd = "tar -czf '" + replace(tmp_path, /'/g, "'\\''") + "' -C '" + replace(OVERLAY_DIR, /'/g, "'\\''") + "/' . >/dev/null 2>&1";
+			let quoted_tmp = "'" + replace(tmp_path, /'/g, "'\\''") + "'";
+			let quoted_ov = "'" + replace(OVERLAY_DIR, /'/g, "'\\''") + "/'";
+			let cmd = "(umask 077 && tar -czf " + quoted_tmp + " -C " + quoted_ov + " . && chmod 0600 " + quoted_tmp + ") >/dev/null 2>&1";
 			let status = int(system(cmd));
 			if (status != 0) {
 				fs.unlink(tmp_path);
@@ -476,11 +500,16 @@ function overlay_backup_restore() {
 	let result;
 	try {
 		let ov = fs.lstat(OVERLAY_DIR);
-		let info = fs.lstat(OVERLAY_BACKUP_PATH);
+		let dir_ok = backup_dir_is_safe(false);
+		let info = dir_ok ? fs.lstat(OVERLAY_BACKUP_PATH) : null;
 		if (!ov || ov.type != "directory") {
 			result = failure("overlay_unavailable");
+		} else if (!dir_ok) {
+			result = failure("untrusted_backup_dir");
 		} else if (!info || info.type != "file" || info.size <= 0) {
 			result = failure("overlay_backup_not_found");
+		} else if (int(info.uid) != 0) {
+			result = failure("untrusted_backup_owner");
 		} else {
 			let quoted_arc = "'" + replace(OVERLAY_BACKUP_PATH, /'/g, "'\\''") + "'";
 			let quoted_ov = "'" + replace(OVERLAY_DIR, /'/g, "'\\''") + "/'";

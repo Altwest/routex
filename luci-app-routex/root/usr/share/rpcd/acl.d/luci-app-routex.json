@@ -1,6 +1,6 @@
 {
-  "luci-app-routex": {
-    "description": "Grant UCI and RPC access to LuCI app RouteX",
+  "luci-app-routex-status": {
+    "description": "Grant read-only runtime status access to RouteX (without UCI config or system backup)",
     "read": {
       "file": {
         "/var/run/routex/section-cache/*": [
@@ -33,7 +33,68 @@
         "/tmp/run/routex/ui-state/latency-actions/*": [
           "read"
         ],
-        "/tmp/all_system_backup.tar.gz": [
+        "/tmp/routex-doctor-report.txt": [
+          "read"
+        ],
+        "/var/run/routex/service-check/*": [
+          "read"
+        ],
+        "/tmp/run/routex/service-check/*": [
+          "read"
+        ],
+        "/var/run/routex/dpi-lab/*": [
+          "read"
+        ],
+        "/tmp/run/routex/dpi-lab/*": [
+          "read"
+        ]
+      },
+      "ubus": {
+        "luci-rpc": [
+          "getDHCPLeases",
+          "getHostHints"
+        ],
+        "network.interface": [
+          "dump"
+        ],
+        "service": [
+          "list"
+        ]
+      }
+    }
+  },
+  "luci-app-routex": {
+    "description": "Grant UCI and RPC access to LuCI app RouteX (excludes full /overlay system backup export)",
+    "read": {
+      "file": {
+        "/var/run/routex/section-cache/*": [
+          "read"
+        ],
+        "/tmp/run/routex/section-cache/*": [
+          "read"
+        ],
+        "/var/run/routex/component-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/component-actions/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/service-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/service-actions/*": [
+          "read"
+        ],
+        "/var/run/routex/ui-state/latency-actions/*": [
+          "read"
+        ],
+        "/tmp/run/routex/ui-state/latency-actions/*": [
           "read"
         ],
         "/tmp/routex-doctor-report.txt": [
@@ -79,6 +140,9 @@
         "/usr/bin/routex": [
           "exec"
         ],
+        "/usr/bin/routex-backup": [
+          "exec"
+        ],
         "/usr/bin/routex-config": [
           "exec"
         ],
@@ -104,6 +168,23 @@
       "uci": [
         "routex"
       ]
+    }
+  },
+  "luci-app-routex-backup": {
+    "description": "Grant privileged access to export and restore full /overlay system backup archive",
+    "read": {
+      "file": {
+        "/tmp/routex-backup/all_system_backup.tar.gz": [
+          "read"
+        ]
+      }
+    },
+    "write": {
+      "file": {
+        "/usr/bin/routex-backup": [
+          "exec"
+        ]
+      }
     }
   }
 }

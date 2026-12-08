@@ -1,13 +1,20 @@
-// LAN API shared by RouteX dashboard, monitoring and node selection.
+// Clash API shared by RouteX dashboard, monitoring and node selection.
+// Bound to loopback (127.0.0.1:9090) by default; LAN exposure requires explicit opt-in and secret.
 let common=require("core.common");
 function config(settings,address) {
-	let controller=common.as_string(address||"");
-	return {external_controller:(controller!=""?controller:"127.0.0.1")+":9090"};
+	let s=common.object_or_empty(settings);
+	let v=lc(common.as_string(s.clash_api_lan_enabled));
+	let lan_enabled=(v=="1" || v=="true" || v=="yes" || v=="on");
+	let secret=common.as_string(s.clash_api_secret||"");
+	let controller=lan_enabled && secret!="" ? common.as_string(address||"") : "";
+	let cfg={external_controller:(controller!=""?controller:"127.0.0.1")+":9090"};
+	if(secret!="")cfg.secret=secret;
+	return cfg;
 }
 function apply(value,settings,address) {
 	value.experimental=common.object_or_empty(value.experimental);
 	let expected=config(settings,address),previous=value.experimental.clash_api;
-	if(type(previous)=="object" && length(keys(previous))==1 && previous.external_controller==expected.external_controller)return false;
+	if(type(previous)=="object" && length(keys(previous))==length(keys(expected)) && previous.external_controller==expected.external_controller && previous.secret==expected.secret)return false;
 	value.experimental.clash_api=expected;
 	return true;
 }

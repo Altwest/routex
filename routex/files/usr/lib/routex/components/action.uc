@@ -3082,6 +3082,39 @@ function resolve_routex_release(latest_version) {
 	};
 }
 
+function verify_routex_sha256sums(latest_version, files) {
+	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1")
+		return true;
+	let hash = require("singbox.provenance").hash_file;
+	let sums_url = "https://github.com/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
+	let sums_file = tmp_dir + "/SHA256SUMS";
+	if (!download_with_retry(sums_url, sums_file, "SHA256SUMS"))
+		return false;
+	let raw = read_file(sums_file);
+	if (raw == "")
+		return false;
+	let expected_map = {};
+	for (let line in split(raw, "\n")) {
+		let m = match(trim(line), /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/);
+		if (m)
+			expected_map[trim(m[2])] = lc(m[1]);
+	}
+	for (let file in files) {
+		let name = path_basename(file);
+		let expected = expected_map[name] || "";
+		if (expected == "") {
+			updates_log("SHA256SUMS missing entry for " + name);
+			return false;
+		}
+		let actual = lc(as_string(hash(file) || ""));
+		if (actual == "" || actual != expected) {
+			updates_log("SHA256 mismatch for " + name);
+			return false;
+		}
+	}
+	return true;
+}
+
 function install_routex() {
 	let latest_version = latest_routex_version();
 	if (latest_version == "")
@@ -3103,6 +3136,12 @@ function install_routex() {
 		!download_with_retry(release.app_url, app_file, release.app_name) ||
 		(release.i18n_url != "" && !download_with_retry(release.i18n_url, i18n_file, release.i18n_name)))
 		action_fail("routex", "install", "Failed to download RouteX release packages", ROUTEX_VERSION, latest_version);
+
+	let verify_files = [ backend_file, app_file ];
+	if (i18n_file != "")
+		push(verify_files, i18n_file);
+	if (!verify_routex_sha256sums(latest_version, verify_files))
+		action_fail("routex", "install", "SHA256 verification failed for RouteX release packages", ROUTEX_VERSION, latest_version);
 
 	if (is_apk()) {
 		// APK includes broken-script status from unchanged installed packages

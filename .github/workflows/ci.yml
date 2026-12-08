@@ -26,8 +26,15 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
+          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh
           shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
           shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
+
+      - name: Validate LuCI JavaScript syntax
+        run: |
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find luci-app-routex -type f -name '*.js' -print0)
 
       - name: Validate JSON files
         run: |
@@ -38,9 +45,28 @@ jobs:
       - name: Validate PO translation catalog
         run: msgfmt -c -o /dev/null luci-app-routex/po/ru/routex.po
 
+      - name: Test installer & ACL policies
+        run: |
+          dash tests/test_install.sh
+          dash tests/test_acl.sh
+
       - name: Check branding consistency
         run: |
-          if grep -RIn --exclude-dir=.git --exclude='README.md' --exclude='CHANGELOG.md' --exclude='install.sh' --exclude='build.sh' --exclude='Makefile' --exclude='ci.yml' -i 'trafira' routex luci-app-routex; then
+          if grep -RIn --exclude-dir=.git --exclude='README.md' --exclude='CHANGELOG.md' --exclude='install.sh' --exclude='build.sh' --exclude='Makefile' --exclude='ci.yml' --exclude-dir='tests' -i 'trafira' routex luci-app-routex; then
             echo "::error::Unexpected leftover trafira reference found"
             exit 1
           fi
+
+  openwrt-runtime-smoke:
+    name: OpenWrt runtime smoke (ucode & busybox ash)
+    runs-on: ubuntu-24.04
+    container:
+      image: openwrt/rootfs:x86_64-24.10.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run OpenWrt ucode & subscription cache smoke tests
+        run: |
+          sh tests/test_openwrt_runtime.sh
+          sh tests/test_install.sh

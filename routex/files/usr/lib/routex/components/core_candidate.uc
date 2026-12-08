@@ -137,6 +137,7 @@ function stage(file,candidate,directory) {
 	let info=fs.lstat(file),dir=fs.lstat(directory);
 	if(!info || info.type!="file" || info.size<=0 || info.size>268435456 || !dir || dir.type!="directory" || length(fs.lsdir(directory)||[]))return failure("invalid_stage");
 	if(!fs.chmod(directory,448))return failure("invalid_stage");
+	if((!candidate.sha256 || !match(candidate.sha256,/^[0-9a-f]{64}$/)) && getenv("ROUTEX_ALLOW_UNVERIFIED")!="1")return failure("checksum_missing");
 	if(candidate.sha256 && hash(file)!=candidate.sha256)return failure("checksum_mismatch");
 	if(candidate.asset_size && candidate.asset_size!=info.size)return failure("artifact_size_mismatch");
 	if(candidate.package_type=="tar.gz")return stage_tar(file,candidate,directory);

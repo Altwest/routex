@@ -284,7 +284,7 @@ function createHistoryContent(section) {
 			type: "button",
 			class: "btn cbi-button cbi-button-positive",
 			disabled: "disabled",
-			click: () => downloadFile("/tmp/all_system_backup.tar.gz", "all-system-backup.tar.gz")
+			click: () => downloadFile("/tmp/routex-backup/all_system_backup.tar.gz", "all-system-backup.tar.gz")
 		}, [_("Download archive")]);
 		const ovRestoreBtn = E("button", {
 			type: "button",
@@ -294,7 +294,7 @@ function createHistoryContent(section) {
 		}, [_("Restore from /tmp")]);
 
 		function loadOverlayInfo() {
-			execHistory("/usr/bin/routex-read", { action: "overlay_backup_info" }).then(res => {
+			execHistory("/usr/bin/routex-backup", { action: "overlay_backup_info" }).then(res => {
 				if (res && res.success && res.exists) {
 					let note = "";
 					if (res.size <= 256)
@@ -303,7 +303,7 @@ function createHistoryContent(section) {
 						res.path, formatBytes(res.size), formatDate(res.mtime)
 					) + note;
 					ovStatus.style.color = "";
-					ovDownloadBtn.disabled = false;
+					ovDownloadBtn.disabled = !writable;
 					ovRestoreBtn.disabled = !writable;
 				} else {
 					ovStatus.textContent = _("Archive /tmp/all_system_backup.tar.gz has not been created yet.");
@@ -319,7 +319,7 @@ function createHistoryContent(section) {
 			ovCreateBtn.disabled = true;
 			ovStatus.textContent = _("Creating /tmp/all_system_backup.tar.gz...");
 			ovStatus.style.color = "";
-			execHistory("/usr/bin/routex-config", { action: "overlay_backup_create" }).then(res => {
+			execHistory("/usr/bin/routex-backup", { action: "overlay_backup_create" }).then(res => {
 				ovCreateBtn.disabled = false;
 				if (res && res.success) {
 					ui.addNotification(null, E("p", {}, [
@@ -354,7 +354,7 @@ function createHistoryContent(section) {
 							ui.hideModal();
 							ovRestoreBtn.disabled = true;
 							ovStatus.textContent = _("Restoring /overlay from /tmp/all_system_backup.tar.gz...");
-							execHistory("/usr/bin/routex-config", { action: "overlay_backup_restore" }).then(res => {
+							execHistory("/usr/bin/routex-backup", { action: "overlay_backup_restore" }).then(res => {
 								ovRestoreBtn.disabled = false;
 								if (res && res.success) {
 									ovStatus.textContent = _("Backup restored to /overlay/. Reboot the router to apply all changes.");

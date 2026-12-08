@@ -13,8 +13,8 @@ const READ_COMMANDS = {
 	get_server_capabilities: 0, get_ui_capabilities: 0, get_ui_state: 0,
 	service_action_status: 1, latency_test_status: 1, component_action_status: 1,
 	subscription_update_status: 1, component_update_check_cache: 0,
-	show_version: 0, show_sing_box_version: 0, show_sing_box_config: 1,
-	global_check: 1, route_explain: 1, route_explain_start: 1, route_explain_status: 1, failure_policy_status: 0,
+	show_version: 0, show_sing_box_version: 0, show_sing_box_config: 0,
+	global_check: 0, route_explain: 1, route_explain_start: 1, route_explain_status: 1, failure_policy_status: 0,
 	subscription_preview: 1, get_tls_certificate_sha256: 1,
 	ruleset_snapshot_report: 0,
 	validate_nfqws_strategy_json: 1, validate_nfqws2_strategy_json: 1,
@@ -38,6 +38,8 @@ function allowed(args) {
 	for (let i = 0; i < length(args); i++)
 		if (type(args[i]) != "string" || length(args[i]) > 65536) return false;
 	let name = args[0];
+	if (name == "global_check" || name == "show_sing_box_config")
+		return length(args) == 1 || (length(args) == 2 && args[1] == "masked");
 	if (READ_COMMANDS[name] != null)
 		return length(args) <= READ_COMMANDS[name] + 1;
 	// The optional final latency argument can name a progress file. Readers

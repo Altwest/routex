@@ -10,10 +10,11 @@
 #   --version <tag>   Install a specific release version instead of latest
 #   --no-i18n         Skip installing Russian LuCI translation
 #   --lang <ru|en>    Output language (default: auto from LuCI or ru)
-#   --uninstall       Remove RouteX packages (add --purge to remove /etc/config/routex)
-#   --purge           Remove RouteX configuration along with --uninstall
-#   --quiet           Minimize package manager console output
-#   -h, --help        Show usage information
+#   --uninstall          Remove RouteX packages (add --purge to remove /etc/config/routex)
+#   --purge              Remove RouteX configuration along with --uninstall
+#   --allow-unverified   Skip mandatory SHA256SUMS verification (not recommended)
+#   --quiet              Minimize package manager console output
+#   -h, --help           Show usage information
 #
 # Environment:
 #   ROUTEX_REPO          GitHub repository (default: Altwest/routex)
@@ -24,12 +25,13 @@
 
 set -u
 
+ROUTEX_ROOT="${ROUTEX_ROOT:-}"
 ROUTEX_REPO="${ROUTEX_REPO:-Altwest/routex}"
 TACHYON_CORE_REPO="${TACHYON_CORE_REPO:-Dushnilin/tachyon-core}"
-API_URL="https://api.github.com"
+API_URL="${ROUTEX_API_URL:-https://api.github.com}"
 MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
-LOG="/tmp/routex-install.log"
-LOCK_DIR="/var/lock/routex-install.lock"
+LOG="${ROUTEX_INSTALL_LOG:-/tmp/routex-install.log}"
+LOCK_DIR="${ROUTEX_LOCK_DIR:-$ROUTEX_ROOT/var/lock/routex-install.lock}"
 
 OUR_PACKAGES="luci-i18n-routex-ru luci-app-routex routex"
 TRAFIRA_PACKAGES="luci-i18n-trafira-ru luci-app-trafira trafira"
@@ -43,11 +45,17 @@ CORE_ENGINE_EXPLICIT=0
 TARGET_VERSION=""
 INSTALL_I18N="auto"
 PURGE=0
+ALLOW_UNVERIFIED=0
 QUIET=0
 LANG_OPT=""
 RU=0
 LOCKED=0
 WORK=""
+
+TRAFIRA_PRESENT=0
+TRAFIRA_WAS_RUNNING=0
+TRAFIRA_WAS_ENABLED=0
+TRAFIRA_STOPPED=0
 
 PM=""
 EXT=""
@@ -176,6 +184,10 @@ parse_args() {
 			PURGE=1
 			shift
 			;;
+		--allow-unverified)
+			ALLOW_UNVERIFIED=1
+			shift
+			;;
 		--quiet)
 			QUIET=1
 			shift
@@ -196,6 +208,7 @@ Options:
   --lang <ru|en>     Set installer output language
   --uninstall        Uninstall RouteX packages
   --purge            Also remove /etc/config/routex and /etc/routex (with --uninstall)
+  --allow-unverified Skip mandatory SHA256SUMS verification (not recommended)
   --quiet            Suppress verbose package manager output
   -h, --help         Show this help
 EOF
@@ -242,85 +255,80 @@ detect_package_manager() {
 pkg_installed_version() {
 	local name="$1"
 	if [ "$PM" = "apk" ]; then
-		awk -v p="$name" '/^P:/ { n = substr($0, 3) } /^V:/ && n == p { print substr($0, 3); exit }' /lib/apk/db/installed 2>/dev/null
+		awk -v p="$name" '/^P:/ { n = substr($0, 3) } /^V:/ && n == p { print substr($0, 3); exit }' "$ROUTEX_ROOT/lib/apk/db/installed" 2>/dev/null
 	else
 		awk -v p="$name" '
 			/^Package: / { n = $2 }
 			/^Version: / { v = $2 }
 			/^Status: / { s = $0 }
-			/^$/ { if (n == p && s ~ / installed$/) { print v; exit } n = v = s = "" }
-			END { if (n == p && s ~ / installed$/) print v }
-		' /usr/lib/opkg/status 2>/dev/null
+			/^$/ { if (n == p && s ~ / installed$/) { print v; found = 1; exit } n = v = s = "" }
+			END { if (!found && n == p && s ~ / installed$/) print v }
+		' "$ROUTEX_ROOT/usr/lib/opkg/status" 2>/dev/null
 	fi
+}
+
+run_logged() {
+	local rc_file rc=1
+	if [ "$QUIET" = 1 ]; then
+		"$@" >>"$LOG" 2>&1
+		return $?
+	fi
+	rc_file="${WORK:-/tmp}/cmd-rc.$$"
+	rm -f "$rc_file"
+	(
+		"$@" 2>&1
+		printf '%s\n' "$?" >"$rc_file"
+	) | tee -a "$LOG"
+	if [ -f "$rc_file" ]; then
+		rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+		rm -f "$rc_file"
+	fi
+	case "$rc" in
+	'' | *[!0-9]*) rc=1 ;;
+	esac
+	return "$rc"
 }
 
 pkg_remove() {
 	local pkg="$1"
 	if [ "$PM" = "apk" ]; then
-		if [ "$QUIET" = 1 ]; then
-			apk del "$pkg" >>"$LOG" 2>&1
-		else
-			apk del "$pkg" 2>&1 | tee -a "$LOG"
-		fi
+		run_logged apk del "$pkg"
 	else
-		if [ "$QUIET" = 1 ]; then
-			opkg remove "$pkg" >>"$LOG" 2>&1
-		else
-			opkg remove "$pkg" 2>&1 | tee -a "$LOG"
-		fi
+		run_logged opkg remove "$pkg"
 	fi
 }
 
 pkg_update_lists() {
 	if [ "$PM" = "apk" ]; then
-		if [ "$QUIET" = 1 ]; then
-			apk update >>"$LOG" 2>&1
-		else
-			apk update 2>&1 | tee -a "$LOG"
-		fi
+		run_logged apk update
 	else
-		if [ "$QUIET" = 1 ]; then
-			opkg update >>"$LOG" 2>&1
-		else
-			opkg update 2>&1 | tee -a "$LOG"
-		fi
+		run_logged opkg update
 	fi
 }
 
 pkg_install_repo() {
-	local pkgs="$*"
 	if [ "$PM" = "apk" ]; then
-		if [ "$QUIET" = 1 ]; then
-			# shellcheck disable=SC2086
-			apk add $pkgs >>"$LOG" 2>&1
-		else
-			# shellcheck disable=SC2086
-			apk add $pkgs 2>&1 | tee -a "$LOG"
-		fi
+		run_logged apk add "$@"
 	else
-		if [ "$QUIET" = 1 ]; then
-			# shellcheck disable=SC2086
-			opkg install $pkgs >>"$LOG" 2>&1
-		else
-			# shellcheck disable=SC2086
-			opkg install $pkgs 2>&1 | tee -a "$LOG"
-		fi
+		run_logged opkg install "$@"
 	fi
 }
 
 pkg_install_files() {
+	local allow_untrusted="${1:-0}"
+	shift
 	if [ "$PM" = "apk" ]; then
-		if [ "$QUIET" = 1 ]; then
-			apk add --allow-untrusted "$@" >>"$LOG" 2>&1
-		else
-			apk add --allow-untrusted "$@" 2>&1 | tee -a "$LOG"
+		if run_logged apk add "$@"; then
+			return 0
 		fi
+		if [ "$allow_untrusted" = 1 ]; then
+			log "info: apk add rejected local package signature; retrying with --allow-untrusted after SHA256 verification"
+			run_logged apk add --allow-untrusted "$@"
+			return $?
+		fi
+		return 1
 	else
-		if [ "$QUIET" = 1 ]; then
-			opkg install "$@" >>"$LOG" 2>&1
-		else
-			opkg install "$@" 2>&1 | tee -a "$LOG"
-		fi
+		run_logged opkg install "$@"
 	fi
 }
 
@@ -362,43 +370,88 @@ vercmp() {
 	fi
 }
 
-migrate_from_trafira() {
-	local has_trafira=0 pkg
+detect_trafira() {
+	local pkg
+	TRAFIRA_PRESENT=0
+	TRAFIRA_WAS_RUNNING=0
+	TRAFIRA_WAS_ENABLED=0
+	TRAFIRA_STOPPED=0
+
 	for pkg in $TRAFIRA_PACKAGES; do
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
-			has_trafira=1
+			TRAFIRA_PRESENT=1
 			break
 		fi
 	done
 
-	if [ "$has_trafira" = 0 ] && [ ! -f /etc/config/trafira ] && [ ! -d /etc/trafira ]; then
+	if [ "$TRAFIRA_PRESENT" = 0 ] && [ ! -f "$ROUTEX_ROOT/etc/config/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/trafira" ]; then
 		return 0
 	fi
 
-	step migrate "$(t 'Migrating configuration and state from Trafira to RouteX' 'Перенос конфигурации и данных из Trafira в RouteX')"
-
-	if [ -x /etc/init.d/trafira ]; then
-		/etc/init.d/trafira stop >>"$LOG" 2>&1 || true
-		/etc/init.d/trafira disable >>"$LOG" 2>&1 || true
+	TRAFIRA_PRESENT=1
+	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
+		if "$ROUTEX_ROOT/etc/init.d/trafira" status >>"$LOG" 2>&1; then
+			TRAFIRA_WAS_RUNNING=1
+		fi
+		if "$ROUTEX_ROOT/etc/init.d/trafira" enabled >>"$LOG" 2>&1; then
+			TRAFIRA_WAS_ENABLED=1
+		fi
 	fi
+}
 
-	if [ -f /etc/config/trafira ] && [ ! -f /etc/config/routex ]; then
-		cp -f /etc/config/trafira /etc/config/trafira.routex-backup
-		cp -f /etc/config/trafira /etc/config/routex
+prepare_trafira_migration() {
+	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
+
+	step migrate "$(t 'Preparing migration from Trafira to RouteX' 'Подготовка переноса данных из Trafira в RouteX')"
+
+	if [ -f "$ROUTEX_ROOT/etc/config/trafira" ] && [ ! -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/trafira.routex-backup"
+		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/routex"
 		info "$(t 'Copied /etc/config/trafira -> /etc/config/routex' 'Скопирован /etc/config/trafira -> /etc/config/routex')"
 	fi
 
-	if [ -d /etc/trafira ] && [ ! -d /etc/routex ]; then
-		mkdir -p /etc/routex
-		cp -a /etc/trafira/. /etc/routex/ 2>/dev/null || true
+	if [ -d "$ROUTEX_ROOT/etc/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/routex" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/routex"
+		cp -a "$ROUTEX_ROOT/etc/trafira/." "$ROUTEX_ROOT/etc/routex/" 2>/dev/null || true
 		info "$(t 'Copied /etc/trafira -> /etc/routex' 'Скопирован /etc/trafira -> /etc/routex')"
 	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
+		"$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1 || true
+		"$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1 || true
+		TRAFIRA_STOPPED=1
+	fi
+}
+
+finalize_trafira_migration() {
+	local pkg
+	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
 
 	for pkg in $TRAFIRA_PACKAGES; do
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
 			pkg_remove "$pkg" || warn "$(t 'Could not remove old package %s' 'Не удалось удалить старый пакет %s' "$pkg")"
 		fi
 	done
+}
+
+rollback_trafira_migration() {
+	[ "$TRAFIRA_PRESENT" = 1 ] && [ "$TRAFIRA_STOPPED" = 1 ] || return 0
+
+	warn "$(t 'Rolling back to previous Trafira service state' 'Откат к прежнему состоянию сервиса Trafira')"
+	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+		"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+		"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
+	fi
+	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
+		if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
+			"$ROUTEX_ROOT/etc/init.d/trafira" enable >>"$LOG" 2>&1 || true
+		fi
+		if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
+			"$ROUTEX_ROOT/etc/init.d/trafira" start >>"$LOG" 2>&1 ||
+				warn "$(t 'Failed to restore Trafira service automatically' 'Не удалось автоматически восстановить сервис Trafira')"
+		fi
+	fi
+	TRAFIRA_STOPPED=0
 }
 
 check_conflicts() {
@@ -469,13 +522,79 @@ asset_url() {
 	fi
 }
 
-verify_checksum_if_available() {
-	local file="$1" sums="$2" expected actual
-	[ -s "$sums" ] || return 0
-	expected=$(awk -v n="${file##*/}" '$2 == n || $2 == "*" n { print $1; exit }' "$sums")
-	[ -n "$expected" ] || return 0
-	actual=$(sha256sum "$file" | cut -d ' ' -f 1)
-	[ "$actual" = "$expected" ] || fail 1 "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "${file##*/}")"
+compute_sha256() {
+	local file="$1"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$file" | awk '{ print $1 }'
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 "$file" | awk '{ print $NF }'
+	else
+		return 1
+	fi
+}
+
+verify_checksum() {
+	local file="$1" sums="$2" name="${1##*/}" expected actual
+	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
+		warn "$(t 'Skipping SHA256 verification for %s (--allow-unverified)' 'Пропуск проверки SHA256 для %s (--allow-unverified)' "$name")"
+		return 0
+	fi
+	if [ -z "$sums" ] || [ ! -s "$sums" ]; then
+		fail 1 "$(t 'SHA256SUMS manifest is missing or empty; refusing to install unverified %s' 'Файл SHA256SUMS отсутствует или пуст; установка непроверенного пакета %s отменена' "$name")" \
+			"$(t 'Ensure the release publishes SHA256SUMS or pass --allow-unverified only if you accept the risk' 'Убедитесь, что релиз содержит SHA256SUMS, либо передайте --allow-unverified на свой риск')"
+	fi
+	expected=$(awk -v n="$name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums")
+	if [ -z "$expected" ]; then
+		fail 1 "$(t 'No SHA256 entry found for %s in SHA256SUMS' 'В файле SHA256SUMS отсутствует запись для %s' "$name")"
+	fi
+	actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f') ||
+		fail 1 "$(t 'Neither sha256sum nor openssl is available to verify %s' 'Не найдены sha256sum или openssl для проверки %s' "$name")"
+	if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+		fail 1 "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
+	fi
+}
+
+verify_service_health() {
+	local attempt=0 running=0 active_engine=""
+
+	while [ "$attempt" -lt 5 ]; do
+		if "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
+			running=1
+			break
+		fi
+		attempt=$((attempt + 1))
+		[ "$attempt" -lt 5 ] && sleep 1
+	done
+
+	if [ "$running" != 1 ]; then
+		log "error: /etc/init.d/routex status reported not running after restart"
+		return 1
+	fi
+
+	active_engine=$(uci -q get routex.settings.core_engine 2>/dev/null || true)
+	[ -n "$active_engine" ] || active_engine="$CORE_ENGINE"
+	if [ -s "$ROUTEX_ROOT/etc/sing-box/config.json" ]; then
+		if [ "$active_engine" = "tachyon-core" ]; then
+			if ! command -v tachyon-core >/dev/null 2>&1; then
+				log "error: active engine tachyon-core binary missing after restart"
+				return 1
+			fi
+		else
+			if ! command -v sing-box >/dev/null 2>&1; then
+				log "error: active engine sing-box binary missing after restart"
+				return 1
+			fi
+		fi
+	fi
+
+	if [ -x "$ROUTEX_ROOT/usr/bin/routex" ] && command -v nft >/dev/null 2>&1; then
+		if ! nft list table inet RouteXTable >>"$LOG" 2>&1; then
+			log "error: nftables table inet RouteXTable is not applied after restart"
+			return 1
+		fi
+	fi
+
+	return 0
 }
 
 do_uninstall() {
@@ -681,7 +800,29 @@ install_tachyon_core_binary() {
 			fi
 			;;
 		*)
-			pkg_install_files "$file" || {
+			local tc_digest="" tc_expected="" tc_actual="" tc_allow_untrusted=0
+			if [ -s "$release_json" ]; then
+				tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
+			fi
+			case "$tc_digest" in
+			sha256:*)
+				tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f')
+				tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
+				if [ -z "$tc_actual" ] || [ "$tc_actual" != "$tc_expected" ]; then
+					warn "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
+					return 1
+				fi
+				tc_allow_untrusted=1
+				;;
+			*)
+				if [ "$ALLOW_UNVERIFIED" != 1 ]; then
+					warn "$(t 'No SHA256 digest available for %s; refusing to install unverified package' 'Отсутствует SHA256-хеш для %s; установка непроверенного пакета отменена' "$name")"
+					return 1
+				fi
+				tc_allow_untrusted=1
+				;;
+			esac
+			pkg_install_files "$tc_allow_untrusted" "$file" || {
 				warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$name")"
 				return 1
 			}
@@ -720,38 +861,47 @@ install_tachyon_core_binary() {
 install_sing_box_core_package() {
 	local prev_marker="" sb_ver=""
 
-	[ -f /etc/routex/sing-box-variant ] && prev_marker=$(cat /etc/routex/sing-box-variant 2>/dev/null || true)
-	[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
+	[ ! -s "$ROUTEX_ROOT/etc/config/routex" ] || cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
 
 	if [ "$prev_marker" = "tachyon-core" ] || command -v tachyon-core >/dev/null 2>&1; then
-		if [ -x /etc/init.d/tachyon-core ]; then
-			/etc/init.d/tachyon-core stop >>"$LOG" 2>&1 || true
-			/etc/init.d/tachyon-core disable >>"$LOG" 2>&1 || true
+		# Stop RouteX before removing the active core so nftables TPROXY rules do not block opkg/apk downloads
+		if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
+			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+		fi
+		if [ -x "$ROUTEX_ROOT/etc/init.d/tachyon-core" ]; then
+			"$ROUTEX_ROOT/etc/init.d/tachyon-core" stop >>"$LOG" 2>&1 || true
+			"$ROUTEX_ROOT/etc/init.d/tachyon-core" disable >>"$LOG" 2>&1 || true
 		fi
 		if [ -n "$(pkg_installed_version tachyon-core)" ]; then
 			pkg_remove tachyon-core >>"$LOG" 2>&1 || true
 		fi
-		rm -f /usr/bin/tachyon-core /etc/init.d/tachyon-core /etc/config/tachyon-core
-		rm -rf /etc/tachyon-core
+		rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core" "$ROUTEX_ROOT/etc/init.d/tachyon-core" "$ROUTEX_ROOT/etc/config/tachyon-core"
+		rm -rf "$ROUTEX_ROOT/etc/tachyon-core"
 	fi
 
 	if ! command -v sing-box >/dev/null 2>&1; then
 		step core "$(t 'Installing sing-box core package' 'Установка ядра sing-box')"
-		pkg_install_repo sing-box || warn "$(t 'Failed to install sing-box package; install it in LuCI -> Components' 'Не удалось установить пакет sing-box; установите его в LuCI -> Компоненты')"
+		if ! pkg_install_repo sing-box; then
+			if ! pkg_update_lists || ! pkg_install_repo sing-box; then
+				warn "$(t 'Failed to install sing-box package; install it in LuCI -> Components' 'Не удалось установить пакет sing-box; установите его в LuCI -> Компоненты')"
+				return 1
+			fi
+		fi
 	fi
 
-	if [ "$prev_marker" = "tachyon-core" ] || [ ! -f /etc/routex/sing-box-variant ]; then
-		mkdir -p /etc/routex
+	if [ "$prev_marker" = "tachyon-core" ] || [ ! -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/routex"
 		if pkg_installed_version "sing-box-tiny" | grep -q .; then
-			printf 'tiny\n' >/etc/routex/sing-box-variant
+			printf 'tiny\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		elif pkg_installed_version "sing-box-extended" | grep -q .; then
-			printf 'extended\n' >/etc/routex/sing-box-variant
+			printf 'extended\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		else
-			printf 'stable\n' >/etc/routex/sing-box-variant
+			printf 'stable\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		fi
 		if command -v sing-box >/dev/null 2>&1; then
 			sb_ver=$(sing-box version 2>/dev/null | head -n 1 | awk '{print $NF}')
-			[ -n "$sb_ver" ] && printf '%s\n' "$sb_ver" >/etc/routex/sing-box-version
+			[ -n "$sb_ver" ] && printf '%s\n' "$sb_ver" >"$ROUTEX_ROOT/etc/routex/sing-box-version"
 		fi
 	fi
 
@@ -759,11 +909,11 @@ install_sing_box_core_package() {
 		uci set routex.settings.core_engine='sing-box'
 		uci commit routex
 	fi
-	if [ "$prev_marker" = "tachyon-core" ] && [ -f /usr/lib/routex/singbox/runtime.uc ]; then
-		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc configure-service >>"$LOG" 2>&1 || true
-		ucode -L /usr/lib/routex /usr/lib/routex/singbox/runtime.uc prepare-service-disabled >>"$LOG" 2>&1 || true
+	if [ "$prev_marker" = "tachyon-core" ] && [ -f "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" ]; then
+		ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" configure-service >>"$LOG" 2>&1 || true
+		ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" prepare-service-disabled >>"$LOG" 2>&1 || true
 	fi
-	rm -f /tmp/routex.latest-version.cache /tmp/routex/system-info.json /var/run/routex/system-info.json /var/run/routex/ui-state/* /tmp/run/routex/ui-state/* /tmp/routex-bytecode/* 2>/dev/null || true
+	rm -f "$ROUTEX_ROOT/tmp/routex.latest-version.cache" "$ROUTEX_ROOT/tmp/routex/system-info.json" "$ROUTEX_ROOT/var/run/routex/system-info.json" "$ROUTEX_ROOT/var/run/routex/ui-state/"* "$ROUTEX_ROOT/tmp/run/routex/ui-state/"* "$ROUTEX_ROOT/tmp/routex-bytecode/"* 2>/dev/null || true
 }
 
 apply_selected_core_engine() {
@@ -777,6 +927,7 @@ apply_selected_core_engine() {
 do_install_or_update() {
 	local old_ver need_i18n=0 was_running=0 was_enabled=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
+	local cfg_backup="" restart_failed=0
 
 	old_ver=$(pkg_installed_version "routex")
 	check_conflicts
@@ -786,7 +937,15 @@ do_install_or_update() {
 	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$(pkg_installed_version "luci-app-routex")" ]; then
 		info "$(t 'RouteX %s is already installed and up to date' 'RouteX %s уже установлен и актуален' "$VERSION")"
 		if [ "$CORE_ENGINE_EXPLICIT" = 1 ]; then
-			apply_selected_core_engine
+			if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
+				was_running=1
+			fi
+			apply_selected_core_engine || fail 3 "$(t 'Failed to configure selected core engine' 'Не удалось настроить выбранное ядро')"
+			if [ "$was_running" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+				if ! "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || ! verify_service_health; then
+					fail 4 "$(t 'RouteX service failed to restart or pass health check after core switch' 'Сервис RouteX не удалось перезапустить после смены ядра')"
+				fi
+			fi
 		fi
 		return 0
 	fi
@@ -805,20 +964,16 @@ do_install_or_update() {
 		need_i18n=1
 	fi
 
-	if [ -x /etc/init.d/routex ] && /etc/init.d/routex status >>"$LOG" 2>&1; then
+	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
 		was_running=1
 	fi
-	if [ -x /etc/init.d/trafira ]; then
-		if /etc/init.d/trafira status >>"$LOG" 2>&1; then
-			was_running=1
-		fi
-		if /etc/init.d/trafira enabled >>"$LOG" 2>&1; then
-			was_enabled=1
-		fi
+	detect_trafira
+	if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
+		was_running=1
 	fi
-
-	migrate_from_trafira
-	ensure_dependencies
+	if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
+		was_enabled=1
+	fi
 
 	pkg_backend="routex_${VERSION}.${EXT}"
 	pkg_app="luci-app-routex_${VERSION}.${EXT}"
@@ -842,44 +997,91 @@ do_install_or_update() {
 
 	if [ -n "$url_sums" ]; then
 		sums_file="$WORK/SHA256SUMS"
-		download_retry "$url_sums" "$sums_file" || sums_file=""
+		if ! download_retry "$url_sums" "$sums_file"; then
+			sums_file=""
+		fi
 	fi
-	verify_checksum_if_available "$WORK/$pkg_backend" "$sums_file"
-	verify_checksum_if_available "$WORK/$pkg_app" "$sums_file"
-	[ ! -f "$WORK/$pkg_i18n" ] || verify_checksum_if_available "$WORK/$pkg_i18n" "$sums_file"
+	verify_checksum "$WORK/$pkg_backend" "$sums_file"
+	verify_checksum "$WORK/$pkg_app" "$sums_file"
+	[ ! -f "$WORK/$pkg_i18n" ] || verify_checksum "$WORK/$pkg_i18n" "$sums_file"
+
+	ensure_dependencies
+
+	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
+		cfg_backup="$WORK/routex.config.backup"
+		cp -f "$ROUTEX_ROOT/etc/config/routex" "$cfg_backup" 2>/dev/null || cfg_backup=""
+	fi
+
+	prepare_trafira_migration
 
 	step install "$(t 'Installing RouteX packages' 'Установка пакетов RouteX')"
 	if [ "$PM" = "apk" ]; then
 		if [ -f "$WORK/$pkg_i18n" ]; then
-			pkg_install_files "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n" ||
+			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
+				rollback_trafira_migration
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
+			fi
 		else
-			pkg_install_files "$WORK/$pkg_backend" "$WORK/$pkg_app" ||
+			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app"; then
+				rollback_trafira_migration
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
+			fi
 		fi
 	else
-		pkg_install_files "$WORK/$pkg_backend" || fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
-		pkg_install_files "$WORK/$pkg_app" || fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
+		if ! pkg_install_files 1 "$WORK/$pkg_backend"; then
+			rollback_trafira_migration
+			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
+		fi
+		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
+			rollback_trafira_migration
+			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
+		fi
 		if [ -f "$WORK/$pkg_i18n" ]; then
-			pkg_install_files "$WORK/$pkg_i18n" || warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_i18n")"
+			pkg_install_files 1 "$WORK/$pkg_i18n" || warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_i18n")"
 		fi
 	fi
 
-	rm -f /var/luci-indexcache* /tmp/luci-indexcache*
-	rm -rf /tmp/luci-modulecache/
-	if [ -x /etc/init.d/rpcd ]; then
-		/etc/init.d/rpcd reload >>"$LOG" 2>&1 || /etc/init.d/rpcd restart >>"$LOG" 2>&1 || true
+	if [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 	fi
-	killall -HUP rpcd >>"$LOG" 2>&1 || true
+
+	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
+	rm -rf "$ROUTEX_ROOT/tmp/luci-modulecache/"
+	if [ -x "$ROUTEX_ROOT/etc/init.d/rpcd" ]; then
+		"$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || "$ROUTEX_ROOT/etc/init.d/rpcd" restart >>"$LOG" 2>&1 || true
+	fi
+	if [ -z "$ROUTEX_ROOT" ]; then
+		killall -HUP rpcd >>"$LOG" 2>&1 || true
+	fi
 
 	apply_selected_core_engine
 
-	if [ "$was_enabled" = 1 ] && [ -x /etc/init.d/routex ]; then
-		/etc/init.d/routex enable >>"$LOG" 2>&1 || true
+	if [ "$was_enabled" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+		"$ROUTEX_ROOT/etc/init.d/routex" enable >>"$LOG" 2>&1 ||
+			warn "$(t 'Failed to enable RouteX autostart' 'Не удалось включить автозапуск RouteX')"
 	fi
-	if [ "$was_running" = 1 ] && [ -x /etc/init.d/routex ]; then
-		/etc/init.d/routex restart >>"$LOG" 2>&1 || true
+	if [ "$was_running" = 1 ]; then
+		if [ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+			restart_failed=1
+		elif ! "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1; then
+			restart_failed=1
+		elif ! verify_service_health; then
+			restart_failed=1
+		fi
+
+		if [ "$restart_failed" = 1 ]; then
+			if [ "$TRAFIRA_PRESENT" = 1 ] && [ "$TRAFIRA_STOPPED" = 1 ]; then
+				rollback_trafira_migration
+			elif [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
+				warn "$(t 'Restoring previous /etc/config/routex after failed restart' 'Восстановление прежнего /etc/config/routex после сбоя перезапуска')"
+				cp -f "$cfg_backup" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+				[ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ] || "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
+			fi
+			fail 4 "$(t 'RouteX service failed to restart or pass health check' 'Сервис RouteX не удалось перезапустить или он не прошёл проверку состояния')"
+		fi
 	fi
+
+	finalize_trafira_migration
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"
 	if ! command -v sing-box >/dev/null 2>&1 && ! command -v tachyon-core >/dev/null 2>&1; then

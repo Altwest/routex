@@ -1594,10 +1594,19 @@ function check_fakeip() {
 	return 0;
 }
 
+function clash_api_secret() {
+	return trim(uci_get(CONFIG_NAME + ".settings.clash_api_secret"));
+}
+
 function clash_api_url() {
-	let address = replace(module_output(SINGBOX_RUNTIME_UC, [ "service-listen-address" ]), /[\r\n]+$/g, "");
-	if (address == "")
-		address = "127.0.0.1";
+	let lan_enabled = trim(uci_get(CONFIG_NAME + ".settings.clash_api_lan_enabled")) == "1";
+	let secret = clash_api_secret();
+	let address = "127.0.0.1";
+	if (lan_enabled && secret != "") {
+		let listen = replace(module_output(SINGBOX_RUNTIME_UC, [ "service-listen-address" ]), /[\r\n]+$/g, "");
+		if (listen != "")
+			address = listen;
+	}
 	return address + ":" + SB_CLASH_API_CONTROLLER_PORT;
 }
 
@@ -1612,11 +1621,19 @@ function clash_json_error(message) {
 	return 1;
 }
 
+function clash_auth(args) {
+	let out = [...args];
+	let secret = clash_api_secret();
+	if (secret != "")
+		splice(out, 1, 0, "-H", "Authorization: Bearer " + secret);
+	return out;
+}
+
 function clash_capture(args) {
 	// Bound the read before parsing JSON, also for chunked replies or older
 	// curl versions which enforce --max-filesize only with Content-Length.
 	const limit = 2097152;
-	let bounded = [...args];
+	let bounded = clash_auth(args);
 	splice(bounded, 1, 0, "--max-filesize", "" + limit);
 	let pipe = fs.popen(command_from_args(bounded) + " 2>/dev/null", "r");
 	if (!pipe)
@@ -1818,7 +1835,7 @@ function clash_api(action, arg1, arg2, arg3) {
 		push(args, "--data-raw");
 		push(args, payload);
 		let select = function() {
-			let response = command_capture(command_from_args(args));
+			let response = command_capture(command_from_args(clash_auth(args)));
 			if (response.status != 0)
 				return { success: false, error: "selector_api_failed" };
 			let parsed = status_capture([ "clash-set-group-proxy-result", arg1, arg2 ], response.output);
@@ -1838,7 +1855,7 @@ function clash_api(action, arg1, arg2, arg3) {
 			result = require("singbox.selector_state").choose(arg1, arg2, function() {
 				let fetch = [ "curl", "-f", "-s", "--connect-timeout", "2", "--max-time", "5" ];
 				push(fetch, base_url + "/proxies");
-				let response = command_capture(command_from_args(fetch));
+				let response = command_capture(command_from_args(clash_auth(fetch)));
 				if (response.status != 0) return null;
 				try { return json(response.output); } catch (e) { return null; }
 			}, select);
@@ -1850,7 +1867,7 @@ function clash_api(action, arg1, arg2, arg3) {
 		if (as_string(arg1) == "")
 			return clash_json_error("connection_id required");
 		let args = [ "curl", "-X", "DELETE", "-s", "-w", "\n%{http_code}", base_url + "/connections/" + clash_urlencode(arg1) ];
-		let result = status_capture([ "clash-close-connection-result", arg1 ], command_output(command_from_args(args)));
+		let result = status_capture([ "clash-close-connection-result", arg1 ], command_output(command_from_args(clash_auth(args))));
 		if (result.output != "")
 			print(result.output);
 		return result.status;
@@ -1858,7 +1875,7 @@ function clash_api(action, arg1, arg2, arg3) {
 
 	if (action == "close_all_connections") {
 		let args = [ "curl", "-X", "DELETE", "-s", "-w", "\n%{http_code}", base_url + "/connections" ];
-		let result = status_capture([ "clash-close-all-connections-result" ], command_output(command_from_args(args)));
+		let result = status_capture([ "clash-close-all-connections-result" ], command_output(command_from_args(clash_auth(args))));
 		if (result.output != "")
 			print(result.output);
 		return result.status;

@@ -555,8 +555,6 @@ function base_config(settings, service_address, runtime_context) {
 			final: runtime_constants.DNS_SERVER_TAG,
 			strategy: option(settings, "dns_strategy", "prefer_ipv4")
 		},
-		ntp: {},
-		certificate: {},
 		endpoints: [],
 		inbounds,
 		outbounds: [
@@ -564,7 +562,6 @@ function base_config(settings, service_address, runtime_context) {
 			{ type: "direct", tag: runtime_constants.BYPASS_OUTBOUND_TAG }
 		],
 		route: runtime_route.config(settings, runtime_context),
-		services: [],
 		experimental: {
 			cache_file: {
 				enabled: true,
@@ -1639,7 +1636,8 @@ function apply_link_tls(outbound, scheme, query) {
 	let tls = { enabled: true };
 	if (as_string(query.sni || "") != "")
 		tls.server_name = as_string(query.sni);
-	if (bool_query(query.allowInsecure || query.insecure || ""))
+	if (bool_query(query.allowInsecure || query.insecure || "") &&
+		(getenv("ROUTEX_ALLOW_INSECURE_TLS") == "1" || uci_core.get(CONFIG_NAME + ".settings.allow_insecure_tls") == "1"))
 		tls.insecure = true;
 
 	let alpn = tls_alpn_array(query.alpn, query.type);

@@ -2,6 +2,26 @@
 
 Все заметные изменения проекта **RouteX** документируются в этом файле.
 
+## [3.2.9] — Усиление безопасности, надёжность установщика и совместимость с Tachyon Core 0.7.4
+
+### Безопасность
+- **Clash API (`9090`)**: по умолчанию слушает только на `127.0.0.1:9090`. Выход в LAN возможен только при явном `clash_api_lan_enabled='1'` и заданном `clash_api_secret` (клиент `diagnostics/runtime.uc` отправляет `Authorization: Bearer`).
+- **LuCI ACL и `routex-read` / `routex-backup`**:
+  - ACL разделён на 3 роли: `luci-app-routex-status` (только статус), `luci-app-routex` (управление RouteX без доступа к `/overlay` бэкапу) и `luci-app-routex-backup` (только `/usr/bin/routex-backup` и чтение `/tmp/routex-backup/all_system_backup.tar.gz`).
+  - В `routex-read` заблокирован аргумент `raw` для `show_sing_box_config` и `global_check` (разрешены только маскированный вывод или `masked`).
+  - Полный бэкап `/overlay` перенесён в `/tmp/routex-backup/all_system_backup.tar.gz` (`0700` каталог, `0600` файл) с проверкой `lstat` (не симлинк, владелец `root`, права строго `0700`).
+- **Проверка TLS (`allowInsecure`)**: параметры `allowInsecure` / `insecure` / `skip-cert-verify` из внешних подписок и ручных ссылок теперь игнорируются по умолчанию.
+  > **Внимание:** если вы используете узлы с самоподписанными сертификатами, включите явно `uci set routex.settings.allow_insecure_tls='1' && uci commit routex`.
+- **Верификация пакетов и права**: обязательная проверка `SHA256SUMS` в `install.sh` и при самообновлении RouteX (`action.uc`), обязательный `sha256` при выборе версии ядра (`core_candidate.uc`), права в пакетах нормализованы (`0755`/`0644`, `/etc/config/routex` — `0600`, владелец `root`).
+  > **Известное ограничение:** загрузки `tachyon-core`, `zapret`, `zapret2` и `ByeDPI` через менеджер компонентов проверяются не полностью — при обычной установке «последней версии» хеш не сверяется.
+
+### Исправлено
+- **Установщик (`install.sh`)**: сохранение реального кода ошибки `opkg`/`apk` через `run_logged()` (устранено маскирование через `tee`), двухфазная миграция с Trafira с откатом, проверка перезапуска и `nftables RouteXTable` (`verify_service_health`), остановка `routex` перед заменой активного ядра на `sing-box`.
+- **Tachyon Core 0.7.4**: удалены неиспользуемые пустые top-level поля `certificate`, `ntp`, `services` в `singbox/generator.uc`.
+- **CI**: добавлены автотесты `tests/test_install.sh`, `tests/test_acl.sh`, `tests/test_openwrt_runtime.sh` и job в контейнере OpenWrt.
+
+---
+
 ## [3.2.7] — Исправление критической ошибки запуска после обновления ядра
 
 ### Исправлено

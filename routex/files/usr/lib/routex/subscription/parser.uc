@@ -9,6 +9,26 @@ function as_string(value) {
 	return value == null ? "" : "" + value;
 }
 
+let ALLOW_INSECURE_TLS_CACHE = null;
+function allow_insecure_tls_enabled() {
+	if (ALLOW_INSECURE_TLS_CACHE != null)
+		return ALLOW_INSECURE_TLS_CACHE;
+	let env_val = getenv("ROUTEX_ALLOW_INSECURE_TLS");
+	if (env_val != null && env_val != "") {
+		ALLOW_INSECURE_TLS_CACHE = (env_val == "1" || env_val == "true" || env_val == "yes");
+		return ALLOW_INSECURE_TLS_CACHE;
+	}
+	try {
+		let uci = require("uci").cursor();
+		let val = uci.get("routex", "settings", "allow_insecure_tls");
+		ALLOW_INSECURE_TLS_CACHE = (val == "1" || val == "true" || val == "yes");
+	}
+	catch (e) {
+		ALLOW_INSECURE_TLS_CACHE = false;
+	}
+	return ALLOW_INSECURE_TLS_CACHE;
+}
+
 function trim(value) {
 	value = as_string(value);
 	let start = 0;
@@ -608,7 +628,7 @@ function add_tls(url, security, default_tls) {
 	let tls = { enabled: true };
 	if (sni != "")
 		tls.server_name = sni;
-	if (is_true(insecure))
+	if (is_true(insecure) && allow_insecure_tls_enabled())
 		tls.insecure = true;
 	if (length(alpn) > 0)
 		tls.alpn = alpn;
@@ -970,7 +990,7 @@ function process_hysteria2(raw, url) {
 	let tls = { enabled: true };
 	if ((url.query.sni || "") != "")
 		tls.server_name = url.query.sni;
-	if (is_true(url.query.allowInsecure || url.query.insecure))
+	if (is_true(url.query.allowInsecure || url.query.insecure) && allow_insecure_tls_enabled())
 		tls.insecure = true;
 	if ((url.query.alpn || "") != "")
 		tls.alpn = split_csv(url.query.alpn);
@@ -1392,7 +1412,7 @@ function add_clash_tls(outbound, options) {
 	let tls = { enabled: true };
 	if (options.sni != "")
 		tls.server_name = options.sni;
-	if (is_true(options.skip_verify))
+	if (is_true(options.skip_verify) && allow_insecure_tls_enabled())
 		tls.insecure = true;
 	let alpn = tls_alpn_for_transport(split_csv(options.alpn), options.network);
 	if (length(alpn) > 0)
@@ -1514,7 +1534,7 @@ function parse_clash_record(record) {
 		let outbound = { type: "hysteria2", tag: name, server: server, server_port: port, password: password, tls: { enabled: true } };
 		if (options.sni != "")
 			outbound.tls.server_name = options.sni;
-		if (is_true(options.skip_verify))
+		if (is_true(options.skip_verify) && allow_insecure_tls_enabled())
 			outbound.tls.insecure = true;
 		if (options.alpn != "")
 			outbound.tls.alpn = split_csv(options.alpn);
@@ -2138,7 +2158,7 @@ function xray_tls_from_stream(stream, network) {
 	let alpn = tls_alpn_for_transport(xray_alpn(settings.alpn), network);
 	if (server_name != "")
 		tls.server_name = server_name;
-	if (is_true(settings.allowInsecure) || is_true(settings.insecure))
+	if ((is_true(settings.allowInsecure) || is_true(settings.insecure)) && allow_insecure_tls_enabled())
 		tls.insecure = true;
 	if (length(alpn) > 0)
 		tls.alpn = alpn;
@@ -2363,7 +2383,7 @@ function convert_xray_hysteria2(outbound, tag) {
 	let server_name = xray_first_string([tls_settings.serverName, tls_settings.server_name, tls_settings.sni]);
 	if (server_name != "")
 		result.tls.server_name = server_name;
-	if (is_true(tls_settings.allowInsecure) || is_true(tls_settings.insecure))
+	if ((is_true(tls_settings.allowInsecure) || is_true(tls_settings.insecure)) && allow_insecure_tls_enabled())
 		result.tls.insecure = true;
 	let alpn = xray_alpn(tls_settings.alpn);
 	if (length(alpn) > 0)

@@ -172,6 +172,7 @@ build_backend_root() {
   chmod 0755 \
     "$output_root/etc/init.d/routex" \
     "$output_root/usr/bin/routex" \
+    "$output_root/usr/bin/routex-backup" \
     "$output_root/usr/bin/routex-config" \
     "$output_root/usr/bin/routex-read"
 }
@@ -188,6 +189,7 @@ build_app_root() {
 
   normalize_package_root_modes "$output_root"
   find "$output_root/etc/uci-defaults" -type f -exec chmod 0755 {} + 2>/dev/null || true
+  [ ! -f "$output_root/etc/config/routex" ] || chmod 0600 "$output_root/etc/config/routex"
 }
 
 build_i18n_root() {
@@ -207,6 +209,7 @@ EOF
 
   normalize_package_root_modes "$output_root"
   find "$output_root/etc/uci-defaults" -type f -exec chmod 0755 {} + 2>/dev/null || true
+  [ ! -f "$output_root/etc/config/routex" ] || chmod 0600 "$output_root/etc/config/routex"
 }
 
 generate_apk_metadata_files() {

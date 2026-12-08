@@ -16,7 +16,7 @@ function shell_quote(value) {
 function constants_map() {
 	let c = {};
 
-	c.ROUTEX_VERSION = env("ROUTEX_VERSION", "3.2.7");
+	c.ROUTEX_VERSION = env("ROUTEX_VERSION", "3.2.9");
 	c.ROUTEX_CONFIG_NAME = env("ROUTEX_CONFIG_NAME", "routex");
 	c.ROUTEX_CONFIG = env("ROUTEX_CONFIG", "/etc/config/" + c.ROUTEX_CONFIG_NAME);
 	c.ROUTEX_BIN = env("ROUTEX_BIN", "/usr/bin/routex");
