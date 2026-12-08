@@ -3401,7 +3401,12 @@ function install_tachyon_core(action) {
 	let backup_binary = "";
 	let backup_sb = "";
 	let backup_cronet = "";
+	let backup_config = "";
 	let cronet_touched = false;
+	if (file_exists(CONFIG_FILE)) {
+		backup_config = tmp_dir + "/routex.config.backup." + owner_pid();
+		command_success_from_args([ "cp", "-f", CONFIG_FILE, backup_config ]);
+	}
 	if (current_variant == "tachyon-core" && file_exists("/usr/bin/tachyon-core")) {
 		backup_binary = tmp_dir + "/tachyon-core.routex-backup." + owner_pid();
 		move_file_to_backup("/usr/bin/tachyon-core", backup_binary);
@@ -3436,6 +3441,10 @@ function install_tachyon_core(action) {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);
 			restore_sing_box_service_from_marker(previous_marker);
 		}
+		if (backup_config != "" && file_exists(backup_config)) {
+			command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]);
+			command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
+		}
 		restart_routex_after_successful_change();
 		clear_version_caches();
 		action_fail("sing_box", action, package_failure_message("Failed to install Tachyon Core"), current_version, latest_version);
@@ -3460,6 +3469,10 @@ function install_tachyon_core(action) {
 		else {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);
 			restore_sing_box_service_from_marker(previous_marker);
+		}
+		if (backup_config != "" && file_exists(backup_config)) {
+			command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]);
+			command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
 		}
 		restart_routex_after_successful_change();
 		clear_version_caches();

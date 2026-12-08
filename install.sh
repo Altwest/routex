@@ -1077,7 +1077,7 @@ install_tachyon_core_binary() {
 			;;
 		esac
 
-		# Pre-extract .tar.gz and verify binary exists BEFORE removing sing-box
+		# Pre-extract .tar.gz and verify binary exists and executes BEFORE removing sing-box
 		if [ "${name%.tar.gz}" != "$name" ]; then
 			tmp_extract="$WORK/tachyon-extract"
 			rm -rf "$tmp_extract"
@@ -1091,35 +1091,77 @@ install_tachyon_core_binary() {
 				warn "$(t 'tachyon-core binary not found in archive' 'Бинарный файл tachyon-core не найден в архиве')"
 				return 1
 			}
+			chmod 0755 "$bin_found" 2>/dev/null || true
+			if ! "$bin_found" version >>"$LOG" 2>&1; then
+				warn "$(t 'tachyon-core candidate binary failed execution check (wrong arch or corrupted)' 'Кандидат tachyon-core не прошёл проверку запуска (неверная архитектура или повреждён)')"
+				return 1
+			fi
 		fi
 
-		mkdir -p /etc/routex
-		[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+		local core_bak="$WORK/core-backup"
+		local had_sb_bin=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0
+		rm -rf "$core_bak"
+		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
+		if [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
+			cp -f "$ROUTEX_ROOT/usr/bin/sing-box" "$core_bak/sing-box" 2>/dev/null && had_sb_bin=1
+		fi
+		if [ -f "$ROUTEX_ROOT/usr/lib/libcronet.so" ]; then
+			cp -f "$ROUTEX_ROOT/usr/lib/libcronet.so" "$core_bak/libcronet.so" 2>/dev/null && had_cronet=1
+		fi
+		if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
+			cp -f "$ROUTEX_ROOT/etc/config/routex" "$core_bak/routex.config" 2>/dev/null && had_cfg=1
+			cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
+		fi
+		if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ]; then
+			cp -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" "$core_bak/sing-box-variant" 2>/dev/null && had_var=1
+		fi
+		if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-version" ]; then
+			cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$core_bak/sing-box-version" 2>/dev/null && had_ver=1
+		fi
 
-		if command -v sing-box >/dev/null 2>&1 || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ]; then
+		if command -v sing-box >/dev/null 2>&1 || [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ] || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ]; then
 			local sb_pkg
 			for sb_pkg in sing-box-extended sing-box-tiny sing-box; do
 				if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
 					pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
 				fi
 			done
-			rm -f /usr/bin/sing-box /usr/lib/libcronet.so
+			rm -f "$ROUTEX_ROOT/usr/bin/sing-box" "$ROUTEX_ROOT/usr/lib/libcronet.so"
 		fi
 
+		local tc_install_ok=1
 		case "$name" in
 		*.tar.gz)
-			if ! cp "$bin_found" /usr/bin/tachyon-core || ! chmod 0755 /usr/bin/tachyon-core; then
+			mkdir -p "$ROUTEX_ROOT/usr/bin"
+			if ! cp "$bin_found" "$ROUTEX_ROOT/usr/bin/tachyon-core" || ! chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"; then
 				warn "$(t 'Failed to install /usr/bin/tachyon-core' 'Не удалось установить /usr/bin/tachyon-core')"
-				return 1
+				tc_install_ok=0
 			fi
 			;;
 		*)
-			pkg_install_files "$tc_allow_untrusted" "$file" || {
+			if ! pkg_install_files "$tc_allow_untrusted" "$file"; then
 				warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$name")"
-				return 1
-			}
+				tc_install_ok=0
+			fi
 			;;
 		esac
+
+		if [ "$tc_install_ok" = 0 ]; then
+			warn "$(t 'Restoring previous sing-box core after failed Tachyon Core switch' 'Восстановление прежнего ядра sing-box после сбоя переключения на Tachyon Core')"
+			rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core"
+			if [ "$had_sb_bin" = 1 ]; then
+				mkdir -p "$ROUTEX_ROOT/usr/bin"
+				cp -f "$core_bak/sing-box" "$ROUTEX_ROOT/usr/bin/sing-box" && chmod 0755 "$ROUTEX_ROOT/usr/bin/sing-box"
+			fi
+			if [ "$had_cronet" = 1 ]; then
+				mkdir -p "$ROUTEX_ROOT/usr/lib"
+				cp -f "$core_bak/libcronet.so" "$ROUTEX_ROOT/usr/lib/libcronet.so"
+			fi
+			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
+			[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+			return 1
+		fi
 	fi
 
 	if [ -x /etc/init.d/tachyon-core ]; then
@@ -1152,14 +1194,31 @@ install_tachyon_core_binary() {
 
 install_sing_box_core_package() {
 	local prev_marker="" sb_ver=""
+	local core_bak="$WORK/core-sb-backup"
+	local had_tc_bin=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0
 
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
-	[ ! -s "$ROUTEX_ROOT/etc/config/routex" ] || cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
+	rm -rf "$core_bak"
+	mkdir -p "$core_bak"
+	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
+		cp -f "$ROUTEX_ROOT/etc/config/routex" "$core_bak/routex.config" 2>/dev/null && had_cfg=1
+		cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ]; then
+		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" "$core_bak/sing-box-variant" 2>/dev/null && had_var=1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/routex/sing-box-version" ]; then
+		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$core_bak/sing-box-version" 2>/dev/null && had_ver=1
+	fi
+	if [ -f "$ROUTEX_ROOT/usr/bin/tachyon-core" ]; then
+		cp -f "$ROUTEX_ROOT/usr/bin/tachyon-core" "$core_bak/tachyon-core" 2>/dev/null && had_tc_bin=1
+	fi
 
-	if [ "$prev_marker" = "tachyon-core" ] || command -v tachyon-core >/dev/null 2>&1; then
+	if [ "$prev_marker" = "tachyon-core" ] || [ -f "$ROUTEX_ROOT/usr/bin/tachyon-core" ] || command -v tachyon-core >/dev/null 2>&1; then
 		# Stop RouteX before removing the active core so nftables TPROXY rules do not block opkg/apk downloads
 		if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
 			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+			stopped_for_switch=1
 		fi
 		if [ -x "$ROUTEX_ROOT/etc/init.d/tachyon-core" ]; then
 			"$ROUTEX_ROOT/etc/init.d/tachyon-core" stop >>"$LOG" 2>&1 || true
@@ -1172,11 +1231,21 @@ install_sing_box_core_package() {
 		rm -rf "$ROUTEX_ROOT/etc/tachyon-core"
 	fi
 
-	if ! command -v sing-box >/dev/null 2>&1; then
+	if [ ! -x "$ROUTEX_ROOT/usr/bin/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
 		step core "$(t 'Installing sing-box core package' 'Установка ядра sing-box')"
 		if ! pkg_install_repo sing-box; then
 			if ! pkg_update_lists || ! pkg_install_repo sing-box; then
-				warn "$(t 'Failed to install sing-box package; install it in LuCI -> Components' 'Не удалось установить пакет sing-box; установите его в LuCI -> Компоненты')"
+				warn "$(t 'Failed to install sing-box package; restoring previous core state' 'Не удалось установить пакет sing-box; восстановление прежнего состояния ядра')"
+				if [ "$had_tc_bin" = 1 ]; then
+					mkdir -p "$ROUTEX_ROOT/usr/bin"
+					cp -f "$core_bak/tachyon-core" "$ROUTEX_ROOT/usr/bin/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/usr/bin/tachyon-core"
+				fi
+				[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+				[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
+				[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+				if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+					"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
+				fi
 				return 1
 			fi
 		fi

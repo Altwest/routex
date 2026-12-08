@@ -669,5 +669,28 @@ assert_eq "$luci_rec2" "3.2.6" "LuCI version restored to 3.2.6 after rollback cr
 assert_file_contains "$SB/recover2.log" "Detected interrupted RouteX update (phase: rolling_back)" "Recovery logs detected rolling_back phase"
 assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "Rollback materials removed only after confirmed recovery"
 
+# ------------------------------------------------------------------------------
+# Test 23: Reversible core switch (tachyon-core -> sing-box failure restores binary, config, service)
+# ------------------------------------------------------------------------------
+setup_sandbox "t23_core_switch_tachyon_to_singbox_rollback" "opkg"
+printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/bin"
+printf '#!/bin/sh\necho "tachyon-core version 0.7.4"\n' >"$SB_ROOT/usr/bin/tachyon-core"
+chmod 0755 "$SB_ROOT/usr/bin/tachyon-core"
+printf 'tachyon-core\n' >"$SB_ROOT/etc/routex/sing-box-variant"
+printf '0.7.4\n' >"$SB_ROOT/etc/routex/sing-box-version"
+printf 'tachyon-active-config\n' >"$SB_ROOT/etc/config/routex"
+# Remove mock sing-box from SB_BIN so installer attempts to install sing-box from repo and fails
+rm -f "$SB_BIN/sing-box"
+rc=0
+MOCK_PM_FAIL=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "Failed core switch tachyon-core -> sing-box returns exit code 3"
+assert_file_contains "$SB_ROOT/usr/bin/tachyon-core" "tachyon-core version 0.7.4" "Actual tachyon-core binary is restored after failed switch to sing-box"
+assert_file_contains "$SB_ROOT/etc/routex/sing-box-variant" "tachyon-core" "Core variant marker remains tachyon-core"
+assert_file_contains "$SB_ROOT/etc/routex/sing-box-version" "0.7.4" "Core version marker remains 0.7.4"
+assert_file_contains "$SB_ROOT/etc/config/routex" "tachyon-active-config" "Active UCI config is preserved after failed core switch"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "Previously running RouteX service is restarted after failed core switch"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
