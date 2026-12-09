@@ -1038,5 +1038,86 @@ assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX re
 assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.6" "RouteX rolled back cleanly to version 3.2.6"
 assert_file_contains "$SB_ROOT/etc/config/routex" "routex_active" "Active /etc/config/routex preserved after rollback"
 
+# ------------------------------------------------------------------------------
+# Test 35: Both RouteX AND Trafira packages installed simultaneously + LuCI
+#          install failure -> BOTH RouteX (3.2.6) and Trafira (3.2.2) restored
+# ------------------------------------------------------------------------------
+setup_sandbox "t35_dual_routex_trafira_luci_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main routex_dual_orig\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main trafira_dual_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" run_installer >"$SB/t35.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Dual RouteX+Trafira LuCI install failure exits with code 3"
+assert_file_contains "$SB_EVENTS" "opkg_remove:trafira" "Conflicting trafira package was removed during dual-state migration"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX package restored in opkg DB after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.6" "RouteX version 3.2.6 restored after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira package restored offline in opkg DB after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "Trafira version 3.2.2 restored offline after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2" "Trafira binary restored offline after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_dual_orig" "Original /etc/config/routex preserved after dual-state LuCI failure"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_dual_orig" "Original /etc/config/trafira preserved after dual-state LuCI failure"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "RouteX service restarted on dual-state LuCI rollback"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted on dual-state LuCI rollback"
+
+# ------------------------------------------------------------------------------
+# Test 36: Both RouteX AND Trafira packages installed simultaneously + RouteX
+#          restart failure after install -> BOTH RouteX (3.2.6) and Trafira (3.2.2) restored
+# ------------------------------------------------------------------------------
+setup_sandbox "t36_dual_routex_trafira_restart_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main routex_dual_restart_orig\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main trafira_dual_restart_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+# Fail only the first routex restart (for upgraded 3.2.7), allow rollback restart (for 3.2.6) to succeed
+cat >"$SB_ROOT/etc/init.d/routex" <<'EOF'
+#!/bin/sh
+echo "routex_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 0 ;;
+restart)
+	if [ ! -f "$SB/first_restart_failed" ]; then
+		: >"$SB/first_restart_failed"
+		exit 1
+	fi
+	exit 0
+	;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/routex"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t36.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "Dual RouteX+Trafira restart failure exits with code 4"
+assert_file_contains "$SB_EVENTS" "opkg_remove:trafira" "Conflicting trafira package was removed before restart failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX package restored in opkg DB after dual-state restart failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.6" "RouteX version 3.2.6 restored after dual-state restart failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira package restored offline in opkg DB after dual-state restart failure"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "Trafira version 3.2.2 restored offline after dual-state restart failure"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2" "Trafira binary restored offline after dual-state restart failure"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_dual_restart_orig" "Original /etc/config/routex preserved after dual-state restart failure"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_dual_restart_orig" "Original /etc/config/trafira preserved after dual-state restart failure"
+assert_file_contains "$SB_EVENTS" "trafira_init:enable" "Trafira autostart re-enabled on dual-state restart rollback"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted on dual-state restart rollback"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

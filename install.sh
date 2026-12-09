@@ -429,9 +429,8 @@ detect_trafira() {
 }
 
 stage_trafira_offline_rollback() {
-	local sdir rb pkg list_file tar_list p rel
-	sdir=$(update_state_dir)
-	rb="$sdir/trafira-rollback"
+	local rb pkg list_file tar_list p rel
+	rb="$ROUTEX_ROOT/etc/routex/trafira-rollback"
 	rm -rf "$rb"
 	mkdir -p "$rb/opkg-info" "$rb/files" || return 1
 
@@ -559,21 +558,23 @@ finalize_trafira_migration() {
 rollback_trafira_migration() {
 	local pkg rb="${TRAFIRA_RB_DIR:-}" rb_ok=1
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
-	[ "${ROLLBACK_READY:-0}" = 1 ] && return 0
 	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$TRAFIRA_REMOVED_PKGS" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
 		return 0
 	fi
 
 	warn "$(t 'Rolling back to previous Trafira package and service state offline' 'Офлайн-откат к прежним пакетам, настройкам и состоянию сервиса Trafira')"
-	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
-		"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
-		"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
-	fi
-	for pkg in luci-i18n-routex-ru luci-app-routex routex; do
-		if [ -n "$(pkg_installed_version "$pkg")" ]; then
-			pkg_remove "$pkg" >>"$LOG" 2>&1 || true
+	# Only remove RouteX when this was a pure Trafira -> RouteX migration (no prior RouteX update rollback).
+	if [ "${ROLLBACK_READY:-0}" != 1 ]; then
+		if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+			"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
 		fi
-	done
+		for pkg in luci-i18n-routex-ru luci-app-routex routex; do
+			if [ -n "$(pkg_installed_version "$pkg")" ]; then
+				pkg_remove "$pkg" >>"$LOG" 2>&1 || true
+			fi
+		done
+	fi
 
 	if [ "$TRAFIRA_REMOVED_PKGS" = 1 ] && [ -n "$rb" ] && [ -d "$rb" ]; then
 		for pkg in $TRAFIRA_INSTALLED_PKGS; do
@@ -614,7 +615,7 @@ rollback_trafira_migration() {
 			chmod "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 		fi
 	fi
-	if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
+	if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ] && [ "${ROLLBACK_READY:-0}" != 1 ]; then
 		rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
 	fi
 
@@ -1929,11 +1930,13 @@ do_install_or_update() {
 		fi
 
 		if [ "$restart_failed" = 1 ]; then
-			if [ "$TRAFIRA_PRESENT" = 1 ] && [ "$TRAFIRA_STOPPED" = 1 ]; then
-				rollback_trafira_migration
-			elif [ "${ROLLBACK_READY:-0}" = 1 ]; then
+			if [ "${ROLLBACK_READY:-0}" = 1 ]; then
 				rollback_failed_update "RouteX service failed to restart or pass health check" "$was_running" "$was_enabled"
-			elif [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
+			fi
+			if [ "$TRAFIRA_PRESENT" = 1 ]; then
+				rollback_trafira_migration
+			fi
+			if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "$TRAFIRA_PRESENT" != 1 ] && [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
 				warn "$(t 'Restoring previous /etc/config/routex after failed restart' 'Восстановление прежнего /etc/config/routex после сбоя перезапуска')"
 				cp -f "$cfg_backup" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 				[ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ] || "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
