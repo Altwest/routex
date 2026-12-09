@@ -140,9 +140,6 @@
         "/usr/bin/routex": [
           "exec"
         ],
-        "/usr/bin/routex-backup": [
-          "exec"
-        ],
         "/usr/bin/routex-config": [
           "exec"
         ],

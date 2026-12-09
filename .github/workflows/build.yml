@@ -59,7 +59,25 @@ jobs:
             openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
 
       - name: Build packages
-        run: ./build.sh "${{ steps.meta.outputs.version }}" "$PWD/release"
+        env:
+          ROUTEX_SIGNING_SECRET_KEY_CONTENT: ${{ secrets.ROUTEX_SIGNING_SECRET_KEY }}
+          ROUTEX_SIGNING_PUBKEY_CONTENT: ${{ vars.ROUTEX_SIGNING_PUBKEY }}
+          ROUTEX_EMBED_PUBKEY_IN_PACKAGE: ${{ vars.ROUTEX_EMBED_PUBKEY_IN_PACKAGE }}
+        run: |
+          set -euo pipefail
+          KEY_TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/routex-signing.XXXXXX")"
+          trap 'rm -rf -- "$KEY_TMP_DIR"' EXIT
+          if [ -n "${ROUTEX_SIGNING_PUBKEY_CONTENT:-}" ]; then
+            printf '%s\n' "$ROUTEX_SIGNING_PUBKEY_CONTENT" > "$KEY_TMP_DIR/release-signing.pub"
+            chmod 0644 "$KEY_TMP_DIR/release-signing.pub"
+            export ROUTEX_SIGNING_PUBKEY="$KEY_TMP_DIR/release-signing.pub"
+          fi
+          if [ -n "${ROUTEX_SIGNING_SECRET_KEY_CONTENT:-}" ]; then
+            printf '%s\n' "$ROUTEX_SIGNING_SECRET_KEY_CONTENT" > "$KEY_TMP_DIR/release-signing.sec"
+            chmod 0600 "$KEY_TMP_DIR/release-signing.sec"
+            export ROUTEX_SIGNING_SECRET_KEY="$KEY_TMP_DIR/release-signing.sec"
+          fi
+          ./build.sh "${{ steps.meta.outputs.version }}" "$PWD/release"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
