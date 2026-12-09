@@ -1011,7 +1011,7 @@ cleanup_dual_rollback_state() {
 recover_interrupted_update() {
 	local sdir sfile jfile rec_ok
 	local STATE_OWNER="cli" STATE_PHASE="" STATE_ROUTEX_ROLLBACK_READY=""
-	local STATE_OLD_VER="" STATE_TARGET_VER=""
+	local STATE_OLD_VER=""
 	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
 	local STATE_PKG_BACKEND="" STATE_PKG_APP="" STATE_PKG_I18N=""
 	local STATE_CFG_BACKUP="" STATE_CORE_VARIANT="" STATE_CORE_VERSION=""
@@ -1037,7 +1037,6 @@ recover_interrupted_update() {
 		[ -n "$STATE_OWNER" ] || STATE_OWNER="luci"
 		STATE_PHASE=$(sed -n 's/.*"phase"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
 		STATE_OLD_VER=$(sed -n 's/.*"prev_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
-		STATE_TARGET_VER=$(sed -n 's/.*"latest_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
 		STATE_WAS_RUNNING=$(sed -n 's/.*"was_running"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$jfile" | head -n 1)
 		STATE_WAS_ENABLED="$STATE_WAS_RUNNING"
 		STATE_CFG_BACKUP=$(sed -n 's/.*"backup_config"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
@@ -1052,7 +1051,7 @@ recover_interrupted_update() {
 			STATE_PHASE) STATE_PHASE="$val" ;;
 			STATE_ROUTEX_ROLLBACK_READY) STATE_ROUTEX_ROLLBACK_READY="$val" ;;
 			STATE_OLD_VER) STATE_OLD_VER="$val" ;;
-			STATE_TARGET_VER) STATE_TARGET_VER="$val" ;;
+			STATE_TARGET_VER) ;;
 			STATE_WAS_RUNNING) STATE_WAS_RUNNING="$val" ;;
 			STATE_WAS_ENABLED) STATE_WAS_ENABLED="$val" ;;
 			STATE_PKG_BACKEND) STATE_PKG_BACKEND="$val" ;;
@@ -1779,9 +1778,21 @@ install_tachyon_core_binary() {
 				mkdir -p "$ROUTEX_ROOT/usr/lib"
 				cp -f "$core_bak/libcronet.so" "$ROUTEX_ROOT/usr/lib/libcronet.so"
 			fi
-			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
-			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
-			[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+			if [ "$had_cfg" = 1 ]; then
+				if cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+					chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+				else
+					warn "$(t 'Failed to restore /etc/config/routex during core rollback' 'Не удалось восстановить /etc/config/routex при откате ядра')"
+				fi
+			fi
+			if [ "$had_var" = 1 ]; then
+				cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null ||
+					warn "$(t 'Failed to restore sing-box-variant during core rollback' 'Не удалось восстановить sing-box-variant при откате ядра')"
+			fi
+			if [ "$had_ver" = 1 ]; then
+				cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null ||
+					warn "$(t 'Failed to restore sing-box-version during core rollback' 'Не удалось восстановить sing-box-version при откате ядра')"
+			fi
 			if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
 				"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
 			fi
@@ -1902,9 +1913,21 @@ install_sing_box_core_package() {
 				mkdir -p "$ROUTEX_ROOT/etc/init.d"
 				cp -f "$core_bak/tachyon-core.init" "$ROUTEX_ROOT/etc/init.d/tachyon-core" && chmod 0755 "$ROUTEX_ROOT/etc/init.d/tachyon-core"
 			fi
-			[ "$had_cfg" = 1 ] && cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" && chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
-			[ "$had_var" = 1 ] && cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true
-			[ "$had_ver" = 1 ] && cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || true
+			if [ "$had_cfg" = 1 ]; then
+				if cp -f "$core_bak/routex.config" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+					chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+				else
+					warn "$(t 'Failed to restore /etc/config/routex during core rollback' 'Не удалось восстановить /etc/config/routex при откате ядра')"
+				fi
+			fi
+			if [ "$had_var" = 1 ]; then
+				cp -f "$core_bak/sing-box-variant" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null ||
+					warn "$(t 'Failed to restore sing-box-variant during core rollback' 'Не удалось восстановить sing-box-variant при откате ядра')"
+			fi
+			if [ "$had_ver" = 1 ]; then
+				cp -f "$core_bak/sing-box-version" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null ||
+					warn "$(t 'Failed to restore sing-box-version during core rollback' 'Не удалось восстановить sing-box-version при откате ядра')"
+			fi
 			if [ "$stopped_for_switch" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
 				"$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
 			fi

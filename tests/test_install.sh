@@ -755,9 +755,11 @@ assert_file_contains "$SB_ROOT/usr/bin/sing-box" "sing-box version 1.12.22" "Act
 # Test 25: Package-managed tachyon-core rollback restores exact package DB + binary SHA256 offline
 # ------------------------------------------------------------------------------
 setup_sandbox "t25_core_switch_pkg_consistency" "opkg"
-printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
-printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
-printf 'Package: tachyon-core\nVersion: 0.7.4\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+{
+	printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: tachyon-core\nVersion: 0.7.4\nStatus: install user installed\n\n'
+} >>"$SB_ROOT/usr/lib/opkg/status"
 mkdir -p "$SB_ROOT/usr/bin"
 printf '#!/bin/sh\necho "tachyon-core version 0.7.4"\n' >"$SB_ROOT/usr/bin/tachyon-core"
 chmod 0755 "$SB_ROOT/usr/bin/tachyon-core"
@@ -881,9 +883,11 @@ assert_eq "$([ -f "$SB_ROOT/etc/routex/update-state/rollback/routex_3.2.6.ipk" ]
 # Test 30: Unavailable GitHub API during --tachyon-core does not crash with unset tag
 # ------------------------------------------------------------------------------
 setup_sandbox "t30_tachyon_api_unavailable_no_nounset" "opkg"
-printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
-printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
-printf 'Package: sing-box\nVersion: 1.12.22-r1\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+{
+	printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: sing-box\nVersion: 1.12.22-r1\nStatus: install user installed\n\n'
+} >>"$SB_ROOT/usr/lib/opkg/status"
 cat >"$SB_BIN/ucode" <<'EOF'
 #!/bin/sh
 echo "x86_64"
