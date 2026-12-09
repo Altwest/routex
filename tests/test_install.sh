@@ -255,6 +255,14 @@ remove)
 		mv "$ROUTEX_ROOT/usr/lib/opkg/status.tmp" "$ROUTEX_ROOT/usr/lib/opkg/status"
 		if [ "$2" = "trafira" ]; then
 			rm -f "$ROUTEX_ROOT/usr/bin/trafira" "$ROUTEX_ROOT/etc/init.d/trafira"
+		elif [ "$2" = "luci-app-trafira" ]; then
+			rm -f "$ROUTEX_ROOT/usr/share/luci/menu.d/luci-app-trafira.json"
+		fi
+		if [ "${MOCK_KILL_AFTER_REMOVE_PKG:-}" = "$2" ]; then
+			if [ -f "$ROUTEX_ROOT/var/lock/routex-install.lock/pid" ]; then
+				kill -9 "$(cat "$ROUTEX_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+			fi
+			exit 137
 		fi
 	fi
 	exit 0
@@ -1279,6 +1287,104 @@ assert_file_contains "$SB_EVENTS" "routex_init:restart" "RouteX service restarte
 assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted after t40 reboot recovery"
 assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t40 recovery"
 assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t40 recovery"
+
+# ------------------------------------------------------------------------------
+# Test 41: Pure multi-package Trafira interrupted right after first actual opkg
+#          remove while journal still has trafira_migrating & REMOVED_PKGS=0
+#          -> rerun reconciles against packages.manifest and restores missing package
+# ------------------------------------------------------------------------------
+setup_sandbox "t41_pure_trafira_crash_mid_remove_flag0" "opkg"
+printf 'Package: luci-app-trafira\nVersion: 3.2.2\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin" "$SB_ROOT/usr/share/luci/menu.d"
+printf '/usr/share/luci/menu.d/luci-app-trafira.json\n' >"$SB_ROOT/usr/lib/opkg/info/luci-app-trafira.list"
+printf '{"admin/services/trafira":"t41-luci-3.2.2"}\n' >"$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-t41\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t41_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_REMOVE_PKG="luci-app-trafira" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Mid-removal crash after first opkg remove exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "Journal still records trafira_migrating after mid-removal crash"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_REMOVED_PKGS=0" "Journal still records STATE_TRAFIRA_REMOVED_PKGS=0 before trafira_removed"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: luci-app-trafira" "First Trafira package was actually removed from opkg DB before crash"
+assert_eq "$([ -e "$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json" ] && echo exists || echo deleted)" "deleted" "First Trafira package file was actually deleted before crash"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Second Trafira package was still installed when crash happened"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t41_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun recovers mid-removal crash despite STATE_TRAFIRA_REMOVED_PKGS=0"
+luci_t41=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-trafira(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+trafira_t41=$(awk 'BEGIN{RS=""} $0 ~ /Package: trafira(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$luci_t41" "3.2.2" "Missing luci-app-trafira 3.2.2 restored via manifest reconciliation"
+assert_eq "$trafira_t41" "3.2.2" "Base trafira 3.2.2 remains intact after t41 recovery"
+assert_file_contains "$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json" "t41-luci-3.2.2" "Missing luci-app-trafira file restored offline from rollback bundle"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t41_orig" "Original /etc/config/trafira preserved after t41 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "Migration-created /etc/config/routex removed after t41 recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:enable" "Trafira autostart restored after t41 recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted after t41 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t41 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t41 recovery"
+
+# ------------------------------------------------------------------------------
+# Test 42: Dual-installed RouteX + multi-package Trafira interrupted right after
+#          first actual opkg remove while journal still has trafira_migrating &
+#          STATE_TRAFIRA_REMOVED_PKGS=0 -> both RouteX and Trafira restored
+# ------------------------------------------------------------------------------
+setup_sandbox "t42_dual_crash_mid_remove_flag0" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-trafira\nVersion: 3.2.2\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin" "$SB_ROOT/usr/share/luci/menu.d"
+printf '/usr/share/luci/menu.d/luci-app-trafira.json\n' >"$SB_ROOT/usr/lib/opkg/info/luci-app-trafira.list"
+printf '{"admin/services/trafira":"t42-luci-3.2.2"}\n' >"$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-t42\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main routex_t42_orig\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main trafira_t42_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_KILL_AFTER_REMOVE_PKG="luci-app-trafira" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Dual-state mid-removal crash exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "Dual-state journal records trafira_migrating before trafira_removed"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_REMOVED_PKGS=0" "Dual-state journal records STATE_TRAFIRA_REMOVED_PKGS=0"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: luci-app-trafira" "luci-app-trafira was actually removed in dual-state before crash"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 run_installer >"$SB/t42_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun recovers dual-state mid-removal crash despite STATE_TRAFIRA_REMOVED_PKGS=0"
+routex_t42=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_rx_t42=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_tr_t42=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-trafira(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+trafira_t42=$(awk 'BEGIN{RS=""} $0 ~ /Package: trafira(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_t42" "3.2.6" "RouteX 3.2.6 preserved after t42 recovery"
+assert_eq "$luci_rx_t42" "3.2.6" "luci-app-routex 3.2.6 preserved after t42 recovery"
+assert_eq "$luci_tr_t42" "3.2.2" "Missing luci-app-trafira 3.2.2 restored after t42 recovery"
+assert_eq "$trafira_t42" "3.2.2" "Base trafira 3.2.2 preserved after t42 recovery"
+assert_file_contains "$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json" "t42-luci-3.2.2" "Missing luci-app-trafira file restored offline after t42 recovery"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_t42_orig" "Original /etc/config/routex preserved after t42 recovery"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t42_orig" "Original /etc/config/trafira preserved after t42 recovery"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "RouteX restarted after t42 recovery"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:start" "Originally stopped Trafira is NOT started after t42 recovery"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:stop" "Already stopped Trafira stop is NOT called so RouteX sing-box stays active"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t42 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t42 recovery"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

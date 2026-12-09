@@ -560,11 +560,55 @@ finalize_trafira_migration() {
 	fi
 }
 
+trafira_check_manifest_drift() {
+	local rb="$1"
+	local mpkg="" mver="" cur_ver="" list_file="" rel="" pkg_bad=0
+	TRAFIRA_MISSING_PKGS=""
+
+	if [ -n "$rb" ] && [ -s "$rb/packages.manifest" ]; then
+		while read -r mpkg mver; do
+			[ -n "$mpkg" ] || continue
+			pkg_bad=0
+			cur_ver=$(pkg_installed_version "$mpkg")
+			if [ -z "$cur_ver" ] || { [ -n "$mver" ] && [ "$cur_ver" != "$mver" ]; }; then
+				pkg_bad=1
+			elif [ -s "$rb/${mpkg}.list" ]; then
+				list_file="$rb/${mpkg}.list"
+				while IFS= read -r rel; do
+					[ -n "$rel" ] || continue
+					if [ ! -e "${ROUTEX_ROOT:-}/$rel" ] && [ ! -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						pkg_bad=1
+						break
+					fi
+				done <"$list_file"
+			fi
+			if [ "$pkg_bad" = 1 ]; then
+				TRAFIRA_MISSING_PKGS="$TRAFIRA_MISSING_PKGS $mpkg"
+			fi
+		done <"$rb/packages.manifest"
+	else
+		for mpkg in $TRAFIRA_INSTALLED_PKGS; do
+			if [ -z "$(pkg_installed_version "$mpkg")" ]; then
+				TRAFIRA_MISSING_PKGS="$TRAFIRA_MISSING_PKGS $mpkg"
+			fi
+		done
+	fi
+
+	[ -n "$TRAFIRA_MISSING_PKGS" ]
+}
+
 rollback_trafira_migration() {
-	local pkg rb="${TRAFIRA_RB_DIR:-}" rb_ok=1
+	local pkg="" mver="" rb="${TRAFIRA_RB_DIR:-}" rb_ok=1 need_pkg_restore=0 restore_pkgs=""
 	TRAFIRA_ROLLBACK_CONFIRMED=0
+	TRAFIRA_MISSING_PKGS=""
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
-	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$TRAFIRA_REMOVED_PKGS" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
+	if [ "$TRAFIRA_REMOVED_PKGS" = 1 ]; then
+		need_pkg_restore=1
+	fi
+	if trafira_check_manifest_drift "$rb"; then
+		need_pkg_restore=1
+	fi
+	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$need_pkg_restore" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
 		TRAFIRA_ROLLBACK_CONFIRMED=1
 		return 0
 	fi
@@ -583,8 +627,20 @@ rollback_trafira_migration() {
 		done
 	fi
 
-	if [ "$TRAFIRA_REMOVED_PKGS" = 1 ] && [ -n "$rb" ] && [ -d "$rb" ]; then
-		for pkg in $TRAFIRA_INSTALLED_PKGS; do
+	if [ "$need_pkg_restore" = 1 ] && [ -n "$rb" ] && [ -d "$rb" ]; then
+		if [ "$TRAFIRA_REMOVED_PKGS" = 1 ]; then
+			restore_pkgs="$TRAFIRA_INSTALLED_PKGS"
+			if [ -s "$rb/packages.manifest" ]; then
+				restore_pkgs=""
+				while read -r pkg mver; do
+					[ -n "$pkg" ] || continue
+					restore_pkgs="$restore_pkgs $pkg"
+				done <"$rb/packages.manifest"
+			fi
+		else
+			restore_pkgs="$TRAFIRA_MISSING_PKGS"
+		fi
+		for pkg in $restore_pkgs; do
 			if [ -s "$rb/files/${pkg}.tar" ]; then
 				(cd "${ROUTEX_ROOT:-/}" && tar -xf "$rb/files/${pkg}.tar") >>"$LOG" 2>&1 || rb_ok=0
 			fi
@@ -637,11 +693,9 @@ rollback_trafira_migration() {
 		fi
 	fi
 
-	for pkg in $TRAFIRA_INSTALLED_PKGS; do
-		if [ -z "$(pkg_installed_version "$pkg")" ]; then
-			rb_ok=0
-		fi
-	done
+	if trafira_check_manifest_drift "$rb"; then
+		rb_ok=0
+	fi
 	if [ "$rb_ok" = 1 ]; then
 		TRAFIRA_ROLLBACK_CONFIRMED=1
 		if [ -n "$rb" ]; then
