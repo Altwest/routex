@@ -632,7 +632,7 @@ rollback_trafira_migration() {
 		if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
 			"$ROUTEX_ROOT/etc/init.d/trafira" start >>"$LOG" 2>&1 ||
 				warn "$(t 'Failed to restore Trafira service automatically' 'Не удалось автоматически восстановить сервис Trafira')"
-		else
+		elif "$ROUTEX_ROOT/etc/init.d/trafira" status >>"$LOG" 2>&1; then
 			"$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1 || true
 		fi
 	fi
