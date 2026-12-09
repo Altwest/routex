@@ -406,8 +406,15 @@ detect_trafira() {
 		fi
 	done
 
-	if [ "$TRAFIRA_PRESENT" = 0 ] && [ ! -f "$ROUTEX_ROOT/etc/config/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/trafira" ]; then
-		return 0
+	if [ "$TRAFIRA_PRESENT" = 0 ]; then
+		# Leftover /etc/config/trafira or /etc/trafira after an already-completed
+		# migration to RouteX must not re-trigger Trafira migration on updates.
+		if [ -n "$(pkg_installed_version routex)" ]; then
+			return 0
+		fi
+		if [ ! -f "$ROUTEX_ROOT/etc/config/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/trafira" ]; then
+			return 0
+		fi
 	fi
 
 	TRAFIRA_PRESENT=1
@@ -552,6 +559,7 @@ finalize_trafira_migration() {
 rollback_trafira_migration() {
 	local pkg rb="${TRAFIRA_RB_DIR:-}" rb_ok=1
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
+	[ "${ROLLBACK_READY:-0}" = 1 ] && return 0
 	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$TRAFIRA_REMOVED_PKGS" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
 		return 0
 	fi

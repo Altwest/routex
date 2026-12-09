@@ -1022,5 +1022,21 @@ if [ -n "$sig_tool" ]; then
 	assert_eq "$rc" "0" "Default /etc/routex/release-signing.pub accepts trusted signature without ROUTEX_REQUIRE_SIGNATURE"
 fi
 
+# ------------------------------------------------------------------------------
+# Test 34: RouteX partial-update rollback with leftover /etc/config/trafira
+#          does NOT trigger Trafira rollback or uninstall RouteX
+# ------------------------------------------------------------------------------
+setup_sandbox "t34_update_rollback_with_leftover_trafira_cfg" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'config main routex_active\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main old_trafira_remnant\n' >"$SB_ROOT/etc/config/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" run_installer >"$SB/t34.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "Partial update failure with leftover /etc/config/trafira exits with code 3"
+assert_file_not_contains "$SB/t34.log" "Rolling back to previous Trafira" "Leftover /etc/config/trafira does NOT trigger Trafira rollback during RouteX update"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX remains installed after rollback (not uninstalled by Trafira rollback)"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.6" "RouteX rolled back cleanly to version 3.2.6"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_active" "Active /etc/config/routex preserved after rollback"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
