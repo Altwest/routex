@@ -130,10 +130,17 @@ function createDpiLabContent(section) {
 			services: [],
 			catalog: { zapret: [], zapret2: [] },
 			history: [],
-			pollTimer: null
+			pollTimer: null,
+			pageLeft: false,
+			pollGen: 0
 		};
 
+		function isPageVisible() {
+			return !state.pageLeft && !document.hidden && (!document.visibilityState || document.visibilityState === 'visible');
+		}
+
 		function stopPolling() {
+			state.pollGen += 1;
 			if (state.pollTimer) {
 				window.clearInterval(state.pollTimer);
 				state.pollTimer = null;
@@ -142,12 +149,15 @@ function createDpiLabContent(section) {
 
 		function startPolling() {
 			stopPolling();
+			if (!root.isConnected || !isPageVisible()) return;
+			var gen = state.pollGen;
 			state.pollTimer = window.setInterval(function() {
-				if (!root.isConnected) {
+				if (!root.isConnected || !isPageVisible() || gen !== state.pollGen) {
 					stopPolling();
 					return;
 				}
 				callRead({ action: 'overview' }).then(function(res) {
+					if (!root.isConnected || !isPageVisible() || gen !== state.pollGen) return;
 					if (res && res.success) {
 						state.overview = res;
 						renderAll();
@@ -157,6 +167,22 @@ function createDpiLabContent(section) {
 				}).catch(function() {});
 			}, 2500);
 		}
+
+		var onVisibilityChange = function() {
+			if (!isPageVisible()) {
+				stopPolling();
+			} else if (root.isConnected && state.overview && state.overview.active_job &&
+				(state.overview.active_job.status === 'running' || state.overview.active_job.status === 'queued')) {
+				startPolling();
+			}
+		};
+		var onPageLeave = function() {
+			state.pageLeft = true;
+			stopPolling();
+		};
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		window.addEventListener('pagehide', onPageLeave);
+		window.addEventListener('beforeunload', onPageLeave);
 
 		function loadData() {
 			return Promise.all([
