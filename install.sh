@@ -493,6 +493,7 @@ prepare_trafira_migration() {
 	local pkg
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
 
+	acquire_state_lock
 	step migrate "$(t 'Preparing migration from Trafira to RouteX' 'Подготовка переноса данных из Trafira в RouteX')"
 
 	if ! stage_trafira_offline_rollback; then
@@ -527,6 +528,8 @@ prepare_trafira_migration() {
 		TRAFIRA_STOPPED=1
 	fi
 
+	write_update_state "trafira_migrating"
+
 	# Remove conflicting Trafira packages before installing RouteX (routex declares Conflicts: trafira)
 	# Order: LuCI packages first, then base trafira package.
 	for pkg in luci-app-trafira-warp luci-app-trafira trafira; do
@@ -538,6 +541,8 @@ prepare_trafira_migration() {
 			TRAFIRA_REMOVED_PKGS=1
 		fi
 	done
+
+	write_update_state "trafira_removed"
 }
 
 finalize_trafira_migration() {
@@ -557,8 +562,10 @@ finalize_trafira_migration() {
 
 rollback_trafira_migration() {
 	local pkg rb="${TRAFIRA_RB_DIR:-}" rb_ok=1
+	TRAFIRA_ROLLBACK_CONFIRMED=0
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
 	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$TRAFIRA_REMOVED_PKGS" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
+		TRAFIRA_ROLLBACK_CONFIRMED=1
 		return 0
 	fi
 
@@ -615,9 +622,6 @@ rollback_trafira_migration() {
 			chmod "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 		fi
 	fi
-	if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ] && [ "${ROLLBACK_READY:-0}" != 1 ]; then
-		rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
-	fi
 
 	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
 		if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
@@ -638,10 +642,20 @@ rollback_trafira_migration() {
 			rb_ok=0
 		fi
 	done
-	if [ "$rb_ok" = 1 ] && [ -n "$rb" ]; then
-		rm -rf "$rb" 2>/dev/null || true
-		TRAFIRA_RB_DIR=""
+	if [ "$rb_ok" = 1 ]; then
+		TRAFIRA_ROLLBACK_CONFIRMED=1
+		if [ -n "$rb" ]; then
+			rm -rf "$rb" 2>/dev/null || true
+			TRAFIRA_RB_DIR=""
+		fi
+		if [ "${ROLLBACK_READY:-0}" != 1 ]; then
+			clear_update_state
+			if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
+				rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
+			fi
+		fi
 	elif [ -n "$rb" ]; then
+		TRAFIRA_ROLLBACK_CONFIRMED=0
 		warn "$(t 'Trafira rollback incomplete; preserving rollback materials in %s' 'Откат Trafira не подтверждён; материалы сохранены в %s' "$rb")"
 	fi
 	TRAFIRA_STOPPED=0
@@ -829,6 +843,9 @@ acquire_state_lock() {
 	fi
 	if [ -f "$lockdir/owner" ]; then
 		pid=$(cut -d: -f2 "$lockdir/owner" 2>/dev/null || true)
+		if [ "$pid" = "$$" ]; then
+			return 0
+		fi
 		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
 			fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$(cat "$lockdir/owner" 2>/dev/null)" "$lockdir")"
 		fi
@@ -846,7 +863,9 @@ release_state_lock() {
 
 write_update_state() {
 	local phase="$1" sdir sfile tmpfile
-	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
+	if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "${TRAFIRA_PRESENT:-0}" != 1 ]; then
+		return 0
+	fi
 	sdir=$(update_state_dir)
 	mkdir -p "$sdir"
 	sfile="$sdir/state"
@@ -854,6 +873,7 @@ write_update_state() {
 	{
 		printf 'STATE_OWNER=cli\n'
 		printf 'STATE_PHASE=%s\n' "$phase"
+		printf 'STATE_ROUTEX_ROLLBACK_READY=%s\n' "${ROLLBACK_READY:-0}"
 		printf 'STATE_OLD_VER=%s\n' "${ROLLBACK_OLD_VER:-}"
 		printf 'STATE_TARGET_VER=%s\n' "${VERSION:-}"
 		printf 'STATE_WAS_RUNNING=%s\n' "${UPDATE_WAS_RUNNING:-0}"
@@ -864,6 +884,17 @@ write_update_state() {
 		printf 'STATE_CFG_BACKUP=%s\n' "${ROLLBACK_CFG_BACKUP:-}"
 		printf 'STATE_CORE_VARIANT=%s\n' "${ROLLBACK_CORE_VARIANT:-}"
 		printf 'STATE_CORE_VERSION=%s\n' "${ROLLBACK_CORE_VERSION:-}"
+		printf 'STATE_TRAFIRA_PRESENT=%s\n' "${TRAFIRA_PRESENT:-0}"
+		printf 'STATE_TRAFIRA_INSTALLED_PKGS=%s\n' "${TRAFIRA_INSTALLED_PKGS:-}"
+		printf 'STATE_TRAFIRA_WAS_RUNNING=%s\n' "${TRAFIRA_WAS_RUNNING:-0}"
+		printf 'STATE_TRAFIRA_WAS_ENABLED=%s\n' "${TRAFIRA_WAS_ENABLED:-0}"
+		printf 'STATE_TRAFIRA_STOPPED=%s\n' "${TRAFIRA_STOPPED:-0}"
+		printf 'STATE_TRAFIRA_REMOVED_PKGS=%s\n' "${TRAFIRA_REMOVED_PKGS:-0}"
+		printf 'STATE_TRAFIRA_RB_DIR=%s\n' "${TRAFIRA_RB_DIR:-}"
+		printf 'STATE_TRAFIRA_CREATED_ROUTEX_CFG=%s\n' "${TRAFIRA_CREATED_ROUTEX_CFG:-0}"
+		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG:-}"
+		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-}"
+		printf 'STATE_TRAFIRA_CREATED_ROUTEX_DIR=%s\n' "${TRAFIRA_CREATED_ROUTEX_DIR:-0}"
 	} >"$tmpfile" && mv -f "$tmpfile" "$sfile"
 }
 
@@ -873,12 +904,25 @@ clear_update_state() {
 	rm -rf "$sdir" 2>/dev/null || true
 }
 
+cleanup_dual_rollback_state() {
+	if [ "${ROLLBACK_READY:-0}" = 1 ] && [ "${TRAFIRA_PRESENT:-0}" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" = 1 ]; then
+		clear_update_state
+	fi
+}
+
 recover_interrupted_update() {
-	local sdir sfile jfile
-	local STATE_OWNER="cli" STATE_PHASE="" STATE_OLD_VER="" STATE_TARGET_VER=""
+	local sdir sfile jfile rec_ok
+	local STATE_OWNER="cli" STATE_PHASE="" STATE_ROUTEX_ROLLBACK_READY=""
+	local STATE_OLD_VER="" STATE_TARGET_VER=""
 	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
 	local STATE_PKG_BACKEND="" STATE_PKG_APP="" STATE_PKG_I18N=""
 	local STATE_CFG_BACKUP="" STATE_CORE_VARIANT="" STATE_CORE_VERSION=""
+	local STATE_TRAFIRA_PRESENT=0 STATE_TRAFIRA_INSTALLED_PKGS=""
+	local STATE_TRAFIRA_WAS_RUNNING=0 STATE_TRAFIRA_WAS_ENABLED=0
+	local STATE_TRAFIRA_STOPPED=0 STATE_TRAFIRA_REMOVED_PKGS=0
+	local STATE_TRAFIRA_RB_DIR="" STATE_TRAFIRA_CREATED_ROUTEX_CFG=0
+	local STATE_TRAFIRA_PREV_ROUTEX_CFG="" STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE=""
+	local STATE_TRAFIRA_CREATED_ROUTEX_DIR=0
 	local key val
 
 	sdir=$(update_state_dir)
@@ -902,11 +946,13 @@ recover_interrupted_update() {
 		[ -f "$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_BACKEND="$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}"
 		[ -f "$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_APP="$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}"
 		[ -f "$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_I18N="$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}"
+		[ -n "$STATE_OLD_VER" ] && STATE_ROUTEX_ROLLBACK_READY=1
 	else
 		while IFS='=' read -r key val; do
 			case "$key" in
 			STATE_OWNER) STATE_OWNER="$val" ;;
 			STATE_PHASE) STATE_PHASE="$val" ;;
+			STATE_ROUTEX_ROLLBACK_READY) STATE_ROUTEX_ROLLBACK_READY="$val" ;;
 			STATE_OLD_VER) STATE_OLD_VER="$val" ;;
 			STATE_TARGET_VER) STATE_TARGET_VER="$val" ;;
 			STATE_WAS_RUNNING) STATE_WAS_RUNNING="$val" ;;
@@ -917,8 +963,22 @@ recover_interrupted_update() {
 			STATE_CFG_BACKUP) STATE_CFG_BACKUP="$val" ;;
 			STATE_CORE_VARIANT) STATE_CORE_VARIANT="$val" ;;
 			STATE_CORE_VERSION) STATE_CORE_VERSION="$val" ;;
+			STATE_TRAFIRA_PRESENT) STATE_TRAFIRA_PRESENT="$val" ;;
+			STATE_TRAFIRA_INSTALLED_PKGS) STATE_TRAFIRA_INSTALLED_PKGS="$val" ;;
+			STATE_TRAFIRA_WAS_RUNNING) STATE_TRAFIRA_WAS_RUNNING="$val" ;;
+			STATE_TRAFIRA_WAS_ENABLED) STATE_TRAFIRA_WAS_ENABLED="$val" ;;
+			STATE_TRAFIRA_STOPPED) STATE_TRAFIRA_STOPPED="$val" ;;
+			STATE_TRAFIRA_REMOVED_PKGS) STATE_TRAFIRA_REMOVED_PKGS="$val" ;;
+			STATE_TRAFIRA_RB_DIR) STATE_TRAFIRA_RB_DIR="$val" ;;
+			STATE_TRAFIRA_CREATED_ROUTEX_CFG) STATE_TRAFIRA_CREATED_ROUTEX_CFG="$val" ;;
+			STATE_TRAFIRA_PREV_ROUTEX_CFG) STATE_TRAFIRA_PREV_ROUTEX_CFG="$val" ;;
+			STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE) STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE="$val" ;;
+			STATE_TRAFIRA_CREATED_ROUTEX_DIR) STATE_TRAFIRA_CREATED_ROUTEX_DIR="$val" ;;
 			esac
 		done <"$sfile"
+		if [ -z "$STATE_ROUTEX_ROLLBACK_READY" ]; then
+			[ -n "$STATE_OLD_VER" ] && STATE_ROUTEX_ROLLBACK_READY=1 || STATE_ROUTEX_ROLLBACK_READY=0
+		fi
 	fi
 
 	case "$STATE_PHASE" in
@@ -926,9 +986,9 @@ recover_interrupted_update() {
 		clear_update_state
 		return 0
 		;;
-	installing | backend_installed | rolling_back)
-		warn "$(t 'Detected interrupted RouteX update (owner: %s, phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (владелец: %s, этап: %s); восстановление прежней версии %s' "$STATE_OWNER" "$STATE_PHASE" "$STATE_OLD_VER")"
-		ROLLBACK_READY=1
+	trafira_migrating | trafira_removed | installing | backend_installed | rolling_back)
+		warn "$(t 'Detected interrupted RouteX update (owner: %s, phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (владелец: %s, этап: %s); восстановление прежней версии %s' "$STATE_OWNER" "$STATE_PHASE" "${STATE_OLD_VER:-trafira}")"
+		ROLLBACK_READY="${STATE_ROUTEX_ROLLBACK_READY:-0}"
 		ROLLBACK_DIR="$sdir/rollback"
 		ROLLBACK_OLD_VER="$STATE_OLD_VER"
 		ROLLBACK_PKG_BACKEND="$STATE_PKG_BACKEND"
@@ -939,9 +999,34 @@ recover_interrupted_update() {
 		ROLLBACK_CORE_VERSION="$STATE_CORE_VERSION"
 		UPDATE_WAS_RUNNING="$STATE_WAS_RUNNING"
 		UPDATE_WAS_ENABLED="$STATE_WAS_ENABLED"
-		rollback_failed_update "Recovered interrupted update (owner: $STATE_OWNER, phase: $STATE_PHASE)" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
-		if [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
-			info "$(t 'Interrupted update recovery completed; RouteX %s is consistent' 'Восстановление после прерванного обновления завершено; RouteX %s в согласованном состоянии' "$STATE_OLD_VER")"
+
+		TRAFIRA_PRESENT="${STATE_TRAFIRA_PRESENT:-0}"
+		TRAFIRA_INSTALLED_PKGS="$STATE_TRAFIRA_INSTALLED_PKGS"
+		TRAFIRA_WAS_RUNNING="${STATE_TRAFIRA_WAS_RUNNING:-0}"
+		TRAFIRA_WAS_ENABLED="${STATE_TRAFIRA_WAS_ENABLED:-0}"
+		TRAFIRA_STOPPED="${STATE_TRAFIRA_STOPPED:-0}"
+		TRAFIRA_REMOVED_PKGS="${STATE_TRAFIRA_REMOVED_PKGS:-0}"
+		TRAFIRA_RB_DIR="$STATE_TRAFIRA_RB_DIR"
+		TRAFIRA_CREATED_ROUTEX_CFG="${STATE_TRAFIRA_CREATED_ROUTEX_CFG:-0}"
+		TRAFIRA_PREV_ROUTEX_CFG="$STATE_TRAFIRA_PREV_ROUTEX_CFG"
+		TRAFIRA_PREV_ROUTEX_CFG_MODE="$STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE"
+		TRAFIRA_CREATED_ROUTEX_DIR="${STATE_TRAFIRA_CREATED_ROUTEX_DIR:-0}"
+
+		if [ "$ROLLBACK_READY" = 1 ]; then
+			rollback_failed_update "Recovered interrupted update (owner: $STATE_OWNER, phase: $STATE_PHASE)" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
+		fi
+		if [ "$TRAFIRA_PRESENT" = 1 ]; then
+			write_update_state "rolling_back"
+			rollback_trafira_migration
+		fi
+
+		rec_ok=1
+		[ "$ROLLBACK_READY" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
+		[ "$TRAFIRA_PRESENT" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
+
+		if [ "$rec_ok" = 1 ]; then
+			clear_update_state
+			info "$(t 'Interrupted update recovery completed; previous state (%s) is consistent' 'Восстановление после прерванного обновления завершено; прежнее состояние (%s) согласовано' "${STATE_OLD_VER:-trafira}")"
 			return 2
 		fi
 		release_state_lock
@@ -1143,7 +1228,9 @@ rollback_failed_update() {
 
 	if [ "$rb_ok" = 1 ]; then
 		ROLLBACK_CONFIRMED=1
-		clear_update_state
+		if [ "${TRAFIRA_PRESENT:-0}" != 1 ]; then
+			clear_update_state
+		fi
 		info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
 	else
 		ROLLBACK_CONFIRMED=0
@@ -1875,12 +1962,14 @@ do_install_or_update() {
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
 				rollback_failed_update "Failed to install $pkg_backend, $pkg_app, $pkg_i18n" "$was_running" "$was_enabled"
 				rollback_trafira_migration
+				cleanup_dual_rollback_state
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
 		else
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app"; then
 				rollback_failed_update "Failed to install $pkg_backend, $pkg_app" "$was_running" "$was_enabled"
 				rollback_trafira_migration
+				cleanup_dual_rollback_state
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
 		fi
@@ -1888,12 +1977,14 @@ do_install_or_update() {
 		if ! pkg_install_files 1 "$WORK/$pkg_backend"; then
 			rollback_failed_update "Failed to install $pkg_backend" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
 		fi
 		write_update_state "backend_installed"
 		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
 			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
 		fi
 		if [ -f "$WORK/$pkg_i18n" ]; then
@@ -1936,6 +2027,7 @@ do_install_or_update() {
 			if [ "$TRAFIRA_PRESENT" = 1 ]; then
 				rollback_trafira_migration
 			fi
+			cleanup_dual_rollback_state
 			if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "$TRAFIRA_PRESENT" != 1 ] && [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
 				warn "$(t 'Restoring previous /etc/config/routex after failed restart' 'Восстановление прежнего /etc/config/routex после сбоя перезапуска')"
 				cp -f "$cfg_backup" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true

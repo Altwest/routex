@@ -1095,8 +1095,9 @@ echo "routex_init:$1" >>"$SB_EVENTS"
 case "$1" in
 status | enabled) exit 0 ;;
 restart)
-	if [ ! -f "$SB/first_restart_failed" ]; then
-		: >"$SB/first_restart_failed"
+	if [ ! -f "$ROUTEX_ROOT/tmp/first_restart_failed" ]; then
+		mkdir -p "$ROUTEX_ROOT/tmp"
+		: >"$ROUTEX_ROOT/tmp/first_restart_failed"
 		exit 1
 	fi
 	exit 0
@@ -1118,6 +1119,166 @@ assert_file_contains "$SB_ROOT/etc/config/routex" "routex_dual_restart_orig" "Or
 assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_dual_restart_orig" "Original /etc/config/trafira preserved after dual-state restart failure"
 assert_file_contains "$SB_EVENTS" "trafira_init:enable" "Trafira autostart re-enabled on dual-state restart rollback"
 assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted on dual-state restart rollback"
+
+# ------------------------------------------------------------------------------
+# Test 37: Pure Trafira migration interrupted immediately AFTER Trafira removal
+#          + simulated reboot -> rerun recovers Trafira packages, config & running service
+# ------------------------------------------------------------------------------
+setup_sandbox "t37_pure_trafira_crash_after_remove_reboot" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-pure-t37\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t37_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Pure Trafira crash immediately after Trafira removal exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_REMOVED_PKGS=1" "Journal records Trafira removal before crash"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira was removed before crash"
+# Simulate reboot: wipe /tmp and runtime locks, keep persistent /etc/routex/*
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t37_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after reboot recovers interrupted pure Trafira migration (after removal)"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored in opkg DB after reboot recovery"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "Exact Trafira 3.2.2 version restored after reboot recovery"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2-pure-t37" "Trafira binary restored after reboot recovery"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t37_orig" "Original /etc/config/trafira preserved after reboot recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "Migration-created /etc/config/routex removed after reboot recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:enable" "Originally enabled Trafira autostart restored after reboot recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Originally running Trafira service started after reboot recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after confirmed recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after confirmed recovery"
+
+# ------------------------------------------------------------------------------
+# Test 38: Pure Trafira migration (stopped/disabled) interrupted AFTER RouteX backend
+#          install + simulated reboot -> rerun removes RouteX, restores stopped Trafira
+# ------------------------------------------------------------------------------
+setup_sandbox "t38_pure_trafira_crash_after_backend_reboot" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-pure-t38\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t38_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status | enabled) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="luci-app-routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Pure Trafira crash after backend install exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=backend_installed" "Journal records backend_installed phase during pure Trafira migration"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX backend was installed before crash"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t38_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after reboot recovers interrupted pure Trafira migration (after backend install)"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "Partial RouteX backend removed after reboot recovery"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored in opkg DB after backend crash recovery"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2-pure-t38" "Trafira binary restored after backend crash recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "Migration-created /etc/config/routex removed after backend crash recovery"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:start" "Originally stopped Trafira is NOT started on reboot recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:disable" "Originally disabled Trafira stays disabled on reboot recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t38 recovery"
+
+# ------------------------------------------------------------------------------
+# Test 39: Dual-installed RouteX + Trafira interrupted immediately AFTER Trafira
+#          removal + simulated reboot -> rerun restores BOTH RouteX and Trafira
+# ------------------------------------------------------------------------------
+setup_sandbox "t39_dual_crash_after_trafira_remove_reboot" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-dual-t39\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main routex_t39_orig\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main trafira_t39_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Dual RouteX+Trafira crash after Trafira removal exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_REMOVED_PKGS=1" "Dual-state journal records Trafira removal before crash"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 run_installer >"$SB/t39_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after reboot recovers dual RouteX+Trafira state (after Trafira removal)"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: routex" "RouteX present in opkg DB after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.6" "RouteX 3.2.6 restored after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored in opkg DB after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "Trafira 3.2.2 restored after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2-dual-t39" "Trafira binary restored after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_t39_orig" "Original /etc/config/routex preserved after t39 reboot recovery"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t39_orig" "Original /etc/config/trafira preserved after t39 reboot recovery"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "RouteX service restarted after t39 reboot recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted after t39 reboot recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t39 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t39 recovery"
+
+# ------------------------------------------------------------------------------
+# Test 40: Dual-installed RouteX + Trafira interrupted AFTER RouteX 3.2.7 backend
+#          install + simulated reboot -> rerun restores BOTH RouteX 3.2.6 and Trafira 3.2.2
+# ------------------------------------------------------------------------------
+setup_sandbox "t40_dual_crash_after_backend_reboot" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-dual-t40\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main routex_t40_orig\n' >"$SB_ROOT/etc/config/routex"
+printf 'config main trafira_t40_orig\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_KILL_ON_PKG="luci-app-routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "Dual RouteX+Trafira crash after backend install exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=backend_installed" "Dual-state journal records backend_installed phase"
+routex_mid=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_mid" "3.2.7" "RouteX backend was upgraded to 3.2.7 before dual-state crash"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 run_installer >"$SB/t40_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "Rerun after reboot recovers dual RouteX+Trafira state (after backend install)"
+routex_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+luci_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: luci-app-routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+trafira_rec=$(awk 'BEGIN{RS=""} $0 ~ /Package: trafira(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$routex_rec" "3.2.6" "RouteX downgraded back to 3.2.6 after t40 reboot recovery"
+assert_eq "$luci_rec" "3.2.6" "LuCI remains consistent at 3.2.6 after t40 reboot recovery"
+assert_eq "$trafira_rec" "3.2.2" "Trafira 3.2.2 restored offline after t40 reboot recovery"
+assert_file_contains "$SB_ROOT/usr/bin/trafira" "trafira-3.2.2-dual-t40" "Trafira binary restored after t40 reboot recovery"
+assert_file_contains "$SB_ROOT/etc/config/routex" "routex_t40_orig" "Original /etc/config/routex preserved after t40 reboot recovery"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t40_orig" "Original /etc/config/trafira preserved after t40 reboot recovery"
+assert_file_contains "$SB_EVENTS" "routex_init:restart" "RouteX service restarted after t40 reboot recovery"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "Trafira service restarted after t40 reboot recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t40 recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t40 recovery"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
