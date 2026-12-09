@@ -972,5 +972,55 @@ assert_eq "$rc" "3" "Failed RouteX install with preexisting /etc/config/routex e
 assert_file_contains "$SB_ROOT/etc/config/routex" "preexisting_routex_cfg" "Pre-existing /etc/config/routex is NOT deleted and its content is restored"
 assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "Trafira restored offline alongside preexisting /etc/config/routex"
 
+# ------------------------------------------------------------------------------
+# Test 33: Default signature verification via /etc/routex/release-signing.pub
+#          WITHOUT manual ROUTEX_REQUIRE_SIGNATURE=1 or ROUTEX_SIGNING_PUBKEY
+# ------------------------------------------------------------------------------
+setup_sandbox "t33_default_signing_pubkey" "opkg"
+if command -v openssl >/dev/null 2>&1; then
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/trusted.key" >/dev/null 2>&1
+	openssl pkey -in "$SB/trusted.key" -pubout -out "$SB/trusted.pub" >/dev/null 2>&1
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/other.key" >/dev/null 2>&1
+	sig_tool="openssl"
+elif command -v usign >/dev/null 2>&1; then
+	usign -G -s "$SB/trusted.key" -p "$SB/trusted.pub" >/dev/null 2>&1
+	usign -G -s "$SB/other.key" -p "$SB/other.pub" >/dev/null 2>&1
+	sig_tool="usign"
+else
+	sig_tool=""
+fi
+if [ -n "$sig_tool" ]; then
+	mkdir -p "$SB_ROOT/etc/routex"
+	cp "$SB/trusted.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+	# 33a: Missing SHA256SUMS.sig aborts by default (no ROUTEX_REQUIRE_SIGNATURE)
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "Default /etc/routex/release-signing.pub rejects missing SHA256SUMS.sig without ROUTEX_REQUIRE_SIGNATURE"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "No package changed when default signature is missing"
+	# 33b: Foreign key SHA256SUMS.sig aborts by default
+	if [ "$sig_tool" = "openssl" ]; then
+		openssl dgst -sha256 -sign "$SB/other.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+			"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	else
+		usign -S -m "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" -s "$SB/other.key" \
+			-x "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	fi
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "Default /etc/routex/release-signing.pub rejects foreign key signature without ROUTEX_REQUIRE_SIGNATURE"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "No package changed when default signature is untrusted"
+	# 33c: Trusted key SHA256SUMS.sig succeeds by default
+	if [ "$sig_tool" = "openssl" ]; then
+		openssl dgst -sha256 -sign "$SB/trusted.key" -out "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" \
+			"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	else
+		usign -S -m "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" -s "$SB/trusted.key" \
+			-x "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	fi
+	rc=0
+	MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "Default /etc/routex/release-signing.pub accepts trusted signature without ROUTEX_REQUIRE_SIGNATURE"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

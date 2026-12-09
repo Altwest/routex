@@ -3161,9 +3161,22 @@ function resolve_routex_release(target_version) {
 	};
 }
 
-function verify_routex_manifest_signature(latest_version, sums_file) {
+const DEFAULT_SIGNING_PUBKEY = "/etc/routex/release-signing.pub";
+
+function resolve_routex_signing_pubkey() {
 	let pubkey = getenv("ROUTEX_SIGNING_PUBKEY") || "";
-	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "0";
+	if (pubkey != "")
+		return pubkey;
+	if (file_nonempty(DEFAULT_SIGNING_PUBKEY))
+		return DEFAULT_SIGNING_PUBKEY;
+	return "";
+}
+
+function verify_routex_manifest_signature(latest_version, sums_file) {
+	let pubkey = resolve_routex_signing_pubkey();
+	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "auto";
+	if (req_sig == "0" && (getenv("ROUTEX_SIGNING_PUBKEY") || "") == "")
+		return true;
 	if (req_sig != "1" && pubkey == "")
 		return true;
 	if (pubkey == "" || !file_exists(pubkey)) {
@@ -3177,10 +3190,16 @@ function verify_routex_manifest_signature(latest_version, sums_file) {
 		return false;
 	}
 	let ok = false;
-	if (command_exists("usign"))
+	let key_text = read_file(pubkey);
+	let is_pem = index(key_text, "BEGIN PUBLIC KEY") >= 0;
+	if (is_pem) {
+		if (command_exists("openssl"))
+			ok = command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+	} else if (command_exists("usign")) {
 		ok = command_success_from_args([ "usign", "-V", "-m", sums_file, "-x", sig_file, "-p", pubkey ]);
-	else if (command_exists("openssl"))
+	} else if (command_exists("openssl")) {
 		ok = command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+	}
 	remove_file(sig_file);
 	if (!ok)
 		updates_log("Manifest signature verification failed for " + latest_version, "error");

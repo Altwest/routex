@@ -209,6 +209,17 @@ build_backend_root() {
   cp -a "$ROOT_DIR/routex/files/usr/lib/routex/." "$output_root/usr/lib/routex/"
   install -m 0644 "$ROOT_DIR/routex/files/usr/share/routex/gaming-presets.json" "$output_root/usr/share/routex/gaming-presets.json"
 
+  local pubkey_src=""
+  if [[ -n "${ROUTEX_SIGNING_PUBKEY:-}" && -f "${ROUTEX_SIGNING_PUBKEY}" ]]; then
+    pubkey_src="${ROUTEX_SIGNING_PUBKEY}"
+  elif [[ -f "$ROOT_DIR/routex/files/etc/routex/release-signing.pub" ]]; then
+    pubkey_src="$ROOT_DIR/routex/files/etc/routex/release-signing.pub"
+  fi
+  if [[ -n "$pubkey_src" && "${ROUTEX_EMBED_PUBKEY_IN_PACKAGE:-1}" != "0" ]]; then
+    make_dir "$output_root/etc/routex"
+    install -m 0644 "$pubkey_src" "$output_root/etc/routex/release-signing.pub"
+  fi
+
   sed -i -e "s/env(\"ROUTEX_VERSION\", \"[^\"]*\")/env(\"ROUTEX_VERSION\", \"${RELEASE_VERSION}\")/g" \
     "$output_root/usr/lib/routex/core/constants.uc"
 
@@ -617,9 +628,60 @@ verify_apk_metadata() {
   rm -f "$dump_file"
 }
 
+resolve_host_usign() {
+  local ipk_sdk_dir="${1:-}" apk_sdk_dir="${2:-}"
+  if command -v usign >/dev/null 2>&1; then
+    command -v usign
+    return 0
+  fi
+  local candidate
+  for candidate in \
+    "$ipk_sdk_dir/staging_dir/host/bin/usign" \
+    "$apk_sdk_dir/staging_dir/host/bin/usign"; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+embed_pubkey_in_installer() {
+  local installer_path="$1" pubkey_path="$2"
+  perl -0777 -i -e '
+    my $key_file = shift @ARGV;
+    open my $fh, "<", $key_file or die "open $key_file: $!";
+    local $/;
+    my $key = <$fh>;
+    close $fh;
+    $key =~ s/\r//g;
+    $key =~ s/\s+\z//;
+    $key =~ s/'\''/'\''"'\''"'\''/g;
+    my $repl = "ROUTEX_EMBEDDED_SIGNING_PUBKEY='\''" . $key . "'\''";
+    while (<>) {
+      s/^ROUTEX_EMBEDDED_SIGNING_PUBKEY=""$/$repl/m or die "ROUTEX_EMBEDDED_SIGNING_PUBKEY placeholder not found";
+      print;
+    }
+  ' "$pubkey_path" "$installer_path"
+}
+
 write_release_files() {
-  local output_dir="$1"
+  local output_dir="$1" ipk_sdk_dir="${2:-}" apk_sdk_dir="${3:-}"
+  local pubkey_src=""
+  if [[ -n "${ROUTEX_SIGNING_PUBKEY:-}" && -f "${ROUTEX_SIGNING_PUBKEY}" ]]; then
+    pubkey_src="${ROUTEX_SIGNING_PUBKEY}"
+  elif [[ -f "$ROOT_DIR/routex/files/etc/routex/release-signing.pub" ]]; then
+    pubkey_src="$ROOT_DIR/routex/files/etc/routex/release-signing.pub"
+  fi
+
   install -m 0644 "$ROOT_DIR/install.sh" "$output_dir/install.sh"
+  if [[ -n "$pubkey_src" ]]; then
+    install -m 0644 "$pubkey_src" "$output_dir/release-signing.pub"
+    if [[ "${ROUTEX_EMBED_PUBKEY_IN_PACKAGE:-1}" != "0" ]]; then
+      embed_pubkey_in_installer "$output_dir/install.sh" "$pubkey_src"
+    fi
+  fi
+
   cat > "$output_dir/release.json" <<EOF
 {
   "schema": 1,
@@ -631,8 +693,37 @@ write_release_files() {
 EOF
   (
     cd "$output_dir"
-    sha256sum routex_* luci-app-routex_* luci-i18n-routex-ru_* install.sh release.json > SHA256SUMS
+    local sum_files=(routex_* luci-app-routex_* luci-i18n-routex-ru_* install.sh release.json)
+    if [[ -f release-signing.pub ]]; then
+      sum_files+=(release-signing.pub)
+    fi
+    sha256sum "${sum_files[@]}" > SHA256SUMS
   )
+
+  if [[ -n "${ROUTEX_SIGNING_SECRET_KEY:-}" ]]; then
+    if [[ ! -f "${ROUTEX_SIGNING_SECRET_KEY}" ]]; then
+      echo "ROUTEX_SIGNING_SECRET_KEY does not exist: ${ROUTEX_SIGNING_SECRET_KEY}" >&2
+      exit 1
+    fi
+    local usign_bin=""
+    if grep -q 'BEGIN .*PRIVATE KEY' "${ROUTEX_SIGNING_SECRET_KEY}" 2>/dev/null; then
+      openssl dgst -sha256 -sign "${ROUTEX_SIGNING_SECRET_KEY}" -out "$output_dir/SHA256SUMS.sig" "$output_dir/SHA256SUMS"
+      if [[ -n "$pubkey_src" ]]; then
+        openssl dgst -sha256 -verify "$pubkey_src" -signature "$output_dir/SHA256SUMS.sig" "$output_dir/SHA256SUMS" >/dev/null
+      fi
+    else
+      usign_bin="$(resolve_host_usign "$ipk_sdk_dir" "$apk_sdk_dir" || true)"
+      if [[ -z "$usign_bin" ]]; then
+        echo "usign binary not found (checked PATH and OpenWrt SDKs)" >&2
+        exit 1
+      fi
+      "$usign_bin" -S -m "$output_dir/SHA256SUMS" -s "${ROUTEX_SIGNING_SECRET_KEY}" -x "$output_dir/SHA256SUMS.sig"
+      if [[ -n "$pubkey_src" ]]; then
+        "$usign_bin" -V -m "$output_dir/SHA256SUMS" -x "$output_dir/SHA256SUMS.sig" -p "$pubkey_src" >/dev/null
+      fi
+    fi
+    chmod 0644 "$output_dir/SHA256SUMS.sig"
+  fi
 }
 
 main() {
@@ -655,7 +746,8 @@ main() {
   fi
 
   rm -f "$OUTPUT_DIR"/routex_* "$OUTPUT_DIR"/luci-app-routex_* "$OUTPUT_DIR"/luci-i18n-routex-ru_* \
-    "$OUTPUT_DIR/install.sh" "$OUTPUT_DIR/release.json" "$OUTPUT_DIR/SHA256SUMS"
+    "$OUTPUT_DIR/install.sh" "$OUTPUT_DIR/release.json" "$OUTPUT_DIR/SHA256SUMS" \
+    "$OUTPUT_DIR/SHA256SUMS.sig" "$OUTPUT_DIR/release-signing.pub"
 
   ipk_archive="$(download_sdk_archive "$IPK_SDK_URL")"
   apk_archive="$(download_sdk_archive "$APK_SDK_URL")"
@@ -698,7 +790,7 @@ main() {
   verify_apk_metadata "$apk_bin" "$OUTPUT_DIR/luci-app-routex_${RELEASE_VERSION}.apk" "luci-app-routex" "$RELEASE_VERSION"
   verify_apk_metadata "$apk_bin" "$OUTPUT_DIR/luci-i18n-routex-ru_${RELEASE_VERSION}.apk" "luci-i18n-routex-ru" "$RELEASE_VERSION"
 
-  write_release_files "$OUTPUT_DIR"
+  write_release_files "$OUTPUT_DIR" "$ipk_sdk_dir" "$apk_sdk_dir"
   rm -rf "$BUILD_DIR/manual"
   echo "RouteX ${RELEASE_VERSION} packages built in $OUTPUT_DIR"
 }

@@ -17,11 +17,13 @@
 #   -h, --help           Show usage information
 #
 # Environment:
-#   ROUTEX_REPO          GitHub repository (default: Altwest/routex)
-#   ROUTEX_CORE          Preselect core engine: sing-box or tachyon-core
-#   ROUTEX_DOWNLOAD_URL  Optional mirror base URL for GitHub releases
-#   TACHYON_CORE_REPO    GitHub repository for tachyon-core (default: Dushnilin/tachyon-core)
-#   NO_COLOR             Disable ANSI colors
+#   ROUTEX_REPO              GitHub repository (default: Altwest/routex)
+#   ROUTEX_CORE              Preselect core engine: sing-box or tachyon-core
+#   ROUTEX_DOWNLOAD_URL      Optional mirror base URL for GitHub releases
+#   ROUTEX_SIGNING_PUBKEY    Path to trusted usign/PEM public key for SHA256SUMS.sig
+#   ROUTEX_REQUIRE_SIGNATURE Force (1) or disable (0) signature check (default: auto when key present)
+#   TACHYON_CORE_REPO        GitHub repository for tachyon-core (default: Dushnilin/tachyon-core)
+#   NO_COLOR                 Disable ANSI colors
 
 set -u
 
@@ -30,6 +32,8 @@ ROUTEX_REPO="${ROUTEX_REPO:-Altwest/routex}"
 TACHYON_CORE_REPO="${TACHYON_CORE_REPO:-Dushnilin/tachyon-core}"
 API_URL="${ROUTEX_API_URL:-https://api.github.com}"
 MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
+ROUTEX_DEFAULT_PUBKEY_PATH="${ROUTEX_DEFAULT_PUBKEY_PATH:-/etc/routex/release-signing.pub}"
+ROUTEX_EMBEDDED_SIGNING_PUBKEY=""
 LOG="${ROUTEX_INSTALL_LOG:-/tmp/routex-install.log}"
 LOCK_DIR="${ROUTEX_LOCK_DIR:-$ROUTEX_ROOT/var/lock/routex-install.lock}"
 
@@ -728,13 +732,40 @@ verify_checksum_soft() {
 	[ "$actual" = "$expected" ]
 }
 
+resolve_signing_pubkey() {
+	local key="${ROUTEX_SIGNING_PUBKEY:-}"
+	if [ -n "$key" ]; then
+		printf '%s' "$key"
+		return 0
+	fi
+	if [ -s "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" ]; then
+		printf '%s' "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH"
+		return 0
+	fi
+	if [ -n "${ROUTEX_EMBEDDED_SIGNING_PUBKEY:-}" ]; then
+		mkdir -p "$WORK"
+		printf '%s\n' "$ROUTEX_EMBEDDED_SIGNING_PUBKEY" >"$WORK/embedded-signing.pub"
+		printf '%s' "$WORK/embedded-signing.pub"
+		return 0
+	fi
+	return 1
+}
+
 verify_manifest_signature() {
-	local sums="$1" sig="$2" pubkey="${ROUTEX_SIGNING_PUBKEY:-}"
-	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-0}"
+	local sums="$1" sig="$2" pubkey=""
+	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-auto}"
+	local is_pem=0
 
 	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
 		return 0
 	fi
+	pubkey=$(resolve_signing_pubkey 2>/dev/null || true)
+	if [ "$req_sig" = "0" ] && [ -z "${ROUTEX_SIGNING_PUBKEY:-}" ]; then
+		return 0
+	fi
+	# Strict verification is enabled by default whenever a trusted key is present
+	# (/etc/routex/release-signing.pub, embedded release key, or ROUTEX_SIGNING_PUBKEY),
+	# or whenever ROUTEX_REQUIRE_SIGNATURE=1 is explicitly requested.
 	if [ "$req_sig" != 1 ] && [ -z "$pubkey" ]; then
 		return 0
 	fi
@@ -745,19 +776,33 @@ verify_manifest_signature() {
 		fail 1 "$(t 'SHA256SUMS.sig signature file is missing or empty; refusing to install' 'Файл подписи SHA256SUMS.sig отсутствует или пуст; установка отменена')"
 	fi
 
-	if command -v openssl >/dev/null 2>&1; then
-		if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
+	if grep -q 'BEGIN PUBLIC KEY' "$pubkey" 2>/dev/null; then
+		is_pem=1
+	fi
+
+	if [ "$is_pem" = 1 ]; then
+		if command -v openssl >/dev/null 2>&1; then
+			if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
+				fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
+			fi
+			return 0
+		fi
+		fail 1 "$(t 'openssl is required to verify PEM manifest signature' 'Для проверки PEM-подписи манифеста требуется openssl')"
+	fi
+
+	if command -v usign >/dev/null 2>&1; then
+		if ! usign -V -m "$sums" -x "$sig" -p "$pubkey" >>"$LOG" 2>&1; then
 			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
 		fi
 		return 0
-	elif command -v usign >/dev/null 2>&1; then
-		if ! usign -V -m "$sums" -x "$sig" -p "$pubkey" >>"$LOG" 2>&1; then
+	elif command -v openssl >/dev/null 2>&1; then
+		if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
 			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
 		fi
 		return 0
 	fi
 
-	fail 1 "$(t 'No signature verification tool (openssl/usign) available' 'Отсутствует инструмент проверки подписи (openssl/usign)')"
+	fail 1 "$(t 'No signature verification tool (usign/openssl) available' 'Отсутствует инструмент проверки подписи (usign/openssl)')"
 }
 
 update_state_dir() {
