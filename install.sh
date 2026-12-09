@@ -740,9 +740,11 @@ rollback_trafira_migration() {
 	fi
 	if [ "$rb_ok" = 1 ]; then
 		TRAFIRA_ROLLBACK_CONFIRMED=1
-		if [ -n "$rb" ]; then
-			rm -rf "$rb" 2>/dev/null || true
-			TRAFIRA_RB_DIR=""
+		if [ "${ROLLBACK_READY:-0}" != 1 ] || [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
+			if [ -n "$rb" ]; then
+				rm -rf "$rb" 2>/dev/null || true
+				TRAFIRA_RB_DIR=""
+			fi
 		fi
 		if [ "${ROLLBACK_READY:-0}" != 1 ]; then
 			clear_update_state
@@ -1238,7 +1240,7 @@ pkg_install_rollback_files() {
 
 rollback_failed_update() {
 	local orig_reason="$1" was_running="$2" was_enabled="$3"
-	local rb_ok=1
+	local rb_ok=1 pkgs_already_match=0 pre_be_ver="" pre_app_ver="" pre_i18n_ver=""
 
 	ROLLBACK_CONFIRMED=0
 	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
@@ -1247,7 +1249,20 @@ rollback_failed_update() {
 	warn "$(t 'Original update error: %s' 'Исходная ошибка обновления: %s' "$orig_reason")"
 	warn "$(t 'Rolling back RouteX to previous version %s' 'Откат RouteX к предыдущей версии %s' "$ROLLBACK_OLD_VER")"
 
-	if [ "$PM" = "apk" ]; then
+	if [ -n "$ROLLBACK_OLD_VER" ]; then
+		pre_be_ver=$(pkg_installed_version "routex")
+		pre_app_ver=$(pkg_installed_version "luci-app-routex")
+		pre_i18n_ver=$(pkg_installed_version "luci-i18n-routex-ru")
+		if [ "$pre_be_ver" = "$ROLLBACK_OLD_VER" ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] &&
+			{ [ -z "$ROLLBACK_PKG_APP" ] || [ "$pre_app_ver" = "$ROLLBACK_OLD_VER" ]; } &&
+			{ [ -z "$ROLLBACK_PKG_I18N" ] || [ "$pre_i18n_ver" = "$ROLLBACK_OLD_VER" ]; }; then
+			pkgs_already_match=1
+		fi
+	fi
+
+	if [ "$pkgs_already_match" = 1 ]; then
+		log "info: RouteX packages already match previous version $ROLLBACK_OLD_VER; skipping reinstall"
+	elif [ "$PM" = "apk" ]; then
 		if [ -n "$ROLLBACK_PKG_APP" ] && [ -n "$ROLLBACK_PKG_I18N" ]; then
 			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || rb_ok=0
 		elif [ -n "$ROLLBACK_PKG_APP" ]; then
