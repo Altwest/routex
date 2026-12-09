@@ -1386,5 +1386,100 @@ assert_file_not_contains "$SB_EVENTS" "trafira_init:stop" "Already stopped Trafi
 assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after t42 recovery"
 assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after t42 recovery"
 
+# ------------------------------------------------------------------------------
+# Test 43: Trafira rollback restores packages & configs, but Trafira fails to
+#          start -> journal & rollback bundle MUST be preserved; subsequent
+#          successful retry verifies service state and cleans both directories
+# ------------------------------------------------------------------------------
+setup_sandbox "t43_trafira_rollback_start_fail_then_retry" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-t43\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t43_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status)
+	[ "${MOCK_TRAFIRA_STATUS_FAIL:-0}" = 1 ] && exit 1
+	exit 0
+	;;
+start)
+	[ "${MOCK_TRAFIRA_START_FAIL:-0}" = 1 ] && exit 1
+	exit 0
+	;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+# Step 1: Interrupt right after trafira removal while trafira was originally running+enabled
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t43 crash after Trafira removal exits non-zero"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+# Step 2: Recovery attempt #1 where packages & configs restore, but trafira start fails
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_TRAFIRA_START_FAIL=1 MOCK_TRAFIRA_STATUS_FAIL=1 run_installer >"$SB/t43_attempt1.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t43 recovery attempt #1 exits with code 4 when Trafira fails to start"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t43 attempt #1 restored Trafira package in opkg DB"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t43_orig" "t43 attempt #1 restored /etc/config/trafira"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "Update state journal is PRESERVED when Trafira fails to start"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rolling_back" "Preserved journal records rolling_back phase for retry"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "Trafira rollback bundle is PRESERVED when Trafira fails to start"
+# Step 3: Recovery attempt #2 where trafira start & status succeed
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t43_attempt2.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t43 recovery attempt #2 succeeds once Trafira starts and passes status check"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "t43 attempt #2 confirms Trafira 3.2.2"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t43_orig" "t43 attempt #2 preserves /etc/config/trafira"
+assert_file_contains "$SB_EVENTS" "trafira_init:start" "t43 attempt #2 started Trafira service"
+assert_file_contains "$SB_EVENTS" "trafira_init:status" "t43 attempt #2 verified Trafira running status"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after confirmed t43 retry"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after confirmed t43 retry"
+
+# ------------------------------------------------------------------------------
+# Test 44: Trafira rollback autostart verification failure (enabled returns 1
+#          when TRAFIRA_WAS_ENABLED=1) preserves journal & bundle until retry succeeds
+# ------------------------------------------------------------------------------
+setup_sandbox "t44_trafira_rollback_enable_verify_fail_then_retry" "opkg"
+printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-t44\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t44_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+case "$1" in
+enabled)
+	[ "${MOCK_TRAFIRA_ENABLED_FAIL:-0}" = 1 ] && exit 1
+	exit 0
+	;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t44 crash after Trafira removal exits non-zero"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_TRAFIRA_ENABLED_FAIL=1 run_installer >"$SB/t44_attempt1.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t44 attempt #1 exits with code 4 when autostart verification fails"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "Update state journal preserved when Trafira autostart verification fails"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "Trafira rollback bundle preserved when Trafira autostart verification fails"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t44_attempt2.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t44 retry succeeds once autostart verification passes"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after confirmed t44 retry"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after confirmed t44 retry"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

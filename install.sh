@@ -599,6 +599,7 @@ trafira_check_manifest_drift() {
 
 rollback_trafira_migration() {
 	local pkg="" mver="" rb="${TRAFIRA_RB_DIR:-}" rb_ok=1 need_pkg_restore=0 restore_pkgs=""
+	local attempt=0 trafira_up=0
 	TRAFIRA_ROLLBACK_CONFIRMED=0
 	TRAFIRA_MISSING_PKGS=""
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
@@ -613,6 +614,7 @@ rollback_trafira_migration() {
 		return 0
 	fi
 
+	write_update_state "rolling_back"
 	warn "$(t 'Rolling back to previous Trafira package and service state offline' 'Офлайн-откат к прежним пакетам, настройкам и состоянию сервиса Trafira')"
 	# Only remove RouteX when this was a pure Trafira -> RouteX migration (no prior RouteX update rollback).
 	if [ "${ROLLBACK_READY:-0}" != 1 ]; then
@@ -681,16 +683,56 @@ rollback_trafira_migration() {
 
 	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
 		if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
-			"$ROUTEX_ROOT/etc/init.d/trafira" enable >>"$LOG" 2>&1 || true
+			if ! "$ROUTEX_ROOT/etc/init.d/trafira" enable >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to re-enable Trafira autostart during rollback' 'Не удалось восстановить автозапуск Trafira при откате')"
+				rb_ok=0
+			fi
+			if ! "$ROUTEX_ROOT/etc/init.d/trafira" enabled >>"$LOG" 2>&1; then
+				warn "$(t 'Trafira rollback verification failed: autostart is not enabled' 'Проверка отката Trafira не пройдена: автозапуск не включён')"
+				rb_ok=0
+			fi
 		else
-			"$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1 || true
+			if ! "$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to disable Trafira autostart during rollback' 'Не удалось отключить автозапуск Trafira при откате')"
+				rb_ok=0
+			fi
+			if "$ROUTEX_ROOT/etc/init.d/trafira" enabled >>"$LOG" 2>&1; then
+				warn "$(t 'Trafira rollback verification failed: autostart is still enabled' 'Проверка отката Trafira не пройдена: автозапуск всё ещё включён')"
+				rb_ok=0
+			fi
 		fi
 		if [ "$TRAFIRA_WAS_RUNNING" = 1 ]; then
-			"$ROUTEX_ROOT/etc/init.d/trafira" start >>"$LOG" 2>&1 ||
+			if ! "$ROUTEX_ROOT/etc/init.d/trafira" start >>"$LOG" 2>&1; then
 				warn "$(t 'Failed to restore Trafira service automatically' 'Не удалось автоматически восстановить сервис Trafira')"
+				rb_ok=0
+			else
+				trafira_up=0
+				attempt=0
+				while [ "$attempt" -lt 3 ]; do
+					if "$ROUTEX_ROOT/etc/init.d/trafira" status >>"$LOG" 2>&1; then
+						trafira_up=1
+						break
+					fi
+					attempt=$((attempt + 1))
+					[ "$attempt" -lt 3 ] && sleep 1
+				done
+				if [ "$trafira_up" != 1 ]; then
+					warn "$(t 'Trafira rollback verification failed: service is not running' 'Проверка отката Trafira не пройдена: сервис не запущен')"
+					rb_ok=0
+				fi
+			fi
 		elif "$ROUTEX_ROOT/etc/init.d/trafira" status >>"$LOG" 2>&1; then
-			"$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1 || true
+			if ! "$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to stop Trafira service during rollback' 'Не удалось остановить сервис Trafira при откате')"
+				rb_ok=0
+			elif "$ROUTEX_ROOT/etc/init.d/trafira" status >>"$LOG" 2>&1; then
+				warn "$(t 'Trafira rollback verification failed: service is still running' 'Проверка отката Trafira не пройдена: сервис всё ещё запущен')"
+				rb_ok=0
+			fi
 		fi
+	elif [ "$TRAFIRA_WAS_RUNNING" = 1 ] || [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
+		warn "$(t 'Trafira rollback verification failed: /etc/init.d/trafira is missing' 'Проверка отката Trafira не пройдена: отсутствует /etc/init.d/trafira')"
+		rb_ok=0
 	fi
 
 	if trafira_check_manifest_drift "$rb"; then
@@ -708,9 +750,9 @@ rollback_trafira_migration() {
 				rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
 			fi
 		fi
-	elif [ -n "$rb" ]; then
+	else
 		TRAFIRA_ROLLBACK_CONFIRMED=0
-		warn "$(t 'Trafira rollback incomplete; preserving rollback materials in %s' 'Откат Trafira не подтверждён; материалы сохранены в %s' "$rb")"
+		warn "$(t 'Trafira rollback incomplete; preserving rollback materials in %s' 'Откат Trafira не подтверждён; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
 	fi
 	TRAFIRA_STOPPED=0
 	TRAFIRA_REMOVED_PKGS=0
