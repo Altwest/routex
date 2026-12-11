@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/branding/globe-emblem.png" width="160" alt="Logo" /></p>
+<p align="center"><img src="assets/branding/github-header.png" alt="RouteX" width="760" /></p>
 
 <div align="center">
   <p><b>Гибкая маршрутизация трафика по правилам для OpenWrt с выбором ядра (sing-box или Tachyon Core) и оркестрацией Zapret / Zapret2 и ByeDPI</b></p>
