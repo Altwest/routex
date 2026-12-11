@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/branding/globe-emblem.png" width="160" alt="Logo" /></p>
+
 <p align="center">
   <img src="assets/branding/github-header.png" alt="RouteX" width="760">
 </p>
