@@ -1,10 +1,13 @@
+<p align="center">
+  <img src="assets/branding/github-header.png" alt="RouteX" width="760">
+</p>
+
 <div align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="RouteX logo">
-  <h1>RouteX</h1>
+  <img src="assets/branding/wordmark.png" alt="RouteX logo" width="300">
   <p><b>Гибкая маршрутизация трафика по правилам для OpenWrt с выбором ядра (sing-box или Tachyon Core) и оркестрацией Zapret / Zapret2 и ByeDPI</b></p>
 
   <p>
-    <a href="https://github.com/Altwest/routex/releases/latest"><img src="https://img.shields.io/github/v/release/Altwest/routex?label=Release&color=dc2626" alt="Release"></a>
+    <a href="https://github.com/Altwest/routex/releases/latest"><img src="https://img.shields.io/github/v/release/Altwest/routex?label=Release&color=0ea5e9" alt="Release"></a>
     <a href="https://github.com/Altwest/routex/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Altwest/routex/ci.yml?label=CI" alt="CI"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg" alt="License"></a>
     <img src="https://img.shields.io/badge/OpenWrt-24.10%2B%20%7C%20opkg%20%26%20apk-00B5E2" alt="OpenWrt">
@@ -175,7 +178,7 @@ routex check_logs             # Просмотр логов RouteX
 ```text
 routex/
 ├── .github/                  # GitHub Actions (сборка релизов и CI), шаблоны Issue/PR
-├── assets/                   # Логотип проекта
+├── assets/                   # Фирменная графика (branding/)
 ├── luci-app-routex/          # LuCI веб-интерфейс, ACL, меню и перевод (po/ru/routex.po)
 │   ├── htdocs/               # Клиентские JS-модули и шрифты флагов
 │   ├── po/ru/                # Русская локализация LuCI
