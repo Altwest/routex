@@ -27,7 +27,7 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
-          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh
+          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh tests/test_adblock.sh
           shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
           shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
 
@@ -68,4 +68,4 @@ jobs:
       - name: Run OpenWrt ucode & subscription cache smoke tests
         run: |
           docker run --rm -v "$PWD:/work" -w /work openwrt/rootfs:x86_64-openwrt-24.10 \
-            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_install.sh'
+            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_adblock.sh && sh tests/test_install.sh'

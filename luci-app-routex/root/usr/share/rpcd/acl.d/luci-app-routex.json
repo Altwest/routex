@@ -47,6 +47,12 @@
         ],
         "/tmp/run/routex/dpi-lab/*": [
           "read"
+        ],
+        "/var/run/routex/adblock/*": [
+          "read"
+        ],
+        "/tmp/run/routex/adblock/*": [
+          "read"
         ]
       },
       "ubus": {
@@ -110,6 +116,12 @@
           "read"
         ],
         "/tmp/run/routex/dpi-lab/*": [
+          "read"
+        ],
+        "/var/run/routex/adblock/*": [
+          "read"
+        ],
+        "/tmp/run/routex/adblock/*": [
           "read"
         ],
         "/usr/bin/routex-read": [

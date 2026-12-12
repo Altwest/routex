@@ -4178,3 +4178,303 @@ msgstr "Автоматически применять лучшую провер�
 
 msgid "Scheduled Test Mode: "
 msgstr "Режим планового теста: "
+
+msgid "Adblock"
+msgstr "Блокировка рекламы"
+
+msgid "Check & Lists"
+msgstr "Проверка и списки"
+
+msgid "Bypass Devices"
+msgstr "Устройства без блокировки"
+
+msgid "Stats & Query Log"
+msgstr "Статистика и журнал"
+
+msgid "Blocked domains"
+msgstr "Заблокировано доменов"
+
+msgid "Protection level"
+msgstr "Уровень защиты"
+
+msgid "dnsmasq RAM"
+msgstr "Память dnsmasq"
+
+msgid "Free RAM"
+msgstr "Свободно RAM"
+
+msgid "IP Firewall drops"
+msgstr "Отброшено IP-пакетов"
+
+msgid "Enable & Apply"
+msgstr "Включить и применить"
+
+msgid "Apply Settings"
+msgstr "Применить настройки"
+
+msgid "Update Now"
+msgstr "Обновить сейчас"
+
+msgid "Protection Strictness (HaGeZi)"
+msgstr "Уровень строгости (HaGeZi)"
+
+msgid "Additional Protection"
+msgstr "Дополнительная защита"
+
+msgid "Phishing & Malware (HaGeZi TIF mini)"
+msgstr "Защита от фишинга и вредоносов (TIF mini)"
+
+msgid "Block third-party DoH servers (DNS list)"
+msgstr "Запретить сторонние DoH-серверы (DNS-список)"
+
+msgid "Block DoT port 853 (nftables)"
+msgstr "Блокировать DoT порт 853 (nftables)"
+
+msgid "Intercept LAN DNS port 53 (nftables)"
+msgstr "Перехватывать сторонний DNS порт 53 (nftables)"
+
+msgid "Daily automatic list update (04:xx)"
+msgstr "Ежедневное автообновление списков (ночью)"
+
+msgid "Thematic Domain Lists (Tachyon)"
+msgstr "Тематические списки доменов (Tachyon)"
+
+msgid "Dangerous IP Firewall Lists (Tachyon -> nftables)"
+msgstr "Опасные IP в файрволе (Tachyon → nftables)"
+
+msgid "Operation Log"
+msgstr "Журнал выполнения"
+
+msgid "Check Domain"
+msgstr "Проверить домен"
+
+msgid "Whitelist (Never Blocked)"
+msgstr "Белый список (никогда не блокируются)"
+
+msgid "Blacklist (Always Blocked)"
+msgstr "Чёрный список (блокируются всегда)"
+
+msgid "Save & Rebuild"
+msgstr "Сохранить и пересобрать"
+
+msgid "Reset RU Defaults"
+msgstr "Сбросить к РФ-умолчанию"
+
+msgid "Bypass DNS Service"
+msgstr "Обходной DNS-сервис"
+
+msgid "Bypass Adblock"
+msgstr "Без блокировки"
+
+msgid "Add MAC manually"
+msgstr "Добавить MAC вручную"
+
+msgid "Enable DNS Statistics & Query Log"
+msgstr "Включить статистику и журнал запросов"
+
+msgid "Query Log Size (RAM)"
+msgstr "Размер журнала в RAM"
+
+msgid "Reset Stats"
+msgstr "Сбросить статистику"
+
+msgid "Total Queries"
+msgstr "Всего запросов"
+
+msgid "Blocked Queries"
+msgstr "Заблокировано"
+
+msgid "Block Rate"
+msgstr "Доля блокировки"
+
+msgid "Active Clients"
+msgstr "Устройств в сети"
+
+msgid "Top Blocked Domains"
+msgstr "Топ заблокированных доменов"
+
+msgid "Top Clients"
+msgstr "Топ устройств"
+
+msgid "Query Log"
+msgstr "Журнал DNS-запросов"
+
+msgid "Recommended"
+msgstr "Рекомендуется"
+
+msgid "Unsaved changes — click Apply Settings to activate"
+msgstr "Есть несохранённые изменения — нажмите «Применить настройки»"
+
+msgid "Auto-refresh (5s)"
+msgstr "Автообновление (5с)"
+
+msgid "Quick test"
+msgstr "Быстрая проверка"
+
+msgid "Downloaded Lists & Versions"
+msgstr "Скачанные списки и версии"
+
+msgid "Bypass rules will activate automatically when Adblock is enabled."
+msgstr "Исключения для устройств активируются автоматически после включения блокировки рекламы."
+
+msgid "Click client to filter"
+msgstr "Нажмите на устройство для фильтрации"
+
+msgid "Built-in RouteX Exclusions"
+msgstr "Встроенные исключения RouteX (автозащита)"
+
+msgid "Paused"
+msgstr "На паузе"
+
+msgid "Pause 5m"
+msgstr "Пауза 5м"
+
+msgid "Pause 15m"
+msgstr "Пауза 15м"
+
+msgid "Resume Now"
+msgstr "Возобновить"
+
+msgid "Clean & Sort"
+msgstr "Очистить и отсортировать"
+
+msgid "Import JSON"
+msgstr "Импорт JSON"
+
+msgid "Configuration imported successfully"
+msgstr "Конфигурация успешно импортирована"
+
+msgid "DNS-level filtering integrated with RouteX"
+msgstr "DNS-фильтрация рекламы, трекеров и угроз в связке с RouteX"
+
+msgid "Never"
+msgstr "Никогда"
+
+msgid "Updating..."
+msgstr "Обновление..."
+
+msgid "Adblock Active"
+msgstr "Активна"
+
+msgid "Not applied"
+msgstr "Не применена"
+
+msgid "Disabled"
+msgstr "Выключена"
+
+msgid "Lean mode"
+msgstr "Экономный режим"
+
+msgid "DoT/DNS Guard"
+msgstr "Защита DoT/DNS"
+
+msgid "Disable"
+msgstr "Выключить"
+
+msgid "Off"
+msgstr "Выкл"
+
+msgid "Last update"
+msgstr "Обновлено"
+
+msgid "Adblock is temporarily paused (auto-resumes in %d min)"
+msgstr "Блокировка рекламы временно на паузе (автовозобновление через %d мин)"
+
+msgid "Bypass"
+msgstr "Обход устройств"
+
+msgid "Stats"
+msgstr "Статистика"
+
+msgid "Low RAM warning"
+msgstr "Мало RAM"
+
+msgid "Private DNS note"
+msgstr "Если на телефоне вручную включён «Частный DNS», отключите его, иначе пропадёт интернет."
+
+msgid "List"
+msgstr "Список"
+
+msgid "Entries"
+msgstr "Записей"
+
+msgid "Updated"
+msgstr "Обновлён"
+
+msgid "Allowed"
+msgstr "Разрешён"
+
+msgid "Blocked"
+msgstr "Заблокирован"
+
+msgid "Enter domain (e.g. doubleclick.net)"
+msgstr "Введите домен (например, doubleclick.net)"
+
+msgid "Adblock is off"
+msgstr "Блокировка выключена"
+
+msgid "Not listed"
+msgstr "Нет в списках"
+
+msgid "Unblock"
+msgstr "Разблокировать"
+
+msgid "Block"
+msgstr "Заблокировать"
+
+msgid "One domain per line; # for comments; URLs are auto-cleaned"
+msgstr "По одному домену на строку; # — комментарий; URL очищаются автоматически"
+
+msgid "Check"
+msgstr "Проверить"
+
+msgid "Reset whitelist to Russian defaults?"
+msgstr "Сбросить белый список к РФ-умолчанию?"
+
+msgid "Running"
+msgstr "Работает"
+
+msgid "Stopped"
+msgstr "Остановлен"
+
+msgid "Refresh"
+msgstr "Обновить"
+
+msgid "Add"
+msgstr "Добавить"
+
+msgid "IP Address"
+msgstr "IP-адрес"
+
+msgid "MAC Address"
+msgstr "MAC-адрес"
+
+msgid "No data yet"
+msgstr "Данных пока нет"
+
+msgid "Small (800)"
+msgstr "Малый (800)"
+
+msgid "Medium (2500)"
+msgstr "Средний (2500)"
+
+msgid "Large (8000)"
+msgstr "Большой (8000)"
+
+msgid "Reset all collected statistics and query log?"
+msgstr "Сбросить всю собранную статистику и журнал запросов?"
+
+msgid "Log"
+msgstr "Журнал"
+
+msgid "Search domain, device or IP..."
+msgstr "Поиск по домену, устройству или IP..."
+
+msgid "Clear"
+msgstr "Сброс"
+
+msgid "Domain"
+msgstr "Домен"
+
+msgid "Status"
+msgstr "Статус"

@@ -73,12 +73,118 @@ function country_from_flag_emoji(value) {
 	return "";
 }
 
+const COUNTRY_TOKEN_MAP = {
+	de: "DE", germany: "DE", deutschland: "DE", frankfurt: "DE", berlin: "DE", munich: "DE", falkenstein: "DE", nuremberg: "DE",
+	nl: "NL", netherlands: "NL", holland: "NL", amsterdam: "NL", rotterdam: "NL",
+	fi: "FI", finland: "FI", helsinki: "FI", espoo: "FI",
+	us: "US", usa: "US", america: "US", dallas: "US", chicago: "US", miami: "US", seattle: "US", ashburn: "US", silicon: "US",
+	uk: "GB", gb: "GB", britain: "GB", england: "GB", london: "GB", manchester: "GB",
+	pl: "PL", poland: "PL", warsaw: "PL", krakow: "PL", gdansk: "PL",
+	ch: "CH", switzerland: "CH", zurich: "CH", geneva: "CH", swiss: "CH",
+	jp: "JP", japan: "JP", tokyo: "JP", osaka: "JP",
+	sg: "SG", singapore: "SG",
+	fr: "FR", france: "FR", paris: "FR", marseille: "FR", strasbourg: "FR",
+	se: "SE", sweden: "SE", stockholm: "SE", gothenburg: "SE",
+	tr: "TR", turkey: "TR", turkiye: "TR", istanbul: "TR", ankara: "TR",
+	kz: "KZ", kazakhstan: "KZ", almaty: "KZ", astana: "KZ",
+	ee: "EE", estonia: "EE", tallinn: "EE",
+	lv: "LV", latvia: "LV", riga: "LV",
+	lt: "LT", lithuania: "LT", vilnius: "LT",
+	at: "AT", austria: "AT", vienna: "AT",
+	cz: "CZ", czech: "CZ", czechia: "CZ", prague: "CZ",
+	it: "IT", italy: "IT", milan: "IT", rome: "IT",
+	es: "ES", spain: "ES", madrid: "ES", barcelona: "ES",
+	ca: "CA", canada: "CA", toronto: "CA", montreal: "CA", vancouver: "CA",
+	no: "NO", norway: "NO", oslo: "NO",
+	ie: "IE", ireland: "IE", dublin: "IE",
+	ro: "RO", romania: "RO", bucharest: "RO",
+	bg: "BG", bulgaria: "BG", sofia: "BG",
+	hk: "HK", hongkong: "HK",
+	kr: "KR", korea: "KR", seoul: "KR",
+	ae: "AE", uae: "AE", dubai: "AE", emirates: "AE",
+	ru: "RU", russia: "RU", moscow: "RU", spb: "RU",
+	ua: "UA", ukraine: "UA", kyiv: "UA", kiev: "UA",
+	il: "IL", israel: "IL",
+	india: "IN", mumbai: "IN", bangalore: "IN", delhi: "IN",
+	br: "BR", brazil: "BR",
+	au: "AU", australia: "AU", sydney: "AU", melbourne: "AU",
+	md: "MD", moldova: "MD", chisinau: "MD",
+	rs: "RS", serbia: "RS", belgrade: "RS",
+	hu: "HU", hungary: "HU", budapest: "HU",
+	sk: "SK", slovakia: "SK", bratislava: "SK",
+	be: "BE", belgium: "BE", brussels: "BE",
+	dk: "DK", denmark: "DK", copenhagen: "DK",
+	pt: "PT", portugal: "PT", lisbon: "PT",
+	gr: "GR", greece: "GR", athens: "GR",
+	cy: "CY", cyprus: "CY", limassol: "CY", nicosia: "CY",
+	ge: "GE", georgia: "GE", tbilisi: "GE",
+	am: "AM", armenia: "AM", yerevan: "AM"
+};
+
+const COUNTRY_SUBSTR_RULES = [
+	[ "US", "united states" ], [ "US", "new york" ], [ "US", "los angeles" ],
+	[ "GB", "united kingdom" ], [ "HK", "hong kong" ], [ "KR", "south korea" ],
+	[ "IL", "tel aviv" ], [ "BR", "sao paulo" ],
+	[ "DE", "германи" ], [ "DE", "франкфурт" ], [ "DE", "берлин" ],
+	[ "NL", "нидерланд" ], [ "NL", "голланд" ], [ "NL", "амстердам" ],
+	[ "FI", "финлянди" ], [ "FI", "хельсинк" ],
+	[ "US", "сша" ], [ "US", "америк" ], [ "US", "нью йорк" ],
+	[ "GB", "великобритани" ], [ "GB", "англи" ], [ "GB", "лондон" ],
+	[ "PL", "польш" ], [ "PL", "варшав" ],
+	[ "CH", "швейцари" ], [ "CH", "цюрих" ], [ "CH", "женев" ],
+	[ "JP", "япони" ], [ "JP", "токио" ],
+	[ "SG", "сингапур" ], [ "FR", "франци" ], [ "FR", "париж" ],
+	[ "SE", "швеци" ], [ "SE", "стокгольм" ],
+	[ "TR", "турци" ], [ "TR", "стамбул" ],
+	[ "KZ", "казахстан" ], [ "KZ", "алмат" ],
+	[ "EE", "эстони" ], [ "LV", "латви" ], [ "LT", "литв" ],
+	[ "AT", "австри" ], [ "CZ", "чехи" ], [ "CZ", "праг" ],
+	[ "IT", "итали" ], [ "IT", "милан" ], [ "ES", "испани" ], [ "ES", "мадрид" ],
+	[ "CA", "канад" ], [ "NO", "норвеги" ], [ "IE", "ирланди" ],
+	[ "RO", "румыни" ], [ "BG", "болгари" ], [ "HK", "гонконг" ],
+	[ "KR", "коре" ], [ "AE", "оаэ" ], [ "AE", "дуба" ],
+	[ "RU", "росси" ], [ "RU", "москв" ], [ "UA", "украин" ], [ "UA", "киев" ],
+	[ "IL", "израил" ], [ "IN", "инди" ], [ "BR", "бразили" ], [ "AU", "австрали" ],
+	[ "MD", "молдов" ], [ "RS", "серби" ], [ "HU", "венгри" ], [ "SK", "словаки" ],
+	[ "BE", "бельги" ], [ "DK", "дани" ], [ "PT", "португали" ], [ "GR", "греци" ],
+	[ "CY", "кипр" ], [ "GE", "грузи" ], [ "AM", "армени" ]
+];
+
+function country_from_text_name(value) {
+	let text = lc(as_string(value));
+	if (text == "")
+		return "";
+	let clean = replace(text, /[][_()/#@|:+.,-]+/g, " ");
+	clean = replace(clean, /[ \t\r\n]+/g, " ");
+	for (let rule in COUNTRY_SUBSTR_RULES) {
+		if (index(clean, rule[1]) >= 0)
+			return rule[0];
+	}
+	let tokens = split(clean, " ");
+	for (let tok in tokens) {
+		if (tok == "")
+			continue;
+		let cc = COUNTRY_TOKEN_MAP[tok];
+		if (cc != null)
+			return cc;
+		let stripped = replace(tok, /[0-9]+$/, "");
+		if (stripped != "" && stripped != tok) {
+			cc = COUNTRY_TOKEN_MAP[stripped];
+			if (cc != null)
+				return cc;
+		}
+	}
+	return "";
+}
+
 function countries_from_flag_names(names) {
 	names = object_or_empty(names);
 	let result = {};
 
 	for (let tag, name in names) {
 		let country = country_from_flag_emoji(name);
+		if (country == "")
+			country = country_from_text_name(name);
 		if (country != "")
 			result[tag] = country;
 	}

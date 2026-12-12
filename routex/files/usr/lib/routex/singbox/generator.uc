@@ -863,6 +863,7 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 	}
 	let outbounds = compatible_subscription_outbounds(source_outbounds, section_name);
 
+	runtime_subscription.remember_source_title(state, source_index, source_section, source_entry, source_snapshot, node_prefix);
 	if (show_metadata !== false)
 		runtime_subscription.merge_source_metadata(state, section_name, source_section, source_index, source_entry, source_snapshot);
 	let visibility_refs = subscription_visibility_refs(outbounds);
@@ -925,7 +926,8 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 			outbound.tag,
 			display_names[i],
 			outbound,
-			source_links[i]
+			source_links[i],
+			source_index
 		);
 		if (hidden_flags[i] !== true) {
 			push(selector_tags, outbound.tag);
@@ -2264,6 +2266,11 @@ function add_connections_outbound(config, section, taken) {
 			state.servers,
 			previous_state,
 			option(runtime_settings(), "bootstrap_dns_server", "77.88.8.8")
+		);
+	}
+	else {
+		state.outboundMetadata.countries = runtime_urltest.countries_from_flag_names(
+			state.outboundMetadata.names
 		);
 	}
 	if (section_has_direct_priority_level(section))

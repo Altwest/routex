@@ -1431,6 +1431,9 @@ function uninstall() {
 		command_success_from_args([ SERVICE_INIT, "disable" ]);
 	}
 
+	if (fs.stat(LIB_DIR + "/adblock/adblock.uc") != null)
+		module_success(LIB_DIR + "/adblock/adblock.uc", [ "cleanup" ]);
+
 	dnsmasq_restore_fail_safe();
 
 	if (fs.stat("/etc/init.d/routex") != null) {

@@ -1136,11 +1136,13 @@ function normalize_cache(cache, section, format_version) {
 	cache.outboundMetadata = object_or_empty(cache.outboundMetadata);
 	cache.outboundMetadata.names = object_or_empty(cache.outboundMetadata.names);
 	cache.outboundMetadata.countries = object_or_empty(cache.outboundMetadata.countries);
+	cache.outboundMetadata.sources = object_or_empty(cache.outboundMetadata.sources);
 	cache.servers = object_or_empty(cache.servers);
 	cache.urltestCandidateTags = array_or_empty(cache.urltestCandidateTags);
 	cache.urltestGroups = object_or_empty(cache.urltestGroups);
 	cache.priorityGroups = object_or_empty(cache.priorityGroups);
 	cache.subscriptionMetadata = array_or_empty(cache.subscriptionMetadata);
+	cache.subscriptionSources = object_or_empty(cache.subscriptionSources);
 	return cache;
 }
 
@@ -1160,9 +1162,11 @@ function save_cache(cache_dir, section, format_version, cache) {
 
 function write_outbound_metadata(cache_dir, format_version, section, names_path, countries_path, servers_path) {
 	let cache = load_cache(cache_dir, section);
+	let prev_sources = object_or_empty(object_or_empty(cache.outboundMetadata).sources);
 	cache.outboundMetadata = {
 		names: object_or_empty(read_json(names_path)),
-		countries: object_or_empty(read_json(countries_path))
+		countries: object_or_empty(read_json(countries_path)),
+		sources: prev_sources
 	};
 	cache.servers = object_or_empty(read_json(servers_path));
 	save_cache(cache_dir, section, format_version, cache);

@@ -273,10 +273,71 @@ function remember_outbound_metadata(state, tag_name, display_name, outbound) {
 		state.servers[tag_name] = server;
 }
 
-function remember_source_outbound(state, tag_name, display_name, outbound, source_link) {
+function source_fallback_title(source_entry, node_prefix, source_index) {
+	node_prefix = trim(as_string(node_prefix || ""));
+	if (node_prefix != "")
+		return node_prefix;
+
+	let parsed = parse_source_entry(source_entry);
+	let url = trim(as_string(parsed.url || ""));
+	let m = match(url, /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^\/?#]+)(\/[^?#]*)?/);
+	if (m) {
+		let host = lc(replace(as_string(m[1] || ""), /:[0-9]+$/, ""));
+		host = replace(host, /^.*@/, "");
+		let path_part = trim(as_string(m[2] || ""));
+		let is_local = (host == "localhost" || match(host, /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|\[::1\]|::1)/) != null);
+		if (is_local && path_part != "" && path_part != "/") {
+			let seg = replace(path_part, /\/+$/, "");
+			seg = replace(seg, /^.*\//, "");
+			seg = replace(seg, /\.(txt|json|yaml|yml|sub|conf)$/i, "");
+			if (seg != "")
+				return seg;
+		}
+		if (host != "") {
+			let short_host = replace(host, /^(www|sub|subs|api|cdn|link|get)\./, "");
+			return short_host != "" ? short_host : host;
+		}
+	}
+	return "Sub #" + as_string(source_index || 1);
+}
+
+function remember_source_title(state, source_index, source_section, source_entry, snapshot, node_prefix) {
+	let idx = int(source_index || 0);
+	if (type(state) != "object" || idx < 1)
+		return;
+	if (type(state.subscriptionSources) != "object")
+		state.subscriptionSources = {};
+
+	let title = "";
+	snapshot = snapshot || read_source_snapshot(source_section);
+	if (snapshot && snapshot.valid) {
+		let metadata = snapshot.present ? metadata_items_from_value(snapshot.record.metadata) : snapshot.legacy_metadata;
+		for (let item in array_or_empty(metadata)) {
+			if (type(item) != "object")
+				continue;
+			let candidate = trim(as_string(item.title || item.fileName || ""));
+			if (candidate != "") {
+				title = candidate;
+				break;
+			}
+		}
+	}
+	if (title == "")
+		title = source_fallback_title(source_entry, node_prefix, idx);
+	if (title != "")
+		state.subscriptionSources[as_string(idx)] = title;
+}
+
+function remember_source_outbound(state, tag_name, display_name, outbound, source_link, source_index) {
 	if (type(state) != "object")
 		return;
 	remember_outbound_metadata(state, tag_name, display_name, outbound);
+	let idx = int(source_index || 0);
+	if (idx > 0) {
+		if (type(state.outboundMetadata.sources) != "object")
+			state.outboundMetadata.sources = {};
+		state.outboundMetadata.sources[tag_name] = idx;
+	}
 	let outbound_type = as_string(outbound.type || "");
 	if (outbound_type != "selector" && outbound_type != "urltest") {
 		if (subscription_share_link.is_copyable_link(source_link))
@@ -380,13 +441,15 @@ function new_section_state(section_name) {
 			countries: {},
 			protocols: {},
 			transports: {},
-			securities: {}
+			securities: {},
+			sources: {}
 		},
 		servers: {},
 		urltestCandidateTags: [],
 		urltestGroups: {},
 		priorityGroups: {},
-		subscriptionMetadata: []
+		subscriptionMetadata: [],
+		subscriptionSources: {}
 	};
 }
 
@@ -413,6 +476,7 @@ return {
 	source_id,
 	section_cache_path,
 	merge_source_metadata,
+	remember_source_title,
 	remember_outbound_metadata,
 	remember_source_outbound,
 	remember_urltest_group,

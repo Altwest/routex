@@ -36,6 +36,9 @@ start_service() {
     fi
     initd_ucode start-service "$1" "$$"
     ROUTEX_LAST_START_STATUS="$?"
+    if [ -x /usr/bin/routex ]; then
+        (sleep 2; /usr/bin/routex adblock_boot_sync) >/dev/null 2>&1 &
+    fi
     return "$ROUTEX_LAST_START_STATUS"
 }
 
@@ -65,6 +68,9 @@ reload_service() {
     trap - INT TERM
 
     [ "$result" = "sync" ] && sync_service_triggers
+    if [ "$status" = "0" ] && [ -x /usr/bin/routex ]; then
+        (sleep 2; /usr/bin/routex adblock_boot_sync) >/dev/null 2>&1 &
+    fi
     return "$status"
 }
 
@@ -78,6 +84,9 @@ retry_start_on_wan_up() {
 
 handle_wan_up() {
     initd_ucode handle-wan-up "$$"
+    if [ -x /usr/bin/routex ]; then
+        (sleep 3; /usr/bin/routex adblock_watchdog) >/dev/null 2>&1 &
+    fi
 }
 
 service_triggers() {

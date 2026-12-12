@@ -68,6 +68,17 @@ case "$out_bak_deny" in
 	;;
 esac
 
+out_ab_deny=$(ucode "$REPO_ROOT/routex/files/usr/bin/routex-read" adblock_action '{"action":"disable"}' 2>&1 || true)
+case "$out_ab_deny" in
+*permission_denied*)
+	echo "[PASS] routex-read rejected mutating adblock_action disable"
+	;;
+*)
+	echo "[FAIL] routex-read did not reject mutating adblock_action: $out_ab_deny" >&2
+	exit 1
+	;;
+esac
+
 echo "[*] Checking Clash API defaults to loopback (127.0.0.1:9090)..."
 ucode -L "$LIB_DIR" -e '
 let ca = require("singbox.clash_api");

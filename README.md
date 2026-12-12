@@ -95,7 +95,7 @@
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.11"
+VER="3.2.12"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -105,7 +105,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.11"
+VER="3.2.12"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -231,6 +231,22 @@ routex/
 
 - Сообщить об ошибке или предложить улучшение можно в [Issues](https://github.com/Altwest/routex/issues).
 - Перед отправкой Pull Request ознакомьтесь с [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Благодарности
+
+RouteX построен на основе и при активном использовании следующих проектов с открытым исходным кодом:
+
+- **[OpenWrt](https://openwrt.org/)** — операционная система для роутеров (`uci`, `procd`, среда `ucode`).
+- **[LuCI](https://github.com/openwrt/luci)** — веб-интерфейс OpenWrt.
+- **[sing-box](https://github.com/SagerNet/sing-box)** — ядро маршрутизации (VLESS, Trojan, Shadowsocks, Hysteria2, TUIC, WireGuard, AmneziaWG, WARP, Tailscale и др.).
+- **[Tachyon Core](https://github.com/Dushnilin/tachyon-core)** — лёгкое нативное Rust-ядро маршрутизации.
+- **[Zapret](https://github.com/bol-van/zapret)** (`nfqws`), **[Zapret2](https://github.com/bol-van/zapret2)** (`nfqws2`), **[zapret2-openwrt](https://github.com/Dushnilin/zapret2-openwrt)** / **[1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt)** и **[ByeDPI](https://github.com/hufrea/byedpi)** (`ciadpi`) — инструменты обхода DPI.
+- **[HaGeZi DNS Blocklists](https://github.com/hagezi/dns-blocklists)** и **[Tachyon Lists](https://github.com/Dushnilin/tachyon-lists)** — доменные и IP-списки блокировки для Adblock.
+- **[Zapret-Manager](https://github.com/StressOzz/Zapret-Manager)** — архитектура и идеи модуля блокировки рекламы, а также каталог DPI-стратегий.
+- **[dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html)** и **[nftables](https://netfilter.org/projects/nftables/)** — DNS-сервер и межсетевой экран.
+- **[Trafira](https://github.com/petrouspetr-pixel/trafira)**, **Podkop / Forkop** — проекты-предшественники и архитектурные идеи маршрутизации и мульти-подписок.
+- **[zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)** и **[blockcheck2](https://github.com/bol-van/zapret2)** — наборы проверенных DPI-стратегий.
+- **[Twemoji](https://github.com/jdecked/twemoji)** — шрифт флагов стран для веб-интерфейса.
 
 ## Лицензия
 

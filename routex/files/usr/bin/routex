@@ -136,6 +136,14 @@ function show_help() {
 	print("    dpi_lab_full            Start Smart DPI Lab full test\n");
 	print("    dpi_lab_cleanup         Clean up Smart DPI Lab sandbox resources\n");
 	print("    dpi_lab_scheduler_tick  Run scheduled Smart DPI Lab check if due\n");
+	print("    adblock_status          Show RouteX Adblock status (JSON)\n");
+	print("    adblock_apply [force]   Apply or update RouteX Adblock blocklists\n");
+	print("    adblock_disable         Disable RouteX Adblock and remove rules\n");
+	print("    adblock_check <domain>  Check whether a domain is blocked or allowed\n");
+	print("    adblock_cron            Run scheduled Adblock list update\n");
+	print("    adblock_stats_tick      Ingest dnsmasq query log into Adblock stats\n");
+	print("    adblock_boot_sync       Restore Adblock rules and firewall after boot\n");
+	print("    adblock_watchdog        Verify and self-heal Adblock runtime state\n");
 }
 
 function command_spec(command) {
@@ -222,6 +230,15 @@ function command_spec(command) {
 		dpi_lab_cleanup: [ "dpi_lab/lab.uc", "cleanup", 0 ],
 		dpi_lab_boot_cleanup: [ "dpi_lab/lab.uc", "boot-cleanup", 0 ],
 		dpi_lab_scheduler_tick: [ "dpi_lab/lab.uc", "scheduler-tick", 0 ],
+		adblock_status: [ "adblock/adblock.uc", "status", 0 ],
+		adblock_apply: [ "adblock/adblock.uc", "apply", 1 ],
+		adblock_disable: [ "adblock/adblock.uc", "disable", 0 ],
+		adblock_check: [ "adblock/adblock.uc", "check", 1 ],
+		adblock_cron: [ "adblock/adblock.uc", "cron", 0 ],
+		adblock_stats_tick: [ "adblock/adblock.uc", "stats-tick", 0 ],
+		adblock_boot_sync: [ "adblock/adblock.uc", "boot-sync", 0 ],
+		adblock_watchdog: [ "adblock/adblock.uc", "watchdog", 0 ],
+		adblock_cleanup: [ "adblock/adblock.uc", "cleanup", 0 ],
 		validate_nfqws_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws-strategy-json", 1 ],
 		validate_nfqws2_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws2-strategy-json", 1 ],
 		validate_byedpi_strategy_json: [ "providers/byedpi/validator.uc", "validate-json", 1 ],
