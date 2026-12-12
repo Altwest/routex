@@ -42,6 +42,13 @@ jobs:
             echo "::error::Version must match x.y.z (got: '$VERSION')"
             exit 1
           fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            readme_vers="$(sed -n 's/^VER="\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' README.md | sort -u)"
+            if [ "$readme_vers" != "$VERSION" ]; then
+              echo "::error::README.md pinned VER=\"...\" ($readme_vers) does not match release tag $VERSION"
+              exit 1
+            fi
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install build dependencies

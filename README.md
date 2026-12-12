@@ -47,6 +47,18 @@
 | **Транспорт XHTTP и Tailscale** | Только в отдельной сборке `sing-box-extended` | **Доступны из коробки** |
 | **DNS-схема** | Зависит от ветки пакета (`1.12` / `1.13` / `1.14`) | **Современная схема 1.14+** (`disable_cache`, без устаревшего `independent_cache`) |
 
+<details>
+<summary>Методика замеров CPU, RAM и времени запуска (ARM и x86/64)</summary>
+
+- **Профили:** `x86/64` (OpenWrt 24.10.6 / 25.12.3, 2 vCPU, 512 MiB RAM) и типовой ARM-роутер (`aarch64` / `armv7`, 128–256 MiB RAM, без активного swap).
+- **Фиксированная нагрузка:** 100 правил маршрутизации (домены + подсети, без крупных `.srs` rule-set) и 10 одновременных TCP/UDP-соединений через `sing-box` / `tachyon-core` в режиме `tproxy`/`tun` с включённым Clash API.
+- **Метрики:**
+  - **RAM (`VmRSS`):** снимается через `/proc/$(pidof <core>)/status` спустя 30 с после прогрева и под нагрузкой 10 соединений.
+  - **CPU:** среднее % CPU за 60 с нагрузки по `/proc/<pid>/stat` (или `top -b -n 6 -d 10`).
+  - **Время запуска и проверки:** `time <core> check -c /etc/sing-box/config.json` (холодный старт после сброса кэша) и время до готовности Clash API (`127.0.0.1:9090/version`) после `/etc/init.d/routex restart`.
+
+</details>
+
 ### Миграция между ядрами без потери настроек
 
 - В разделе **Компоненты** можно **удалить текущее ядро** (освободив память на флеше), а затем установить другое (`Tachyon Core ↔ sing-box`), либо переключаться **в один клик** между ними.
@@ -83,7 +95,7 @@
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.10"
+VER="3.2.11"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -93,7 +105,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.10"
+VER="3.2.11"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
