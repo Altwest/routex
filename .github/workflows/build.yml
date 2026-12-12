@@ -108,7 +108,7 @@ jobs:
           name: routex-release-${{ github.ref_name }}
           path: release
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber -- release/*
-          else
-            gh release create "$TAG" --title "RouteX $TAG" --generate-notes -- release/*
+            echo "Error: Release $TAG already exists. Refusing to overwrite." >&2
+            exit 1
           fi
+          gh release create "$TAG" --title "RouteX $TAG" --generate-notes -- release/*
