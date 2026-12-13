@@ -69,6 +69,7 @@ jobs:
         env:
           ROUTEX_SIGNING_SECRET_KEY_CONTENT: ${{ secrets.ROUTEX_SIGNING_SECRET_KEY }}
           ROUTEX_SIGNING_PUBKEY_CONTENT: ${{ vars.ROUTEX_SIGNING_PUBKEY }}
+          ROUTEX_SIGNING_VERIFY_PUBKEY_CONTENT: ${{ vars.ROUTEX_SIGNING_VERIFY_PUBKEY }}
           ROUTEX_EMBED_PUBKEY_IN_PACKAGE: ${{ vars.ROUTEX_EMBED_PUBKEY_IN_PACKAGE }}
         run: |
           set -euo pipefail
@@ -79,12 +80,18 @@ jobs:
             chmod 0644 "$KEY_TMP_DIR/release-signing.pub"
             export ROUTEX_SIGNING_PUBKEY="$KEY_TMP_DIR/release-signing.pub"
           fi
+          if [ -n "${ROUTEX_SIGNING_VERIFY_PUBKEY_CONTENT:-}" ]; then
+            printf '%s\n' "$ROUTEX_SIGNING_VERIFY_PUBKEY_CONTENT" > "$KEY_TMP_DIR/release-signing-verify.pub"
+            chmod 0644 "$KEY_TMP_DIR/release-signing-verify.pub"
+            export ROUTEX_SIGNING_VERIFY_PUBKEY="$KEY_TMP_DIR/release-signing-verify.pub"
+          fi
           if [ -n "${ROUTEX_SIGNING_SECRET_KEY_CONTENT:-}" ]; then
             printf '%s\n' "$ROUTEX_SIGNING_SECRET_KEY_CONTENT" > "$KEY_TMP_DIR/release-signing.sec"
             chmod 0600 "$KEY_TMP_DIR/release-signing.sec"
             export ROUTEX_SIGNING_SECRET_KEY="$KEY_TMP_DIR/release-signing.sec"
           fi
           ./build.sh "${{ steps.meta.outputs.version }}" "$PWD/release"
+          (cd "$PWD/release" && sha256sum -c SHA256SUMS)
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

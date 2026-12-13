@@ -134,3 +134,207 @@ print("[PASS] Cached subscription module & fallback payload verified\n");
 EOF
 
 TEST_SUB_DIR="$TMP_SUB" ucode -L "$LIB_DIR" "$TMP_SUB/check_cache.uc"
+
+echo "[*] Checking LuCI action.uc manifest signature & SHA256 verification under real ucode..."
+if command -v usign >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1; then
+	LUCI_SIG_DIR="$TMP_SUB/luci-sig"
+	mkdir -p \
+		"$LUCI_SIG_DIR/bin" \
+		"$LUCI_SIG_DIR/tmp" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.6" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.8"
+
+	cat >"$LUCI_SIG_DIR/bin/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	-m | --connect-timeout | --max-time | --retry | --retry-delay | -H | -A | -w) shift 2 ;;
+	-*) shift ;;
+	*) url="$1"; shift ;;
+	esac
+done
+src="${url#mock://}"
+if [ -f "$src" ]; then
+	cp "$src" "$out"
+	exit 0
+fi
+exit 22
+EOF
+	chmod 0755 "$LUCI_SIG_DIR/bin/curl"
+
+	if command -v usign >/dev/null 2>&1; then
+		usign -G -s "$LUCI_SIG_DIR/k1.sec" -p "$LUCI_SIG_DIR/k1.pub" >/dev/null 2>&1
+		usign -G -s "$LUCI_SIG_DIR/k2.sec" -p "$LUCI_SIG_DIR/k2.pub" >/dev/null 2>&1
+		luci_sign() { usign -S -m "$2" -s "$1" -x "$3"; }
+	else
+		openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$LUCI_SIG_DIR/k1.sec" >/dev/null 2>&1
+		openssl pkey -in "$LUCI_SIG_DIR/k1.sec" -pubout -out "$LUCI_SIG_DIR/k1.pub" >/dev/null 2>&1
+		openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$LUCI_SIG_DIR/k2.sec" >/dev/null 2>&1
+		openssl pkey -in "$LUCI_SIG_DIR/k2.sec" -pubout -out "$LUCI_SIG_DIR/k2.pub" >/dev/null 2>&1
+		luci_sign() { openssl dgst -sha256 -sign "$1" -out "$3" "$2"; }
+	fi
+
+	for v in 3.2.6 3.2.7 3.2.8; do
+		printf 'routex-%s-pkg\n' "$v" >"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/$v/routex_${v}.ipk"
+		(
+			cd "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/$v"
+			sha256sum "routex_${v}.ipk" >SHA256SUMS
+		)
+	done
+	luci_sign "$LUCI_SIG_DIR/k1.sec" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.6/SHA256SUMS" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.6/SHA256SUMS.sig"
+	luci_sign "$LUCI_SIG_DIR/k1.sec" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	luci_sign "$LUCI_SIG_DIR/k2.sec" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.8/SHA256SUMS" \
+		"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.8/SHA256SUMS.sig"
+
+	# Build a testable action.uc copy without the CLI dispatch tail
+	awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$LUCI_SIG_DIR/action_harness.uc"
+	cat >>"$LUCI_SIG_DIR/action_harness.uc" <<'EOF'
+tmp_dir = getenv("TEST_TMP_DIR");
+let ver = ARGV[0] || "";
+let pkg = ARGV[1] || "";
+let allow_prev = ARGV[2] == "rollback";
+let ok = verify_routex_sha256sums(ver, [ pkg ], allow_prev);
+exit(ok ? 0 : 1);
+EOF
+
+	run_luci_verify() {
+		PATH="$LUCI_SIG_DIR/bin:$PATH" \
+		ROUTEX_LIB="$LIB_DIR" \
+		ROUTEX_DOWNLOAD_URL="mock://$LUCI_SIG_DIR/mirror" \
+		TEST_TMP_DIR="$LUCI_SIG_DIR/tmp" \
+			ucode -L "$LIB_DIR" "$LUCI_SIG_DIR/action_harness.uc" "$1" "$2" "${3:-target}" >/dev/null 2>&1
+	}
+
+	# 1. Valid signature + two different versions in the same tmp_dir
+	ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"
+	ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.6" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.6/routex_3.2.6.ipk"
+	if [ -n "$(find "$LUCI_SIG_DIR/tmp" -name 'SHA256SUMS*' 2>/dev/null)" ]; then
+		echo "[FAIL] LuCI verify_routex_sha256sums left temporary SHA256SUMS files behind" >&2
+		exit 1
+	fi
+	echo "[PASS] LuCI action.uc verified valid signatures for two versions in same tmp_dir"
+
+	# 2. Foreign-key signature rejected
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k2.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted foreign-key signature" >&2
+		exit 1
+	fi
+	echo "[PASS] LuCI action.uc rejected foreign-key signature"
+
+	# 3. Missing pubkey & empty pubkey rejected
+	if ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/missing.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted missing pubkey with ROUTEX_REQUIRE_SIGNATURE=1" >&2
+		exit 1
+	fi
+	: >"$LUCI_SIG_DIR/empty.pub"
+	if ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$LUCI_SIG_DIR/empty.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted empty 0-byte pubkey" >&2
+		exit 1
+	fi
+	echo "[PASS] LuCI action.uc rejected missing and empty public keys"
+
+	# 4. Empty 0-byte SHA256SUMS.sig rejected
+	cp "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" "$LUCI_SIG_DIR/3.2.7.sig.bak"
+	: >"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted empty 0-byte SHA256SUMS.sig" >&2
+		exit 1
+	fi
+	mv "$LUCI_SIG_DIR/3.2.7.sig.bak" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	echo "[PASS] LuCI action.uc rejected empty 0-byte SHA256SUMS.sig"
+
+	# 5. Tampered manifest rejected
+	cp "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS" "$LUCI_SIG_DIR/3.2.7.sums.bak"
+	printf '0000000000000000000000000000000000000000000000000000000000000000  forged.ipk\n' \
+		>>"$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted tampered SHA256SUMS" >&2
+		exit 1
+	fi
+	mv "$LUCI_SIG_DIR/3.2.7.sums.bak" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	echo "[PASS] LuCI action.uc rejected tampered SHA256SUMS manifest"
+
+	# 6. Tampered package after valid signature rejected
+	printf 'tampered-pkg\n' >"$LUCI_SIG_DIR/tampered_routex_3.2.7.ipk"
+	cp "$LUCI_SIG_DIR/tampered_routex_3.2.7.ipk" "$LUCI_SIG_DIR/routex_3.2.7.ipk"
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/routex_3.2.7.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted tampered package with valid signature" >&2
+		exit 1
+	fi
+	echo "[PASS] LuCI action.uc rejected tampered package after valid signature"
+
+	# 7. Key rotation K1 -> K2 (3.2.8 signed by K2 accepted under K2, rejected under K1;
+	#    rollback to 3.2.7 signed by K1 accepted ONLY in rollback mode via prev.pub, rejected as target)
+	ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k2.pub" \
+		run_luci_verify "3.2.8" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.8/routex_3.2.8.ipk"
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.8" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.8/routex_3.2.8.ipk"; then
+		echo "[FAIL] LuCI action.uc accepted K2-signed release under K1" >&2
+		exit 1
+	fi
+	if ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k2.pub" ROUTEX_PREV_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk" "target"; then
+		echo "[FAIL] LuCI action.uc accepted old-K1 target release via prev.pub" >&2
+		exit 1
+	fi
+	ROUTEX_DEFAULT_PUBKEY_PATH="$LUCI_SIG_DIR/k2.pub" ROUTEX_PREV_PUBKEY_PATH="$LUCI_SIG_DIR/k1.pub" \
+		run_luci_verify "3.2.7" "$LUCI_SIG_DIR/mirror/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk" "rollback"
+	echo "[PASS] LuCI action.uc key rotation K1 -> K2 & rollback prev.pub verified"
+fi
+
+echo "[*] Checking LuCI action.uc package DB merge functions under real ucode..."
+DB_TEST_DIR="$TMP_SUB/luci-db-merge"
+mkdir -p "$DB_TEST_DIR"
+awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$DB_TEST_DIR/action_db_harness.uc"
+cat >>"$DB_TEST_DIR/action_db_harness.uc" <<'EOF'
+let d = getenv("TEST_DB_DIR");
+
+// 1. opkg merge preserves unrelated package and restores target
+write_file(d + "/opkg.bak", "Package: ca-bundle\nVersion: 1.0\n\nPackage: tachyon-core\nVersion: 0.7.4\n\n");
+write_file(d + "/opkg.cur", "Package: ca-bundle\nVersion: 1.0\n\nPackage: extra-tool\nVersion: 1.4.2\n\n");
+let p1 = core_db_prepare_stanzas_merge(d + "/opkg.cur", d + "/opkg.bak", [ "tachyon-core" ], false, "all");
+if (!p1 || !p1.changed || index(p1.content, "Package: tachyon-core") < 0 || index(p1.content, "Package: extra-tool") < 0) {
+	warn("opkg core_db_prepare_stanzas_merge failed\n");
+	exit(1);
+}
+
+// 2. apk installed + world merge preserves unrelated package and restores target
+write_file(d + "/apk.inst.bak", "P:ca-bundle\nV:1.0\n\nP:sing-box-tiny\nV:1.12.22\n\n");
+write_file(d + "/apk.inst.cur", "P:ca-bundle\nV:1.0\n\nP:extra-tool\nV:1.4.2\n\n");
+write_file(d + "/apk.world.bak", "ca-bundle\nsing-box-tiny\n");
+write_file(d + "/apk.world.cur", "ca-bundle\nextra-tool\n");
+let p2_all = core_db_prepare_stanzas_merge(d + "/apk.inst.cur", d + "/apk.inst.bak", [ "sing-box", "sing-box-tiny" ], true, "all");
+if (p2_all != null) {
+	warn("apk strict 'all' mode should reject missing sing-box\n");
+	exit(1);
+}
+let p2_any = core_db_prepare_stanzas_merge(d + "/apk.inst.cur", d + "/apk.inst.bak", [ "sing-box", "sing-box-tiny" ], true, "any");
+if (!p2_any || !p2_any.changed || index(p2_any.content, "P:sing-box-tiny") < 0 || index(p2_any.content, "P:extra-tool") < 0) {
+	warn("apk 'any' mode failed to merge sing-box-tiny while preserving extra-tool\n");
+	exit(1);
+}
+let pw = core_db_prepare_apk_world_merge(d + "/apk.world.cur", d + "/apk.world.bak", [ "sing-box", "sing-box-tiny" ]);
+if (!pw || !pw.changed || index(pw.content, "sing-box-tiny") < 0 || index(pw.content, "extra-tool") < 0) {
+	warn("apk core_db_prepare_apk_world_merge failed\n");
+	exit(1);
+}
+print("[PASS] LuCI action.uc opkg/apk DB merge (all vs any & unrelated pkg preservation) verified\n");
+EOF
+TEST_DB_DIR="$DB_TEST_DIR" ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$DB_TEST_DIR/action_db_harness.uc"

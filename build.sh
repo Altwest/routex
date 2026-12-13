@@ -210,11 +210,7 @@ build_backend_root() {
   install -m 0644 "$ROOT_DIR/routex/files/usr/share/routex/gaming-presets.json" "$output_root/usr/share/routex/gaming-presets.json"
 
   local pubkey_src=""
-  if [[ -n "${ROUTEX_SIGNING_PUBKEY:-}" && -f "${ROUTEX_SIGNING_PUBKEY}" ]]; then
-    pubkey_src="${ROUTEX_SIGNING_PUBKEY}"
-  elif [[ -f "$ROOT_DIR/routex/files/etc/routex/release-signing.pub" ]]; then
-    pubkey_src="$ROOT_DIR/routex/files/etc/routex/release-signing.pub"
-  fi
+  pubkey_src="$(resolve_release_pubkey "$BUILD_DIR/derived-signing.pub")"
   if [[ -n "$pubkey_src" && "${ROUTEX_EMBED_PUBKEY_IN_PACKAGE:-1}" != "0" ]]; then
     make_dir "$output_root/etc/routex"
     install -m 0644 "$pubkey_src" "$output_root/etc/routex/release-signing.pub"
@@ -665,14 +661,53 @@ embed_pubkey_in_installer() {
   ' "$pubkey_path" "$installer_path"
 }
 
+resolve_release_pubkey() {
+  local derived_out="${1:-$BUILD_DIR/derived-signing.pub}"
+  local pubkey_src=""
+  if [[ -n "${ROUTEX_SIGNING_PUBKEY:-}" ]]; then
+    if [[ ! -s "${ROUTEX_SIGNING_PUBKEY}" ]]; then
+      echo "ROUTEX_SIGNING_PUBKEY does not exist or is empty: ${ROUTEX_SIGNING_PUBKEY}" >&2
+      return 1
+    fi
+    pubkey_src="${ROUTEX_SIGNING_PUBKEY}"
+  elif [[ -s "$ROOT_DIR/routex/files/etc/routex/release-signing.pub" ]]; then
+    pubkey_src="$ROOT_DIR/routex/files/etc/routex/release-signing.pub"
+  fi
+
+  if [[ -z "$pubkey_src" && -n "${ROUTEX_SIGNING_SECRET_KEY:-}" ]]; then
+    if [[ ! -s "${ROUTEX_SIGNING_SECRET_KEY}" ]]; then
+      echo "ROUTEX_SIGNING_SECRET_KEY does not exist or is empty: ${ROUTEX_SIGNING_SECRET_KEY}" >&2
+      return 1
+    fi
+    if grep -q 'BEGIN .*PRIVATE KEY' "${ROUTEX_SIGNING_SECRET_KEY}" 2>/dev/null; then
+      if ! command -v openssl >/dev/null 2>&1; then
+        echo "openssl is required to derive PEM public key from ROUTEX_SIGNING_SECRET_KEY" >&2
+        return 1
+      fi
+      mkdir -p "$(dirname "$derived_out")"
+      openssl pkey -in "${ROUTEX_SIGNING_SECRET_KEY}" -pubout -out "$derived_out" >/dev/null 2>&1 || {
+        echo "Failed to derive PEM public key from ROUTEX_SIGNING_SECRET_KEY" >&2
+        return 1
+      }
+      pubkey_src="$derived_out"
+    else
+      echo "usign secret key requires ROUTEX_SIGNING_PUBKEY (or routex/files/etc/routex/release-signing.pub)" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$pubkey_src" && "${ROUTEX_EMBED_PUBKEY_IN_PACKAGE:-1}" != "0" && -z "${ROUTEX_SIGNING_SECRET_KEY:-}" ]]; then
+    echo "Refusing to embed signing public key without ROUTEX_SIGNING_SECRET_KEY (release would lack SHA256SUMS.sig)" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$pubkey_src"
+}
+
 write_release_files() {
   local output_dir="$1" ipk_sdk_dir="${2:-}" apk_sdk_dir="${3:-}"
   local pubkey_src=""
-  if [[ -n "${ROUTEX_SIGNING_PUBKEY:-}" && -f "${ROUTEX_SIGNING_PUBKEY}" ]]; then
-    pubkey_src="${ROUTEX_SIGNING_PUBKEY}"
-  elif [[ -f "$ROOT_DIR/routex/files/etc/routex/release-signing.pub" ]]; then
-    pubkey_src="$ROOT_DIR/routex/files/etc/routex/release-signing.pub"
-  fi
+  pubkey_src="$(resolve_release_pubkey "$BUILD_DIR/derived-signing.pub")"
 
   install -m 0644 "$ROOT_DIR/install.sh" "$output_dir/install.sh"
   if [[ -n "$pubkey_src" ]]; then
@@ -701,16 +736,14 @@ EOF
   )
 
   if [[ -n "${ROUTEX_SIGNING_SECRET_KEY:-}" ]]; then
-    if [[ ! -f "${ROUTEX_SIGNING_SECRET_KEY}" ]]; then
-      echo "ROUTEX_SIGNING_SECRET_KEY does not exist: ${ROUTEX_SIGNING_SECRET_KEY}" >&2
+    if [[ ! -s "${ROUTEX_SIGNING_SECRET_KEY}" ]]; then
+      echo "ROUTEX_SIGNING_SECRET_KEY does not exist or is empty: ${ROUTEX_SIGNING_SECRET_KEY}" >&2
       exit 1
     fi
-    local usign_bin=""
+    local usign_bin="" verify_pubkey="${ROUTEX_SIGNING_VERIFY_PUBKEY:-$pubkey_src}"
     if grep -q 'BEGIN .*PRIVATE KEY' "${ROUTEX_SIGNING_SECRET_KEY}" 2>/dev/null; then
       openssl dgst -sha256 -sign "${ROUTEX_SIGNING_SECRET_KEY}" -out "$output_dir/SHA256SUMS.sig" "$output_dir/SHA256SUMS"
-      if [[ -n "$pubkey_src" ]]; then
-        openssl dgst -sha256 -verify "$pubkey_src" -signature "$output_dir/SHA256SUMS.sig" "$output_dir/SHA256SUMS" >/dev/null
-      fi
+      openssl dgst -sha256 -verify "$verify_pubkey" -signature "$output_dir/SHA256SUMS.sig" "$output_dir/SHA256SUMS" >/dev/null
     else
       usign_bin="$(resolve_host_usign "$ipk_sdk_dir" "$apk_sdk_dir" || true)"
       if [[ -z "$usign_bin" ]]; then
@@ -718,9 +751,7 @@ EOF
         exit 1
       fi
       "$usign_bin" -S -m "$output_dir/SHA256SUMS" -s "${ROUTEX_SIGNING_SECRET_KEY}" -x "$output_dir/SHA256SUMS.sig"
-      if [[ -n "$pubkey_src" ]]; then
-        "$usign_bin" -V -m "$output_dir/SHA256SUMS" -x "$output_dir/SHA256SUMS.sig" -p "$pubkey_src" >/dev/null
-      fi
+      "$usign_bin" -V -m "$output_dir/SHA256SUMS" -x "$output_dir/SHA256SUMS.sig" -p "$verify_pubkey" >/dev/null
     fi
     chmod 0644 "$output_dir/SHA256SUMS.sig"
   fi

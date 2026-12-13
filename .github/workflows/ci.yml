@@ -48,7 +48,7 @@ jobs:
 
       - name: Test installer & ACL policies
         run: |
-          dash tests/test_install.sh
+          ROUTEX_TEST_SCOPE=all dash tests/test_install.sh
           dash tests/test_acl.sh
 
       - name: Check branding consistency
@@ -59,13 +59,21 @@ jobs:
           fi
 
   openwrt-runtime-smoke:
-    name: OpenWrt runtime smoke (ucode & busybox ash)
+    name: OpenWrt ${{ matrix.openwrt }} runtime smoke (ucode & busybox ash)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openwrt: "24.10"
+            image: "openwrt/rootfs:x86_64-openwrt-24.10@sha256:09c5ae5821feec7eb2d1200910afad388725b7a920e5e428e788fff3d4537d26"
+          - openwrt: "25.12"
+            image: "openwrt/rootfs:x86_64-openwrt-25.12@sha256:4371214a00430820c03d0274a074e6d63fe4575d7624d71c090d00673260d2b5"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run OpenWrt ucode & subscription cache smoke tests
+      - name: Run OpenWrt ucode, Adblock & installer tests (${{ matrix.openwrt }})
         run: |
-          docker run --rm -v "$PWD:/work" -w /work openwrt/rootfs:x86_64-openwrt-24.10 \
+          docker run --rm -e ROUTEX_TEST_SCOPE=openwrt -v "$PWD:/work" -w /work "${{ matrix.image }}" \
             sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_adblock.sh && sh tests/test_install.sh'

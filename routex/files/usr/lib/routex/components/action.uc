@@ -2232,39 +2232,251 @@ function restore_sing_box_after_failed_package_install(target_package, previous_
 	return restore_status;
 }
 
+function core_db_stanza_pkg(stanza, apk_mode) {
+	for (let line in split(as_string(stanza), "\n")) {
+		if (apk_mode && substr(line, 0, 2) == "P:")
+			return substr(line, 2);
+		if (!apk_mode && substr(line, 0, 9) == "Package: ")
+			return substr(line, 9);
+	}
+	return "";
+}
+
+function core_db_prepare_stanzas_merge(cur_path, bak_path, target_packages, apk_mode, match_mode) {
+	if (!file_nonempty(bak_path))
+		return null;
+	let bak_raw = read_file(bak_path);
+	if (bak_raw == "")
+		return null;
+	let targets = {};
+	let need_count = 0;
+	for (let pkg in target_packages) {
+		let p = as_string(pkg);
+		if (p != "" && !targets[p]) {
+			targets[p] = true;
+			need_count++;
+		}
+	}
+	let bak_records = {};
+	let found_count = 0;
+	for (let rec in split(bak_raw, "\n\n")) {
+		let trimmed = trim(rec);
+		if (trimmed == "")
+			continue;
+		let name = core_db_stanza_pkg(trimmed, apk_mode);
+		if (name != "" && targets[name]) {
+			if (!bak_records[name])
+				found_count++;
+			bak_records[name] = trimmed;
+		}
+	}
+	if (match_mode == "any") {
+		if (found_count == 0)
+			return null;
+	} else {
+		if (need_count == 0 || found_count < need_count)
+			return null;
+	}
+	let cur_raw = file_exists(cur_path) ? read_file(cur_path) : "";
+	let out_records = [];
+	for (let rec in split(cur_raw, "\n\n")) {
+		let trimmed = trim(rec);
+		if (trimmed == "")
+			continue;
+		let name = core_db_stanza_pkg(trimmed, apk_mode);
+		if (name != "" && targets[name])
+			continue;
+		push(out_records, trimmed);
+	}
+	let printed = {};
+	for (let pkg in target_packages) {
+		let p = as_string(pkg);
+		if (p != "" && bak_records[p] && !printed[p]) {
+			push(out_records, bak_records[p]);
+			printed[p] = true;
+		}
+	}
+	let merged = join("\n\n", out_records) + "\n\n";
+	return {
+		changed: cur_raw != merged,
+		content: merged,
+		cur_raw: cur_raw
+	};
+}
+
+function core_db_merge_stanzas(cur_path, bak_path, target_packages, apk_mode, match_mode) {
+	let prep = core_db_prepare_stanzas_merge(cur_path, bak_path, target_packages, apk_mode, match_mode || "all");
+	if (!prep)
+		return false;
+	if (!prep.changed)
+		return true;
+	let tmp_path = cur_path + ".routex-restore." + owner_pid();
+	if (!write_file(tmp_path, prep.content)) {
+		remove_file(tmp_path);
+		return false;
+	}
+	if (!command_success_from_args([ "mv", "-f", tmp_path, cur_path ])) {
+		remove_file(tmp_path);
+		return false;
+	}
+	return true;
+}
+
+function core_db_prepare_apk_world_merge(cur_path, bak_path, target_packages) {
+	if (!file_nonempty(bak_path))
+		return null;
+	let bak_raw = read_file(bak_path);
+	let targets = {};
+	for (let pkg in target_packages) {
+		if (as_string(pkg) != "")
+			targets[pkg] = true;
+	}
+	let bak_lines = {};
+	for (let line in split(bak_raw, "\n")) {
+		let trimmed = trim(line);
+		if (trimmed == "")
+			continue;
+		let name = replace(trimmed, /[=<>~].*$/, "");
+		if (targets[name])
+			bak_lines[name] = trimmed;
+	}
+	let cur_raw = file_exists(cur_path) ? read_file(cur_path) : "";
+	let out_lines = [];
+	for (let line in split(cur_raw, "\n")) {
+		let trimmed = trim(line);
+		if (trimmed == "")
+			continue;
+		let name = replace(trimmed, /[=<>~].*$/, "");
+		if (targets[name])
+			continue;
+		push(out_lines, trimmed);
+	}
+	let printed = {};
+	for (let pkg in target_packages) {
+		let p = as_string(pkg);
+		if (p != "" && bak_lines[p] && !printed[p]) {
+			push(out_lines, bak_lines[p]);
+			printed[p] = true;
+		}
+	}
+	let merged = length(out_lines) > 0 ? join("\n", out_lines) + "\n" : "";
+	return {
+		changed: cur_raw != merged,
+		content: merged
+	};
+}
+
+function core_db_merge_apk_world(cur_path, bak_path, target_packages) {
+	let prep = core_db_prepare_apk_world_merge(cur_path, bak_path, target_packages);
+	if (!prep)
+		return false;
+	if (!prep.changed)
+		return true;
+	let tmp_path = cur_path + ".routex-restore." + owner_pid();
+	if (!write_file(tmp_path, prep.content)) {
+		remove_file(tmp_path);
+		return false;
+	}
+	if (!command_success_from_args([ "mv", "-f", tmp_path, cur_path ])) {
+		remove_file(tmp_path);
+		return false;
+	}
+	return true;
+}
+
 function backup_core_pkg_db(dir) {
 	if (as_string(dir) == "")
 		return false;
 	ensure_dir(dir);
 	if (is_apk()) {
-		if (file_exists("/lib/apk/db/installed"))
-			command_success_from_args([ "cp", "-f", "/lib/apk/db/installed", dir + "/apk.installed.bak" ]);
-		if (file_exists("/etc/apk/world"))
-			command_success_from_args([ "cp", "-f", "/etc/apk/world", dir + "/apk.world.bak" ]);
+		if (file_exists("/lib/apk/db/installed")) {
+			if (!command_success_from_args([ "cp", "-f", "/lib/apk/db/installed", dir + "/apk.installed.bak" ]) ||
+				(file_nonempty("/lib/apk/db/installed") && !file_nonempty(dir + "/apk.installed.bak")))
+				return false;
+		}
+		if (file_exists("/etc/apk/world")) {
+			if (!command_success_from_args([ "cp", "-f", "/etc/apk/world", dir + "/apk.world.bak" ]) ||
+				(file_nonempty("/etc/apk/world") && !file_nonempty(dir + "/apk.world.bak")))
+				return false;
+		}
 		return true;
 	}
-	if (file_exists("/usr/lib/opkg/status"))
-		command_success_from_args([ "cp", "-f", "/usr/lib/opkg/status", dir + "/opkg.status.bak" ]);
+	if (file_exists("/usr/lib/opkg/status")) {
+		if (!command_success_from_args([ "cp", "-f", "/usr/lib/opkg/status", dir + "/opkg.status.bak" ]) ||
+			(file_nonempty("/usr/lib/opkg/status") && !file_nonempty(dir + "/opkg.status.bak")))
+			return false;
+	}
 	ensure_dir(dir + "/opkg-info");
 	command_success("cp -a /usr/lib/opkg/info/sing-box* /usr/lib/opkg/info/tachyon-core* " + shell_quote(dir + "/opkg-info/") + " 2>/dev/null || true");
 	return true;
 }
 
-function restore_core_pkg_db(dir) {
+function restore_core_pkg_db(dir, target_packages, match_mode) {
 	if (as_string(dir) == "" || !file_exists(dir))
 		return false;
+	let explicit = type(target_packages) == "array" && length(target_packages) > 0;
+	let pkgs = explicit ? target_packages : [ "sing-box", "sing-box-tiny", "sing-box-extended", "tachyon-core" ];
+	let mode = as_string(match_mode) != "" ? match_mode : (explicit ? "all" : "any");
 	if (is_apk()) {
-		if (file_exists(dir + "/apk.installed.bak"))
-			command_success_from_args([ "cp", "-f", dir + "/apk.installed.bak", "/lib/apk/db/installed" ]);
-		if (file_exists(dir + "/apk.world.bak"))
-			command_success_from_args([ "cp", "-f", dir + "/apk.world.bak", "/etc/apk/world" ]);
+		let inst_path = "/lib/apk/db/installed";
+		let world_path = "/etc/apk/world";
+		let inst_prep = core_db_prepare_stanzas_merge(inst_path, dir + "/apk.installed.bak", pkgs, true, mode);
+		if (!inst_prep)
+			return false;
+		let has_world = file_exists(dir + "/apk.world.bak") || file_exists(world_path);
+		let world_prep = null;
+		if (has_world) {
+			world_prep = core_db_prepare_apk_world_merge(world_path, dir + "/apk.world.bak", pkgs);
+			if (!world_prep)
+				return false;
+		}
+		if (!inst_prep.changed && (!world_prep || !world_prep.changed))
+			return true;
+		let inst_tmp = inst_path + ".routex-restore." + owner_pid();
+		let inst_prev = inst_path + ".routex-prev." + owner_pid();
+		let world_tmp = world_path + ".routex-restore." + owner_pid();
+		let saved_prev = false;
+		if (inst_prep.changed && !write_file(inst_tmp, inst_prep.content)) {
+			remove_file(inst_tmp);
+			return false;
+		}
+		if (world_prep && world_prep.changed && !write_file(world_tmp, world_prep.content)) {
+			remove_file(inst_tmp);
+			remove_file(world_tmp);
+			return false;
+		}
+		if (inst_prep.changed && world_prep && world_prep.changed && file_exists(inst_path)) {
+			if (!command_success_from_args([ "cp", "-f", inst_path, inst_prev ])) {
+				remove_file(inst_tmp);
+				remove_file(world_tmp);
+				remove_file(inst_prev);
+				return false;
+			}
+			saved_prev = true;
+		}
+		if (inst_prep.changed && !command_success_from_args([ "mv", "-f", inst_tmp, inst_path ])) {
+			remove_file(inst_tmp);
+			remove_file(world_tmp);
+			remove_file(inst_prev);
+			return false;
+		}
+		if (world_prep && world_prep.changed && !command_success_from_args([ "mv", "-f", world_tmp, world_path ])) {
+			remove_file(world_tmp);
+			if (inst_prep.changed) {
+				if (saved_prev && file_exists(inst_prev))
+					command_success_from_args([ "mv", "-f", inst_prev, inst_path ]);
+				else
+					remove_file(inst_path);
+			}
+			remove_file(inst_prev);
+			return false;
+		}
+		remove_file(inst_prev);
 		return true;
 	}
 	if (file_exists(dir + "/opkg-info"))
 		command_success("cp -a " + shell_quote(dir + "/opkg-info/.") + " /usr/lib/opkg/info/ 2>/dev/null || true");
-	if (file_exists(dir + "/opkg.status.bak"))
-		return command_success_from_args([ "cp", "-f", dir + "/opkg.status.bak", "/usr/lib/opkg/status" ]);
-	return false;
+	return core_db_merge_stanzas("/usr/lib/opkg/status", dir + "/opkg.status.bak", pkgs, false, mode);
 }
 
 function fail_package_sing_box_install(action, tiny, reason, current_version, latest_version,
@@ -2277,7 +2489,10 @@ function fail_package_sing_box_install(action, tiny, reason, current_version, la
 		restored = as_string(backup_binary) != "" && restore_file_backup("/usr/bin/tachyon-core", backup_binary);
 		if (restored)
 			command_success_from_args([ "chmod", "0755", "/usr/bin/tachyon-core" ]);
-		restore_core_pkg_db(tmp_dir + "/core-db-bak");
+		if (!restore_core_pkg_db(tmp_dir + "/core-db-bak", [ "tachyon-core" ])) {
+			retain_rollback_files = true;
+			restored = false;
+		}
 		restore_sing_box_variant_state(previous_marker, previous_version_state);
 		if (file_exists(tmp_dir + "/core-cfg-bak")) {
 			command_success_from_args([ "cp", "-f", tmp_dir + "/core-cfg-bak", CONFIG_FILE ]);
@@ -2296,8 +2511,13 @@ function fail_package_sing_box_install(action, tiny, reason, current_version, la
 			previous_version_state,
 			cronet_touched
 		);
-		if (restored && !pkg_is_installed(previous_variant == "tiny" ? "sing-box-tiny" : previous_variant == "extended" ? "sing-box-extended" : "sing-box"))
-			restore_core_pkg_db(tmp_dir + "/core-db-bak");
+		let prev_sb_pkg = previous_variant == "tiny" ? "sing-box-tiny" : previous_variant == "extended" ? "sing-box-extended" : "sing-box";
+		if (restored && !pkg_is_installed(prev_sb_pkg)) {
+			if (!restore_core_pkg_db(tmp_dir + "/core-db-bak", [ prev_sb_pkg ])) {
+				retain_rollback_files = true;
+				restored = false;
+			}
+		}
 		restart_routex_after_successful_change();
 	}
 
@@ -3161,7 +3381,8 @@ function resolve_routex_release(target_version) {
 	};
 }
 
-const DEFAULT_SIGNING_PUBKEY = "/etc/routex/release-signing.pub";
+const DEFAULT_SIGNING_PUBKEY = getenv("ROUTEX_DEFAULT_PUBKEY_PATH") || "/etc/routex/release-signing.pub";
+const PREV_SIGNING_PUBKEY = getenv("ROUTEX_PREV_PUBKEY_PATH") || "/etc/routex/release-signing.prev.pub";
 
 function resolve_routex_signing_pubkey() {
 	let pubkey = getenv("ROUTEX_SIGNING_PUBKEY") || "";
@@ -3172,33 +3393,46 @@ function resolve_routex_signing_pubkey() {
 	return "";
 }
 
-function verify_routex_manifest_signature(latest_version, sums_file) {
+function verify_sig_with_pubkey(sums_file, sig_file, pubkey) {
+	if (pubkey == "" || !file_nonempty(pubkey))
+		return false;
+	let key_text = read_file(pubkey);
+	let is_pem = index(key_text, "BEGIN PUBLIC KEY") >= 0;
+	if (is_pem) {
+		if (command_exists("openssl"))
+			return command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+		return false;
+	}
+	if (command_exists("usign"))
+		return command_success_from_args([ "usign", "-V", "-m", sums_file, "-x", sig_file, "-p", pubkey ]);
+	if (command_exists("openssl"))
+		return command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+	return false;
+}
+
+function verify_routex_manifest_signature(latest_version, sums_file, allow_prev_key) {
 	let pubkey = resolve_routex_signing_pubkey();
 	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "auto";
 	if (req_sig == "0" && (getenv("ROUTEX_SIGNING_PUBKEY") || "") == "")
 		return true;
 	if (req_sig != "1" && pubkey == "")
 		return true;
-	if (pubkey == "" || !file_exists(pubkey)) {
-		updates_log("Trusted signing public key is missing; refusing LuCI self-update", "error");
+	if (pubkey == "" || !file_nonempty(pubkey)) {
+		updates_log("Trusted signing public key is missing or empty; refusing LuCI self-update", "error");
 		return false;
 	}
 	let sig_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
 	let sig_file = tmp_dir + "/SHA256SUMS." + latest_version + ".sig";
-	if (!download_with_retry(sig_url, sig_file, "SHA256SUMS.sig") || !file_exists(sig_file)) {
-		updates_log("SHA256SUMS.sig is missing; refusing LuCI self-update", "error");
+	if (!download_with_retry(sig_url, sig_file, "SHA256SUMS.sig") || !file_nonempty(sig_file)) {
+		remove_file(sig_file);
+		updates_log("SHA256SUMS.sig is missing or empty; refusing LuCI self-update", "error");
 		return false;
 	}
-	let ok = false;
-	let key_text = read_file(pubkey);
-	let is_pem = index(key_text, "BEGIN PUBLIC KEY") >= 0;
-	if (is_pem) {
-		if (command_exists("openssl"))
-			ok = command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
-	} else if (command_exists("usign")) {
-		ok = command_success_from_args([ "usign", "-V", "-m", sums_file, "-x", sig_file, "-p", pubkey ]);
-	} else if (command_exists("openssl")) {
-		ok = command_success_from_args([ "openssl", "dgst", "-sha256", "-verify", pubkey, "-signature", sig_file, sums_file ]);
+	let ok = verify_sig_with_pubkey(sums_file, sig_file, pubkey);
+	if (!ok && allow_prev_key && (getenv("ROUTEX_SIGNING_PUBKEY") || "") == "" && file_nonempty(PREV_SIGNING_PUBKEY)) {
+		ok = verify_sig_with_pubkey(sums_file, sig_file, PREV_SIGNING_PUBKEY);
+		if (ok)
+			updates_log("Rollback manifest signature for " + latest_version + " verified using previous rotated signing key");
 	}
 	remove_file(sig_file);
 	if (!ok)
@@ -3206,17 +3440,22 @@ function verify_routex_manifest_signature(latest_version, sums_file) {
 	return ok;
 }
 
-function verify_routex_sha256sums(latest_version, files) {
+function verify_routex_sha256sums(latest_version, files, allow_prev_key) {
 	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1")
 		return true;
 	let hash = require("singbox.provenance").hash_file;
 	let sums_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
-	let sums_file = tmp_dir + "/SHA256SUMS";
-	if (!download_with_retry(sums_url, sums_file, "SHA256SUMS"))
+	let sums_file = tmp_dir + "/SHA256SUMS." + latest_version;
+	if (!download_with_retry(sums_url, sums_file, "SHA256SUMS") || !file_nonempty(sums_file)) {
+		remove_file(sums_file);
 		return false;
-	if (!verify_routex_manifest_signature(latest_version, sums_file))
+	}
+	if (!verify_routex_manifest_signature(latest_version, sums_file, allow_prev_key == true)) {
+		remove_file(sums_file);
 		return false;
+	}
 	let raw = read_file(sums_file);
+	remove_file(sums_file);
 	if (raw == "")
 		return false;
 	let expected_map = {};
@@ -3449,11 +3688,12 @@ function install_routex() {
 		push(rb_files, rb_app);
 		if (rb_i18n != "")
 			push(rb_files, rb_i18n);
-		if (!verify_routex_sha256sums(prev_version, rb_files))
+		if (!verify_routex_sha256sums(prev_version, rb_files, true))
 			action_fail("routex", "install", "SHA256 verification failed for RouteX " + prev_version + " rollback bundle; aborting before modifying system", prev_version, latest_version);
 		write_routex_update_state("prepared", prev_version, latest_version, was_running, backup_config, rb_files);
 	}
 
+	let pre_install_pubkey_raw = file_nonempty(DEFAULT_SIGNING_PUBKEY) ? read_file(DEFAULT_SIGNING_PUBKEY) : "";
 	write_routex_update_state("installing", prev_version, latest_version, was_running, backup_config, rb_files);
 	if (is_apk()) {
 		let files = [ backend_file, app_file ];
@@ -3501,6 +3741,13 @@ function install_routex() {
 				clear_routex_update_state();
 			action_fail("routex", "install", "RouteX self-update failed health check; previous version restored", prev_version, latest_version);
 		}
+	}
+	if (pre_install_pubkey_raw != "" && file_nonempty(DEFAULT_SIGNING_PUBKEY)) {
+		let cur_pubkey_raw = read_file(DEFAULT_SIGNING_PUBKEY);
+		if (cur_pubkey_raw != "" && cur_pubkey_raw != pre_install_pubkey_raw)
+			write_file(PREV_SIGNING_PUBKEY, pre_install_pubkey_raw);
+		else
+			remove_file(PREV_SIGNING_PUBKEY);
 	}
 	clear_routex_update_state();
 	clear_version_caches();
@@ -3774,8 +4021,10 @@ function install_tachyon_core(action) {
 			restore_file_backup("/usr/bin/tachyon-core", backup_binary);
 		if (had_sing_box) {
 			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
-			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended"))
-				restore_core_pkg_db(tmp_dir + "/core-db-bak");
+			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended")) {
+				if (!restore_core_pkg_db(tmp_dir + "/core-db-bak", [ "sing-box", "sing-box-tiny", "sing-box-extended" ], "any"))
+					retain_rollback_files = true;
+			}
 		}
 		else {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);
@@ -3805,8 +4054,10 @@ function install_tachyon_core(action) {
 		if (had_sing_box) {
 			remove_tachyon_core_packages_and_files();
 			restore_sing_box_after_failed_package_install(is_tarball ? "" : "tachyon-core", current_variant, backup_sb, backup_cronet, previous_marker, previous_version_state, cronet_touched);
-			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended"))
-				restore_core_pkg_db(tmp_dir + "/core-db-bak");
+			if (!pkg_is_installed("sing-box") && !pkg_is_installed("sing-box-tiny") && !pkg_is_installed("sing-box-extended")) {
+				if (!restore_core_pkg_db(tmp_dir + "/core-db-bak", [ "sing-box", "sing-box-tiny", "sing-box-extended" ], "any"))
+					retain_rollback_files = true;
+			}
 		}
 		else {
 			restore_sing_box_variant_state(previous_marker, previous_version_state);

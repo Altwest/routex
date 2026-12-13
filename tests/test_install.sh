@@ -13,6 +13,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 INSTALLER="$REPO_ROOT/install.sh"
+ROUTEX_TEST_SCOPE="${ROUTEX_TEST_SCOPE:-all}"
 
 PASS=0
 FAIL=0
@@ -206,12 +207,33 @@ version)
 	;;
 del)
 	echo "apk_del:$2" >>"$SB_EVENTS"
+	if [ "${MOCK_APK_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
+		awk -v p="$2" 'BEGIN{RS=""; ORS="\n\n"} $0 !~ ("(^|\n)P:" p "(\n|$)") { print }' \
+			"$ROUTEX_ROOT/lib/apk/db/installed" >"$ROUTEX_ROOT/lib/apk/db/installed.tmp"
+		mv "$ROUTEX_ROOT/lib/apk/db/installed.tmp" "$ROUTEX_ROOT/lib/apk/db/installed"
+		if [ -f "$ROUTEX_ROOT/etc/apk/world" ]; then
+			awk -v p="$2" '$0 != p { print }' "$ROUTEX_ROOT/etc/apk/world" >"$ROUTEX_ROOT/etc/apk/world.tmp"
+			mv "$ROUTEX_ROOT/etc/apk/world.tmp" "$ROUTEX_ROOT/etc/apk/world"
+		fi
+	fi
 	exit 0
 	;;
 update)
 	exit 0
 	;;
 add)
+	if [ -n "${MOCK_KILL_ON_PKG:-}" ]; then
+		for _arg in "$@"; do
+			case "$_arg" in
+			*"$MOCK_KILL_ON_PKG")
+				if [ -f "$ROUTEX_ROOT/var/lock/routex-install.lock/pid" ]; then
+					kill -9 "$(cat "$ROUTEX_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+				fi
+				exit 137
+				;;
+			esac
+		done
+	fi
 	if [ "${MOCK_PM_FAIL:-0}" = 1 ]; then
 		echo "ERROR: simulated apk failure" >&2
 		exit 1
@@ -1484,6 +1506,963 @@ MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t44_attempt2.log" 2>&1 || rc=$?
 assert_eq "$rc" "0" "t44 retry succeeds once autostart verification passes"
 assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "Update state journal cleaned after confirmed t44 retry"
 assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "Trafira rollback bundle cleaned after confirmed t44 retry"
+
+# ------------------------------------------------------------------------------
+# Helper for stateful Trafira init.d mock used in t45-t51
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox() {
+	local name="$1"
+	setup_sandbox "$name" "opkg"
+	printf 'Package: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+	mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin" "$SB_ROOT/etc/trafira"
+	printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+	printf '#!/bin/sh\necho trafira-3.2.2-%s\n' "$name" >"$SB_ROOT/usr/bin/trafira"
+	chmod 0755 "$SB_ROOT/usr/bin/trafira"
+	printf 'config main trafira_%s_orig\n' "$name" >"$SB_ROOT/etc/config/trafira"
+	printf 'custom-trafira-data-%s\n' "$name" >"$SB_ROOT/etc/trafira/custom.dat"
+	rm -f "$SB_ROOT/etc/config/routex"
+	rm -rf "$SB_ROOT/etc/routex"
+	: >"$SB/trafira.running"
+	: >"$SB/trafira.enabled"
+	cat >"$SB_ROOT/etc/init.d/trafira" <<EOF
+#!/bin/sh
+echo "trafira_init:\$1" >>"$SB_EVENTS"
+case "\$1" in
+status)
+	[ -f "$SB/trafira.running" ] && exit 0
+	exit 1
+	;;
+enabled)
+	[ -f "$SB/trafira.enabled" ] && exit 0
+	exit 1
+	;;
+stop)
+	if [ "\${MOCK_KILL_BEFORE_STOP:-0}" = 1 ]; then
+		if [ -f "$SB_ROOT/var/lock/routex-install.lock/pid" ]; then
+			kill -9 "\$(cat "$SB_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+		fi
+		exit 137
+	fi
+	if [ "\${MOCK_TRAFIRA_STOP_FAIL:-0}" = 1 ]; then
+		exit 1
+	fi
+	rm -f "$SB/trafira.running"
+	if [ "\${MOCK_KILL_AFTER_STOP:-0}" = 1 ]; then
+		if [ -f "$SB_ROOT/var/lock/routex-install.lock/pid" ]; then
+			kill -9 "\$(cat "$SB_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+		fi
+		exit 137
+	fi
+	exit 0
+	;;
+disable)
+	if [ "\${MOCK_TRAFIRA_DISABLE_FAIL:-0}" = 1 ]; then
+		exit 1
+	fi
+	rm -f "$SB/trafira.enabled"
+	if [ "\${MOCK_KILL_AFTER_DISABLE:-0}" = 1 ]; then
+		if [ -f "$SB_ROOT/var/lock/routex-install.lock/pid" ]; then
+			kill -9 "\$(cat "$SB_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+		fi
+		exit 137
+	fi
+	if [ "\${MOCK_TERM_AFTER_DISABLE:-0}" = 1 ]; then
+		if [ -f "$SB_ROOT/var/lock/routex-install.lock/pid" ]; then
+			kill -TERM "\$(cat "$SB_ROOT/var/lock/routex-install.lock/pid")" 2>/dev/null || true
+		fi
+		exit 143
+	fi
+	exit 0
+	;;
+start)
+	: >"$SB/trafira.running"
+	exit 0
+	;;
+enable)
+	: >"$SB/trafira.enabled"
+	exit 0
+	;;
+esac
+exit 0
+EOF
+	chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+}
+
+# ------------------------------------------------------------------------------
+# Test 45: SIGKILL immediately AFTER config copy (before trafira stop/disable)
+#          -> state journal already exists (trafira_migrating), /etc/trafira was
+#          copied, and rerun restores clean pre-migration Trafira state
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t45_kill_after_config_copy"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_BEFORE_STOP=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t45 SIGKILL right after config copy exits non-zero"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "t45 records trafira_migrating BEFORE config copy and stop"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_CREATED_ROUTEX_CFG=1" "t45 records STATE_TRAFIRA_CREATED_ROUTEX_CFG=1 in journal"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_CREATED_ROUTEX_DIR=1" "t45 records STATE_TRAFIRA_CREATED_ROUTEX_DIR=1 when /etc/routex did not exist"
+assert_eq "$([ -f "$SB_ROOT/etc/config/routex" ] && echo exists || echo missing)" "exists" "t45 created /etc/config/routex before SIGKILL"
+assert_file_contains "$SB_ROOT/etc/routex/custom.dat" "custom-trafira-data-t45_kill_after_config_copy" "t45 copied /etc/trafira into /etc/routex before SIGKILL"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t45_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t45 rerun recovers cleanly after config-copy SIGKILL"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "t45 recovery removes migration-created /etc/config/routex"
+assert_eq "$([ -e "$SB_ROOT/etc/config/trafira.routex-backup" ] && echo exists || echo removed)" "removed" "t45 recovery removes trafira.routex-backup"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "trafira_t45_kill_after_config_copy_orig" "t45 recovery preserves /etc/config/trafira"
+assert_eq "$([ -e "$SB_ROOT/etc/routex" ] && echo exists || echo removed)" "removed" "t45 recovery removes migration-created /etc/routex"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t45 recovery keeps Trafira running"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t45 recovery keeps Trafira enabled"
+
+# ------------------------------------------------------------------------------
+# Test 46: SIGKILL immediately AFTER trafira stop (before disable)
+#          -> rerun restores running status and autostart, cleans config & state
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t46_kill_after_stop"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_STOP=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t46 SIGKILL right after trafira stop exits non-zero"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "down" "t46 Trafira is actually stopped at SIGKILL"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t46 Trafira is still enabled at SIGKILL"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "t46 state journal exists before trafira stop"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_WAS_RUNNING=1" "t46 state journal preserves WAS_RUNNING=1"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t46_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t46 rerun recovers cleanly after stop SIGKILL"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t46 recovery restarts stopped Trafira"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t46 recovery preserves Trafira autostart"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "t46 recovery removes /etc/config/routex"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t46 recovery cleans update-state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t46 recovery cleans trafira-rollback"
+
+# ------------------------------------------------------------------------------
+# Test 47: SIGKILL immediately AFTER trafira disable (before pkg_remove)
+#          -> rerun restores BOTH enabled and running states, cleans config & state
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t47_kill_after_disable"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_DISABLE=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t47 SIGKILL right after trafira disable exits non-zero"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "down" "t47 Trafira is stopped at SIGKILL"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "off" "t47 Trafira is disabled at SIGKILL"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "t47 state journal exists before trafira disable"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_TRAFIRA_WAS_ENABLED=1" "t47 state journal preserves WAS_ENABLED=1"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t47_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t47 rerun recovers cleanly after disable SIGKILL"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t47 recovery re-enables disabled Trafira"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t47 recovery restarts stopped Trafira"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "t47 recovery removes /etc/config/routex"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t47 recovery cleans update-state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t47 recovery cleans trafira-rollback"
+
+# ------------------------------------------------------------------------------
+# Test 48: Failure/interruption during write_update_state
+#          (A) initial state write fails -> aborts BEFORE any config/service mutation
+#          (B) partial state.tmp alongside valid state -> rerun recovers cleanly
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t48_state_write_failure"
+cat >"$SB_BIN/mv" <<EOF
+#!/bin/sh
+case "\$*" in
+*"/update-state/state")
+	echo "mv: simulated ENOSPC on state commit" >&2
+	exit 1
+	;;
+esac
+exec "$SYS_BIN/mv" "\$@"
+EOF
+chmod 0755 "$SB_BIN/mv"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t48a failure during initial write_update_state aborts installer"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo untouched)" "untouched" "t48a /etc/config/routex NOT created when state write fails"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:stop" "t48a Trafira NOT stopped when state write fails"
+assert_file_not_contains "$SB_EVENTS" "trafira_init:disable" "t48a Trafira NOT disabled when state write fails"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t48a Trafira package untouched when state write fails"
+assert_eq "$(find "$SB_ROOT/etc/routex/update-state" -name 'state.tmp*' 2>/dev/null | head -n 1)" "" "t48a failed write_update_state cleans up state.tmp"
+rm -f "$SB_BIN/mv"
+
+# Sub-case B: leftover partial state.tmp alongside valid trafira_migrating state
+setup_stateful_trafira_sandbox "t48b_state_tmp_partial"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_DISABLE=1 run_installer >/dev/null 2>&1 || rc=$?
+printf 'STATE_OWNER=cli\nSTATE_PHASE=corrupt_partial' >"$SB_ROOT/etc/routex/update-state/state.tmp.99999"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t48b_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t48b rerun ignores partial state.tmp and recovers from valid state"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t48b recovery restores Trafira autostart"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t48b recovery restores Trafira running state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t48b recovery removes update-state including state.tmp"
+
+# ------------------------------------------------------------------------------
+# Test 49: Error handling when trafira disable fails during prepare_trafira_migration
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t49_disable_failure_rollback"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_TRAFIRA_DISABLE_FAIL=1 run_installer >"$SB/t49.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t49 trafira disable failure exits with code 4"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t49 rollback restarts Trafira after disable failure"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t49 rollback keeps Trafira enabled after disable failure"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "t49 rollback removes /etc/config/routex"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t49 Trafira package not removed on disable failure"
+assert_eq "$([ -e "$SB_ROOT/var/lock/routex-install.lock" ] && echo exists || echo cleaned)" "cleaned" "t49 releases installer lock on disable failure"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t49 cleans update-state after confirmed rollback"
+
+# ------------------------------------------------------------------------------
+# Test 50: SIGTERM during migration releases locks ($LOCK_DIR and op.lock)
+#          while preserving update-state/state & trafira-rollback for recovery
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t50_sigterm_releases_locks_keeps_state"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_TERM_AFTER_DISABLE=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t50 SIGTERM during migration exits non-zero"
+assert_eq "$([ -e "$SB_ROOT/var/lock/routex-install.lock" ] && echo exists || echo cleaned)" "cleaned" "t50 SIGTERM trap removes installer lock"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state/op.lock" ] && echo exists || echo cleaned)" "cleaned" "t50 SIGTERM trap removes update-state/op.lock"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=trafira_migrating" "t50 SIGTERM trap preserves update-state/state"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t50 SIGTERM trap preserves trafira-rollback"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t50_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t50 immediate rerun (without manual lock cleanup) recovers cleanly"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t50 recovery restores Trafira autostart"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t50 recovery restores Trafira running state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t50 recovery cleans update-state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t50 recovery cleans trafira-rollback"
+
+# ------------------------------------------------------------------------------
+# Test 51: Happy-path Trafira -> RouteX migration copies /etc/trafira -> /etc/routex
+#          and leaves no update-state or trafira-rollback after completion
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t51_happy_trafira_migration"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t51.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t51 happy-path Trafira -> RouteX migration succeeds"
+assert_file_contains "$SB_ROOT/etc/config/routex" "trafira_t51_happy_trafira_migration_orig" "t51 copied /etc/config/trafira to /etc/config/routex"
+assert_file_contains "$SB_ROOT/etc/routex/custom.dat" "custom-trafira-data-t51_happy_trafira_migration" "t51 copied /etc/trafira to /etc/routex"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t51 leaves no update-state after successful migration"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t51 leaves no trafira-rollback after successful migration"
+assert_eq "$([ -e "$SB_ROOT/var/lock/routex-install.lock" ] && echo exists || echo cleaned)" "cleaned" "t51 leaves no installer lock after successful migration"
+
+# ------------------------------------------------------------------------------
+# Test 52: opkg rollback merges only target package records and preserves
+#          unrelated packages installed after the DB snapshot was taken
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t52_opkg_preserves_unrelated_pkg"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t52 crash after Trafira removal exits non-zero"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t52 trafira removed before crash"
+# Unrelated package installed AFTER snapshot
+printf 'Package: extra-tool\nVersion: 1.4.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t52_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t52 opkg recovery succeeds"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t52 opkg recovery restores trafira stanza"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.2" "t52 opkg recovery restores trafira version 3.2.2"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: extra-tool" "t52 opkg recovery preserves unrelated extra-tool package"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 1.4.2" "t52 opkg recovery preserves unrelated extra-tool version"
+
+# ------------------------------------------------------------------------------
+# Test 53: apk rollback merges only target package records in installed & world
+#          and preserves unrelated packages installed after the DB snapshot
+# ------------------------------------------------------------------------------
+setup_sandbox "t53_apk_preserves_unrelated_pkg" "apk"
+mkdir -p "$SB_ROOT/etc/apk" "$SB_ROOT/usr/bin"
+printf 'P:trafira\nV:3.2.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'ca-bundle\ntrafira\n' >"$SB_ROOT/etc/apk/world"
+printf '#!/bin/sh\necho trafira-3.2.2-apk\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t53_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_APK_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.apk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t53 apk crash after Trafira removal exits non-zero"
+assert_file_not_contains "$SB_ROOT/lib/apk/db/installed" "P:trafira" "t53 trafira removed from apk installed before crash"
+# Unrelated package installed AFTER snapshot
+printf 'P:extra-tool\nV:1.4.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'extra-tool\n' >>"$SB_ROOT/etc/apk/world"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+: >"$SB_EVENTS"
+rc=0
+MOCK_APK_TRACK_STATUS=1 run_installer >"$SB/t53_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t53 apk recovery succeeds"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:trafira" "t53 apk recovery restores trafira stanza"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "V:3.2.2" "t53 apk recovery restores trafira version 3.2.2"
+assert_file_contains "$SB_ROOT/etc/apk/world" "trafira" "t53 apk recovery restores trafira in world"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:extra-tool" "t53 apk recovery preserves unrelated extra-tool in installed"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "V:1.4.2" "t53 apk recovery preserves unrelated extra-tool version"
+assert_file_contains "$SB_ROOT/etc/apk/world" "extra-tool" "t53 apk recovery preserves unrelated extra-tool in world"
+
+# ------------------------------------------------------------------------------
+# Test 54: opkg corrupt/empty DB backup stops recovery, keeps current DB intact,
+#          and preserves rollback materials
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t54_opkg_corrupt_backup"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+printf 'Package: extra-tool\nVersion: 1.4.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+: >"$SB_ROOT/etc/routex/trafira-rollback/opkg.status.bak"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t54_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t54 empty opkg DB backup stops recovery with exit code 4"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: extra-tool" "t54 current opkg DB is NOT overwritten when backup is empty"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t54 preserves trafira-rollback on DB restore failure"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t54 preserves update-state on DB restore failure"
+
+# ------------------------------------------------------------------------------
+# Test 55: apk corrupt/empty DB backup stops recovery, keeps current DB intact,
+#          and preserves rollback materials
+# ------------------------------------------------------------------------------
+setup_sandbox "t55_apk_corrupt_backup" "apk"
+mkdir -p "$SB_ROOT/etc/apk" "$SB_ROOT/usr/bin"
+printf 'P:trafira\nV:3.2.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'ca-bundle\ntrafira\n' >"$SB_ROOT/etc/apk/world"
+printf '#!/bin/sh\necho trafira-3.2.2-apk\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t55_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_APK_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.apk" run_installer >/dev/null 2>&1 || rc=$?
+printf 'P:extra-tool\nV:1.4.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'extra-tool\n' >>"$SB_ROOT/etc/apk/world"
+: >"$SB_ROOT/etc/routex/trafira-rollback/apk.installed.bak"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_APK_TRACK_STATUS=1 run_installer >"$SB/t55_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t55 empty apk DB backup stops recovery with exit code 4"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:extra-tool" "t55 current apk installed DB is NOT overwritten when backup is empty"
+assert_file_contains "$SB_ROOT/etc/apk/world" "extra-tool" "t55 current apk world is NOT overwritten when backup is empty"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t55 preserves trafira-rollback on apk DB restore failure"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t55 preserves update-state on apk DB restore failure"
+
+# ------------------------------------------------------------------------------
+# Test 56: apk core switch backup/restore restores BOTH installed AND world
+#          while preserving unrelated packages
+# ------------------------------------------------------------------------------
+setup_sandbox "t56_apk_core_switch_world" "apk"
+rm -f "$SB_BIN/sing-box"
+mkdir -p "$SB_ROOT/etc/apk" "$SB_ROOT/usr/bin" "$SB_ROOT/etc/routex"
+printf 'P:routex\nV:3.2.7\n\nP:luci-app-routex\nV:3.2.7\n\nP:tachyon-core\nV:0.7.4\n\nP:extra-tool\nV:1.4.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'ca-bundle\nroutex\ntachyon-core\nextra-tool\n' >"$SB_ROOT/etc/apk/world"
+printf 'tachyon-core\n' >"$SB_ROOT/etc/routex/sing-box-variant"
+printf '0.7.4\n' >"$SB_ROOT/etc/routex/sing-box-version"
+printf 'config main t56_orig\n' >"$SB_ROOT/etc/config/routex"
+printf '#!/bin/sh\necho tachyon-0.7.4-apk\n' >"$SB_ROOT/usr/bin/tachyon-core"
+chmod 0755 "$SB_ROOT/usr/bin/tachyon-core"
+rc=0
+MOCK_APK_TRACK_STATUS=1 MOCK_PM_FAIL=1 run_installer --sing-box >"$SB/t56.log" 2>&1 || rc=$?
+assert_eq "$rc" "3" "t56 failed apk core switch returns exit code 3"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:tachyon-core" "t56 restores tachyon-core in apk installed"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "V:0.7.4" "t56 restores tachyon-core version 0.7.4 in apk installed"
+assert_file_contains "$SB_ROOT/etc/apk/world" "tachyon-core" "t56 restores tachyon-core in apk world"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:extra-tool" "t56 preserves unrelated extra-tool in apk installed"
+assert_file_contains "$SB_ROOT/etc/apk/world" "extra-tool" "t56 preserves unrelated extra-tool in apk world"
+
+# ------------------------------------------------------------------------------
+# Test 57: apk world commit failure AFTER installed commit reverts installed
+#          so installed and world never diverge, and preserves rollback materials
+# ------------------------------------------------------------------------------
+setup_sandbox "t57_apk_world_commit_fail_reverts_installed" "apk"
+mkdir -p "$SB_ROOT/etc/apk" "$SB_ROOT/usr/bin"
+printf 'P:trafira\nV:3.2.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'ca-bundle\ntrafira\n' >"$SB_ROOT/etc/apk/world"
+printf '#!/bin/sh\necho trafira-3.2.2-t57\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t57_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_APK_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.apk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t57 apk crash after Trafira removal exits non-zero"
+printf 'P:extra-tool\nV:1.4.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'extra-tool\n' >>"$SB_ROOT/etc/apk/world"
+cat >"$SB_BIN/mv" <<EOF
+#!/bin/sh
+case "\$*" in
+*"/etc/apk/world")
+	echo "mv: simulated failure committing /etc/apk/world" >&2
+	exit 1
+	;;
+esac
+exec "$SYS_BIN/mv" "\$@"
+EOF
+chmod 0755 "$SB_BIN/mv"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_APK_TRACK_STATUS=1 run_installer >"$SB/t57_recover.log" 2>&1 || rc=$?
+rm -f "$SB_BIN/mv"
+assert_eq "$rc" "4" "t57 apk world commit failure stops recovery with exit code 4"
+assert_file_not_contains "$SB_ROOT/lib/apk/db/installed" "P:trafira" "t57 reverts installed commit so installed and world stay consistent"
+assert_file_not_contains "$SB_ROOT/etc/apk/world" "trafira" "t57 world does not contain trafira after failed commit"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:extra-tool" "t57 preserves unrelated extra-tool in reverted installed"
+assert_file_contains "$SB_ROOT/etc/apk/world" "extra-tool" "t57 preserves unrelated extra-tool in world"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t57 preserves trafira-rollback on world commit failure"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t57 preserves update-state on world commit failure"
+
+# ------------------------------------------------------------------------------
+# Test 58: Explicit multi-package restore_pkg_db_exact FAILS when one of two
+#          explicitly requested packages is missing from backup
+# ------------------------------------------------------------------------------
+setup_sandbox "t58_opkg_partial_missing_target_fails" "opkg"
+printf 'Package: luci-app-trafira\nVersion: 3.2.2\nStatus: install user installed\n\nPackage: trafira\nVersion: 3.2.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/usr/lib/opkg/info" "$SB_ROOT/usr/bin" "$SB_ROOT/usr/share/luci/menu.d"
+printf '/usr/share/luci/menu.d/luci-app-trafira.json\n' >"$SB_ROOT/usr/lib/opkg/info/luci-app-trafira.list"
+printf '{"admin/services/trafira":"t58"}\n' >"$SB_ROOT/usr/share/luci/menu.d/luci-app-trafira.json"
+printf '/usr/bin/trafira\n/etc/init.d/trafira\n/etc/config/trafira\n' >"$SB_ROOT/usr/lib/opkg/info/trafira.list"
+printf '#!/bin/sh\necho trafira-3.2.2-t58\n' >"$SB_ROOT/usr/bin/trafira"
+chmod 0755 "$SB_ROOT/usr/bin/trafira"
+printf 'config main trafira_t58_orig\n' >"$SB_ROOT/etc/config/trafira"
+rm -f "$SB_ROOT/etc/config/routex"
+cat >"$SB_ROOT/etc/init.d/trafira" <<'EOF'
+#!/bin/sh
+echo "trafira_init:$1" >>"$SB_EVENTS"
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/trafira"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_ON_PKG="routex_3.2.7.ipk" run_installer >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "t58 crash after multi-package Trafira removal exits non-zero"
+printf 'Package: extra-tool\nVersion: 1.4.2\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+# Strip only base trafira stanza from opkg.status.bak while keeping luci-app-trafira
+awk 'BEGIN{RS=""; ORS="\n\n"} $0 !~ /Package: trafira(\n|$)/ { print }' \
+	"$SB_ROOT/etc/routex/trafira-rollback/opkg.status.bak" >"$SB_ROOT/etc/routex/trafira-rollback/opkg.status.bak.partial"
+mv "$SB_ROOT/etc/routex/trafira-rollback/opkg.status.bak.partial" "$SB_ROOT/etc/routex/trafira-rollback/opkg.status.bak"
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t58_recover.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t58 missing one of two explicit packages in backup fails recovery with exit code 4"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: luci-app-trafira" "t58 does NOT partially write luci-app-trafira when trafira is missing from backup"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: extra-tool" "t58 preserves unrelated extra-tool on partial backup failure"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t58 preserves trafira-rollback on partial backup failure"
+
+# ------------------------------------------------------------------------------
+# Test 59: Alternatives mode (--any) succeeds when one of several core variants
+#          is present in backup, while default (--all) rejects the same list
+# ------------------------------------------------------------------------------
+setup_sandbox "t59_alternatives_mode_one_found" "opkg"
+t59_lib="$SB/installer_lib.sh"
+sed '$d' "$INSTALLER" >"$t59_lib"
+t59_bak="$SB/bak"
+mkdir -p "$t59_bak" "$SB_ROOT/etc/apk"
+printf 'Package: ca-bundle\nVersion: 1.0\nStatus: install user installed\n\nPackage: sing-box-tiny\nVersion: 1.12.22\nStatus: install user installed\n\n' >"$t59_bak/opkg.status.bak"
+printf 'Package: ca-bundle\nVersion: 1.0\nStatus: install user installed\n\nPackage: extra-tool\nVersion: 1.4.2\nStatus: install user installed\n\n' >"$SB_ROOT/usr/lib/opkg/status"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" sh -c '. "$1"; PM=opkg; restore_pkg_db_exact "$2" sing-box sing-box-tiny sing-box-extended' _ "$t59_lib" "$t59_bak" || rc=$?
+assert_ne "$rc" "0" "t59 default (--all) mode rejects alternatives list when 2 of 3 packages are absent"
+assert_file_not_contains "$SB_ROOT/usr/lib/opkg/status" "Package: sing-box-tiny" "t59 default (--all) leaves opkg status untouched on failure"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" sh -c '. "$1"; PM=opkg; restore_pkg_db_exact --any "$2" sing-box sing-box-tiny sing-box-extended' _ "$t59_lib" "$t59_bak" || rc=$?
+assert_eq "$rc" "0" "t59 alternatives (--any) mode succeeds when one candidate (sing-box-tiny) is in backup"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: sing-box-tiny" "t59 --any restores sing-box-tiny stanza"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: extra-tool" "t59 --any preserves unrelated extra-tool in opkg status"
+
+printf 'P:ca-bundle\nV:1.0\n\nP:sing-box-tiny\nV:1.12.22\n\n' >"$t59_bak/apk.installed.bak"
+printf 'ca-bundle\nsing-box-tiny\n' >"$t59_bak/apk.world.bak"
+printf 'P:ca-bundle\nV:1.0\n\nP:extra-tool\nV:1.4.2\n\n' >"$SB_ROOT/lib/apk/db/installed"
+printf 'ca-bundle\nextra-tool\n' >"$SB_ROOT/etc/apk/world"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" sh -c '. "$1"; PM=apk; restore_pkg_db_exact --any "$2" sing-box sing-box-tiny sing-box-extended' _ "$t59_lib" "$t59_bak" || rc=$?
+assert_eq "$rc" "0" "t59 apk alternatives (--any) mode succeeds when one candidate is in backup"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:sing-box-tiny" "t59 apk --any restores sing-box-tiny in installed"
+assert_file_contains "$SB_ROOT/etc/apk/world" "sing-box-tiny" "t59 apk --any restores sing-box-tiny in world"
+assert_file_contains "$SB_ROOT/lib/apk/db/installed" "P:extra-tool" "t59 apk --any preserves extra-tool in installed"
+assert_file_contains "$SB_ROOT/etc/apk/world" "extra-tool" "t59 apk --any preserves extra-tool in world"
+
+# ------------------------------------------------------------------------------
+# Helpers for signing tests (t60-t65): support both openssl (PEM) and usign
+# ------------------------------------------------------------------------------
+detect_sig_tool() {
+	if command -v openssl >/dev/null 2>&1; then
+		printf 'openssl'
+	elif command -v usign >/dev/null 2>&1; then
+		printf 'usign'
+	else
+		printf ''
+	fi
+}
+
+sig_gen_keypair() {
+	local tool="$1" sec="$2" pub="$3"
+	if [ "$tool" = "openssl" ]; then
+		openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$sec" >/dev/null 2>&1
+		openssl pkey -in "$sec" -pubout -out "$pub" >/dev/null 2>&1
+	else
+		usign -G -s "$sec" -p "$pub" >/dev/null 2>&1
+	fi
+}
+
+sig_sign_file() {
+	local tool="$1" sec="$2" msg="$3" sig="$4"
+	if [ "$tool" = "openssl" ]; then
+		openssl dgst -sha256 -sign "$sec" -out "$sig" "$msg"
+	else
+		usign -S -m "$msg" -s "$sec" -x "$sig"
+	fi
+}
+
+STAGE4_SIG_TOOL=$(detect_sig_tool)
+
+# ------------------------------------------------------------------------------
+# Test 60: Missing / empty public key and empty SHA256SUMS.sig are rejected
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t60_missing_or_empty_key_and_sig" "opkg"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t60a ROUTEX_REQUIRE_SIGNATURE=1 without any public key aborts"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t60a no package installed when key is missing"
+
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/nonexistent.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t60b nonexistent ROUTEX_SIGNING_PUBKEY aborts"
+
+	: >"$SB/empty.pub"
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/empty.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t60c empty 0-byte public key aborts"
+
+	: >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_SIGNING_PUBKEY="$SB/k1.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t60d empty 0-byte SHA256SUMS.sig aborts"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t60d no package installed when sig is empty"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 61: Tampered SHA256SUMS manifest after signing is rejected
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t61_tampered_manifest" "opkg"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	printf '0000000000000000000000000000000000000000000000000000000000000000  forged.ipk\n' \
+		>>"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+	rc=0
+	ROUTEX_SIGNING_PUBKEY="$SB/k1.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t61 tampered SHA256SUMS fails signature verification"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t61 no package installed when manifest is tampered"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 62: Tampered package AFTER valid SHA256SUMS.sig verification is rejected
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t62_tampered_package_valid_sig" "opkg"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	printf 'malicious-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"
+	rc=0
+	ROUTEX_SIGNING_PUBKEY="$SB/k1.pub" run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t62 tampered package fails SHA256 check even with valid SHA256SUMS.sig"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t62 no package installed when package payload is tampered"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 63: First install on clean router with embedded ROUTEX_EMBEDDED_SIGNING_PUBKEY
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t63_first_install_embedded_pubkey" "opkg"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k2.sec" "$SB/k2.pub"
+	rm -f "$SB_ROOT/etc/routex/release-signing.pub"
+	t63_installer="$SB/release-install.sh"
+	awk -v kfile="$SB/k1.pub" '
+		/^ROUTEX_EMBEDDED_SIGNING_PUBKEY=""$/ {
+			printf "ROUTEX_EMBEDDED_SIGNING_PUBKEY='\''"
+			first = 1
+			while ((getline line < kfile) > 0) {
+				if (!first) printf "\n"
+				printf "%s", line
+				first = 0
+			}
+			close(kfile)
+			printf "'\''\n"
+			next
+		}
+		{ print }
+	' "$INSTALLER" >"$t63_installer"
+	chmod 0755 "$t63_installer"
+
+	rc=0
+	PATH="$SB_BIN:$SYS_BIN" ROUTEX_ROOT="$SB_ROOT" ROUTEX_DOWNLOAD_URL="mock://$SB_MIRROR" \
+		ROUTEX_INSTALL_LOG="$SB_LOG" SB_EVENTS="$SB_EVENTS" \
+		sh "$t63_installer" --lang en --sing-box >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t63a embedded pubkey rejects missing SHA256SUMS.sig on clean router"
+
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k2.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	PATH="$SB_BIN:$SYS_BIN" ROUTEX_ROOT="$SB_ROOT" ROUTEX_DOWNLOAD_URL="mock://$SB_MIRROR" \
+		ROUTEX_INSTALL_LOG="$SB_LOG" SB_EVENTS="$SB_EVENTS" \
+		sh "$t63_installer" --lang en --sing-box >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t63b embedded pubkey rejects foreign-key SHA256SUMS.sig"
+
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	PATH="$SB_BIN:$SYS_BIN" ROUTEX_ROOT="$SB_ROOT" ROUTEX_DOWNLOAD_URL="mock://$SB_MIRROR" \
+		ROUTEX_INSTALL_LOG="$SB_LOG" SB_EVENTS="$SB_EVENTS" MOCK_ROUTEX_STATUS=0 \
+		sh "$t63_installer" --lang en --sing-box >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t63c embedded pubkey accepts validly signed release on clean router"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 64: Update with installed /etc/routex/release-signing.pub verifies BOTH
+#          target release AND rollback bundle (old_ver) SHA256SUMS.sig
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t64_rollback_bundle_signature" "opkg"
+	printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k2.sec" "$SB/k2.pub"
+	cp "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+
+	# 64a: target 3.2.7 signed, but rollback 3.2.6 SHA256SUMS.sig missing -> abort before install
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t64a missing rollback 3.2.6 SHA256SUMS.sig aborts update"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t64a no package installed when rollback sig is missing"
+
+	# 64b: rollback 3.2.6 signed by untrusted K2 -> abort before install
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k2.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS.sig"
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t64b untrusted rollback 3.2.6 SHA256SUMS.sig aborts update"
+	assert_file_not_contains "$SB_EVENTS" "opkg install" "t64b no package installed when rollback sig is untrusted"
+
+	# 64c: both 3.2.7 and rollback 3.2.6 validly signed by K1 -> update succeeds
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS.sig"
+	rc=0
+	MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t64c update succeeds when both target and rollback bundles have valid signatures"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 65: Trusted key rotation K1 -> K2
+#          - untrusted release carrying K2 is rejected and K1 stays untouched
+#          - transitional release 3.2.7 signed by K1 installs K2 via verified package
+#          - subsequent release 3.2.8 signed by K2 is accepted
+#          - subsequent release 3.2.8 signed by old K1 is rejected after rotation
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t65_key_rotation_k1_to_k2" "opkg"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k2.sec" "$SB/k2.pub"
+	cp "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+
+	# Publish K2 as release-signing.pub in 3.2.7 mirror (must NOT be trusted before verification!)
+	cp "$SB/k2.pub" "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/release-signing.pub"
+	# Wrap mock opkg so installing verified routex_3.2.7.ipk deploys K2 into /etc/routex/release-signing.pub
+	mv "$SB_BIN/opkg" "$SB_BIN/opkg.real"
+	cat >"$SB_BIN/opkg" <<EOF
+#!/bin/sh
+"$SB_BIN/opkg.real" "\$@"
+rc=\$?
+if [ "\$rc" = 0 ] && [ "\$1" = "install" ]; then
+	for _a in "\$@"; do
+		case "\$_a" in
+		*routex_3.2.7.ipk)
+			cp -f "$SB/k2.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+			;;
+		esac
+	done
+fi
+exit \$rc
+EOF
+	chmod 0755 "$SB_BIN/opkg"
+
+	# 65a: 3.2.7 signed by K2 (untrusted yet) is rejected and K1 remains active
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k2.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t65a release signed by unrotated K2 is rejected while K1 is trusted"
+	cmp -s "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+	assert_eq "$?" "0" "t65a /etc/routex/release-signing.pub stays K1 when verification fails"
+
+	# 65b: transitional 3.2.7 signed by K1 succeeds and package installs K2
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t65b transitional release 3.2.7 signed by K1 passes and installs"
+	cmp -s "$SB/k2.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+	assert_eq "$?" "0" "t65b K2 is saved to /etc/routex/release-signing.pub only after verified install"
+
+	# Prepare release 3.2.8
+	mkdir -p "$SB_MIRROR/Altwest/routex/releases/download/3.2.8"
+	printf '{"version":"3.2.8"}\n' >"$SB_MIRROR/Altwest/routex/releases/latest/download/release.json"
+	printf 'routex-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/routex_3.2.8.ipk"
+	printf 'luci-app-routex-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/luci-app-routex_3.2.8.ipk"
+	printf 'luci-i18n-routex-ru-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/luci-i18n-routex-ru_3.2.8.ipk"
+	(
+		cd "$SB_MIRROR/Altwest/routex/releases/download/3.2.8"
+		sha256sum routex_3.2.8.ipk luci-app-routex_3.2.8.ipk luci-i18n-routex-ru_3.2.8.ipk >SHA256SUMS
+	)
+
+	# 65c: 3.2.8 signed by OLD K1 is rejected after rotation
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS.sig"
+	rc=0
+	run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t65c release 3.2.8 signed by old K1 is rejected after rotation"
+
+	# 65d: 3.2.8 signed by NEW K2 is accepted after rotation
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k2.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS.sig"
+	rc=0
+	MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t65d release 3.2.8 signed by new K2 is accepted after rotation"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 66: build.sh signing consistency guards & build.yml duplicate-release guard
+# ------------------------------------------------------------------------------
+setup_sandbox "t66_build_signing_and_release_guards" "opkg"
+assert_file_contains "$REPO_ROOT/.github/workflows/build.yml" "if gh release view \"\$TAG\" >/dev/null 2>&1; then" "t66a build.yml checks existing GitHub release before publishing"
+assert_file_contains "$REPO_ROOT/.github/workflows/build.yml" 'Refusing to overwrite' "t66a build.yml refuses to overwrite existing release"
+# Simulate build.yml duplicate-release guard with mock gh returning 0 (already exists)
+cat >"$SB_BIN/gh" <<'EOF'
+#!/bin/sh
+echo "gh $*" >>"$SB_EVENTS"
+if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+	exit 0
+fi
+exit 0
+EOF
+chmod 0755 "$SB_BIN/gh"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" SB_EVENTS="$SB_EVENTS" TAG="3.2.12" sh -c '
+	if gh release view "$TAG" >/dev/null 2>&1; then
+		exit 1
+	fi
+	gh release create "$TAG"
+' || rc=$?
+assert_eq "$rc" "1" "t66b duplicate-release guard exits non-zero when release tag already exists"
+assert_file_not_contains "$SB_EVENTS" "gh release create" "t66b duplicate-release guard never calls gh release create"
+
+if [ "$ROUTEX_TEST_SCOPE" = "openwrt" ]; then
+	printf '[SKIP] t66c-e host-only build.sh checks skipped (ROUTEX_TEST_SCOPE=openwrt)\n'
+elif command -v bash >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+	t66_build_lib="$SB/build_lib.sh"
+	awk '/^resolve_release_pubkey\(\)/{p=1} /^write_release_files\(\)/{p=0} p{print}' "$REPO_ROOT/build.sh" >"$t66_build_lib"
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$SB/pem.sec" >/dev/null 2>&1
+	openssl pkey -in "$SB/pem.sec" -pubout -out "$SB/pem.pub" >/dev/null 2>&1
+	printf 'untrusted comment: fake usign sec\nRWQfakeusignsecret\n' >"$SB/usign.sec"
+
+	# 66c: pubkey without secret (with embed enabled) -> must fail (self-contradictory release)
+	rc=0
+	ROOT_DIR="$SB/empty-repo" BUILD_DIR="$SB/b1" ROUTEX_SIGNING_PUBKEY="$SB/pem.pub" \
+		ROUTEX_SIGNING_SECRET_KEY="" ROUTEX_EMBED_PUBKEY_IN_PACKAGE=1 \
+		bash -c '. "$1"; resolve_release_pubkey "$BUILD_DIR/derived.pub"' _ "$t66_build_lib" >/dev/null 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t66c build.sh refuses to embed pubkey without ROUTEX_SIGNING_SECRET_KEY"
+
+	# 66d: PEM secret without explicit pubkey -> derives PEM pubkey cleanly
+	rc=0
+	derived_path=$(ROOT_DIR="$SB/empty-repo" BUILD_DIR="$SB/b2" ROUTEX_SIGNING_PUBKEY="" \
+		ROUTEX_SIGNING_SECRET_KEY="$SB/pem.sec" ROUTEX_EMBED_PUBKEY_IN_PACKAGE=1 \
+		bash -c '. "$1"; resolve_release_pubkey "$BUILD_DIR/derived.pub"' _ "$t66_build_lib" 2>/dev/null) || rc=$?
+	assert_eq "$rc" "0" "t66d build.sh derives PEM public key when only PEM secret key is given"
+	cmp -s "$SB/pem.pub" "$derived_path"
+	assert_eq "$?" "0" "t66d derived PEM public key matches original public key"
+
+	# 66e: usign secret without pubkey -> must fail
+	rc=0
+	ROOT_DIR="$SB/empty-repo" BUILD_DIR="$SB/b3" ROUTEX_SIGNING_PUBKEY="" \
+		ROUTEX_SIGNING_SECRET_KEY="$SB/usign.sec" ROUTEX_EMBED_PUBKEY_IN_PACKAGE=1 \
+		bash -c '. "$1"; resolve_release_pubkey "$BUILD_DIR/derived.pub"' _ "$t66_build_lib" >/dev/null 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t66e build.sh rejects usign secret key when no public key is provided"
+else
+	bad "t66c-e host-only build.sh checks require bash and openssl (set ROUTEX_TEST_SCOPE=openwrt on minimal router images)"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 67: Automatic rollback after key rotation K1 -> K2 without manual
+#          ROUTEX_SIGNING_PUBKEY override
+#          - N (3.2.6) signed by K1
+#          - N+1 (3.2.7) signed by K1, installs K2 -> saves K1 as prev key
+#          - N+2 (3.2.8) signed by K2:
+#            (a) forged rollback sig (K3) rejected
+#            (b) tampered rollback pkg rejected
+#            (c) target 3.2.8 signed by old K1 rejected
+#            (d) failed 3.2.8 restart rolls back automatically to 3.2.7 (signed by K1)
+#            (e) successful 3.2.8 install retires release-signing.prev.pub
+# ------------------------------------------------------------------------------
+if [ -n "$STAGE4_SIG_TOOL" ]; then
+	setup_sandbox "t67_key_rotation_auto_rollback" "opkg"
+	printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\nPackage: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+	printf 'config main t67_orig\n' >"$SB_ROOT/etc/config/routex"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k1.sec" "$SB/k1.pub"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k2.sec" "$SB/k2.pub"
+	sig_gen_keypair "$STAGE4_SIG_TOOL" "$SB/k3.sec" "$SB/k3.pub"
+	cp "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+
+	# Sign N (3.2.6) and transitional N+1 (3.2.7) with K1
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.6/SHA256SUMS.sig"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+
+	# Wrap mock opkg so verified routex_3.2.7.ipk deploys K2 into /etc/routex/release-signing.pub
+	mv "$SB_BIN/opkg" "$SB_BIN/opkg.real"
+	cat >"$SB_BIN/opkg" <<EOF
+#!/bin/sh
+"$SB_BIN/opkg.real" "\$@"
+rc=\$?
+if [ "\$rc" = 0 ] && [ "\$1" = "install" ]; then
+	for _a in "\$@"; do
+		case "\$_a" in
+		*routex_3.2.7.ipk)
+			cp -f "$SB/k2.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+			;;
+		esac
+	done
+fi
+exit \$rc
+EOF
+	chmod 0755 "$SB_BIN/opkg"
+
+	# Step 1: Update N (3.2.6) -> N+1 (3.2.7) signed by K1; installs K2 & saves K1 as prev.pub
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t67 step1 transitional update 3.2.6 -> 3.2.7 (K1) succeeds"
+	cmp -s "$SB/k2.pub" "$SB_ROOT/etc/routex/release-signing.pub"
+	assert_eq "$?" "0" "t67 step1 active key rotated to K2"
+	cmp -s "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.prev.pub"
+	assert_eq "$?" "0" "t67 step1 previous key K1 saved to release-signing.prev.pub"
+
+	# Prepare N+2 (3.2.8)
+	mkdir -p "$SB_MIRROR/Altwest/routex/releases/download/3.2.8"
+	printf '{"version":"3.2.8"}\n' >"$SB_MIRROR/Altwest/routex/releases/latest/download/release.json"
+	printf 'routex-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/routex_3.2.8.ipk"
+	printf 'luci-app-routex-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/luci-app-routex_3.2.8.ipk"
+	printf 'luci-i18n-routex-ru-3.2.8-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/luci-i18n-routex-ru_3.2.8.ipk"
+	(
+		cd "$SB_MIRROR/Altwest/routex/releases/download/3.2.8"
+		sha256sum routex_3.2.8.ipk luci-app-routex_3.2.8.ipk luci-i18n-routex-ru_3.2.8.ipk >SHA256SUMS
+	)
+
+	# 67a: Target 3.2.8 signed by OLD K1 is REJECTED even when prev.pub (K1) exists
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k1.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS.sig"
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t67a new target 3.2.8 signed by old K1 is rejected despite prev.pub"
+
+	# Sign target 3.2.8 validly with NEW K2
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k2.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.8/SHA256SUMS.sig"
+
+	# 67b: Forged rollback signature (K3) on 3.2.7 is REJECTED
+	cp "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig" "$SB/3.2.7.k1.sig"
+	sig_sign_file "$STAGE4_SIG_TOOL" "$SB/k3.sec" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
+		"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t67b forged rollback signature (K3) is rejected"
+	mv "$SB/3.2.7.k1.sig" "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+
+	# 67c: Tampered rollback package (routex_3.2.7.ipk) with valid K1 sig is REJECTED
+	cp "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk" "$SB/3.2.7.ipk.orig"
+	printf 'tampered-rollback-payload\n' >"$SB_MIRROR/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t67c tampered rollback package is rejected"
+	mv "$SB/3.2.7.ipk.orig" "$SB_MIRROR/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"
+
+	# 67d: Update to 3.2.8 (K2) fails restart -> automatic rollback to 3.2.7 (K1) succeeds!
+	# Mock init.d/routex to fail restart only when version 3.2.8 is installed
+	cat >"$SB_ROOT/etc/init.d/routex" <<EOF
+#!/bin/sh
+echo "routex_init:\$1" >>"$SB_EVENTS"
+case "\$1" in
+restart)
+	if grep -Fq "Version: 3.2.8" "$SB_ROOT/usr/lib/opkg/status" 2>/dev/null; then
+		exit 1
+	fi
+	exit 0
+	;;
+status | enabled | enable | disable | stop | start)
+	exit 0
+	;;
+esac
+exit 0
+EOF
+	chmod 0755 "$SB_ROOT/etc/init.d/routex"
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t67d.log" 2>&1 || rc=$?
+	assert_eq "$rc" "4" "t67d failed 3.2.8 restart returns exit code 4 after automatic rollback"
+	ver_after_rb=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+	assert_eq "$ver_after_rb" "3.2.7" "t67d automatic rollback restored routex 3.2.7 signed by K1 without manual override"
+	cmp -s "$SB/k1.pub" "$SB_ROOT/etc/routex/release-signing.prev.pub"
+	assert_eq "$?" "0" "t67d prev.pub (K1) remains intact after rollback to 3.2.7"
+
+	# 67e: Once 3.2.8 (K2) installs and starts cleanly, prev.pub (K1) is retired
+	cat >"$SB_ROOT/etc/init.d/routex" <<EOF
+#!/bin/sh
+echo "routex_init:\$1" >>"$SB_EVENTS"
+exit 0
+EOF
+	chmod 0755 "$SB_ROOT/etc/init.d/routex"
+	rc=0
+	MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t67e.log" 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t67e successful update to 3.2.8 (K2) succeeds"
+	assert_eq "$([ -e "$SB_ROOT/etc/routex/release-signing.prev.pub" ] && echo exists || echo retired)" "retired" "t67e previous key K1 is retired once post-rotation 3.2.8 succeeds"
+fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

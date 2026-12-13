@@ -33,6 +33,7 @@ TACHYON_CORE_REPO="${TACHYON_CORE_REPO:-Dushnilin/tachyon-core}"
 API_URL="${ROUTEX_API_URL:-https://api.github.com}"
 MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
 ROUTEX_DEFAULT_PUBKEY_PATH="${ROUTEX_DEFAULT_PUBKEY_PATH:-/etc/routex/release-signing.pub}"
+ROUTEX_PREV_PUBKEY_PATH="${ROUTEX_PREV_PUBKEY_PATH:-/etc/routex/release-signing.prev.pub}"
 ROUTEX_EMBEDDED_SIGNING_PUBKEY=""
 LOG="${ROUTEX_INSTALL_LOG:-/tmp/routex-install.log}"
 LOCK_DIR="${ROUTEX_LOCK_DIR:-$ROUTEX_ROOT/var/lock/routex-install.lock}"
@@ -54,12 +55,14 @@ QUIET=0
 LANG_OPT=""
 RU=0
 LOCKED=0
+STATE_LOCKED=0
 WORK=""
 
 TRAFIRA_PRESENT=0
 TRAFIRA_WAS_RUNNING=0
 TRAFIRA_WAS_ENABLED=0
 TRAFIRA_STOPPED=0
+TRAFIRA_MIGRATION_ACTIVE=0
 
 PM=""
 EXT=""
@@ -109,8 +112,19 @@ fail() {
 }
 
 cleanup() {
-	[ -z "$WORK" ] || rm -rf "$WORK"
-	[ "$LOCKED" = 0 ] || rm -rf "$LOCK_DIR"
+	local lock_pid=""
+	if [ -n "$WORK" ]; then
+		rm -rf "$WORK" 2>/dev/null || true
+		WORK=""
+	fi
+	if [ "$LOCKED" = 1 ]; then
+		lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		if [ "$lock_pid" = "$$" ]; then
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+		fi
+		LOCKED=0
+	fi
+	release_state_lock
 }
 
 setup_output() {
@@ -391,6 +405,7 @@ detect_trafira() {
 	TRAFIRA_WAS_RUNNING=0
 	TRAFIRA_WAS_ENABLED=0
 	TRAFIRA_STOPPED=0
+	TRAFIRA_MIGRATION_ACTIVE=0
 	TRAFIRA_INSTALLED_PKGS=""
 	TRAFIRA_REMOVED_PKGS=0
 	TRAFIRA_RB_DIR=""
@@ -434,10 +449,7 @@ stage_trafira_offline_rollback() {
 	rm -rf "$rb"
 	mkdir -p "$rb/opkg-info" "$rb/files" || return 1
 
-	backup_pkg_db "$rb"
-	if [ "$PM" = "apk" ] && [ -f "$ROUTEX_ROOT/etc/apk/world" ]; then
-		cp -f "$ROUTEX_ROOT/etc/apk/world" "$rb/apk.world.bak" 2>/dev/null || return 1
-	fi
+	backup_pkg_db "$rb" || return 1
 
 	for pkg in $TRAFIRA_INSTALLED_PKGS; do
 		printf '%s %s\n' "$pkg" "$(pkg_installed_version "$pkg")" >>"$rb/packages.manifest"
@@ -490,8 +502,12 @@ stage_trafira_offline_rollback() {
 }
 
 prepare_trafira_migration() {
-	local pkg
+	local pkg routex_dir_existed=0 need_cfg_copy=0 need_dir_copy=0
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
+
+	if [ -d "$ROUTEX_ROOT/etc/routex" ]; then
+		routex_dir_existed=1
+	fi
 
 	acquire_state_lock
 	step migrate "$(t 'Preparing migration from Trafira to RouteX' 'Подготовка переноса данных из Trafira в RouteX')"
@@ -508,27 +524,59 @@ prepare_trafira_migration() {
 			fail 1 "$(t 'Failed to back up pre-existing /etc/config/routex before Trafira migration' 'Не удалось сохранить существующий /etc/config/routex перед миграцией Trafira')"
 		TRAFIRA_CREATED_ROUTEX_CFG=0
 	elif [ -f "$ROUTEX_ROOT/etc/config/trafira" ]; then
-		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/trafira.routex-backup"
-		cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/routex"
-		chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		need_cfg_copy=1
 		TRAFIRA_CREATED_ROUTEX_CFG=1
+	fi
+
+	if [ -d "$ROUTEX_ROOT/etc/trafira" ] && [ "$routex_dir_existed" = 0 ]; then
+		need_dir_copy=1
+		TRAFIRA_CREATED_ROUTEX_DIR=1
+	fi
+
+	TRAFIRA_MIGRATION_ACTIVE=1
+	if ! write_update_state "trafira_migrating"; then
+		fail 1 "$(t 'Failed to record Trafira migration state; aborting before modifying system' 'Не удалось записать состояние миграции Trafira; миграция прервана до изменения системы')"
+	fi
+
+	if [ "$need_cfg_copy" = 1 ]; then
+		if ! cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/trafira.routex-backup" 2>/dev/null ||
+			! cp -f "$ROUTEX_ROOT/etc/config/trafira" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 1 "$(t 'Failed to copy /etc/config/trafira to /etc/config/routex' 'Не удалось скопировать /etc/config/trafira в /etc/config/routex')"
+		fi
+		chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
 		info "$(t 'Copied /etc/config/trafira -> /etc/config/routex' 'Скопирован /etc/config/trafira -> /etc/config/routex')"
 	fi
 
-	if [ -d "$ROUTEX_ROOT/etc/trafira" ] && [ ! -d "$ROUTEX_ROOT/etc/routex" ]; then
+	if [ "$need_dir_copy" = 1 ]; then
 		mkdir -p "$ROUTEX_ROOT/etc/routex"
-		cp -a "$ROUTEX_ROOT/etc/trafira/." "$ROUTEX_ROOT/etc/routex/" 2>/dev/null || true
-		TRAFIRA_CREATED_ROUTEX_DIR=1
+		if ! cp -a "$ROUTEX_ROOT/etc/trafira/." "$ROUTEX_ROOT/etc/routex/" 2>/dev/null; then
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 1 "$(t 'Failed to copy /etc/trafira to /etc/routex' 'Не удалось скопировать /etc/trafira в /etc/routex')"
+		fi
 		info "$(t 'Copied /etc/trafira -> /etc/routex' 'Скопирован /etc/trafira -> /etc/routex')"
 	fi
 
 	if [ -x "$ROUTEX_ROOT/etc/init.d/trafira" ]; then
-		"$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1 || true
-		"$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1 || true
+		if ! "$ROUTEX_ROOT/etc/init.d/trafira" stop >>"$LOG" 2>&1; then
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 4 "$(t 'Failed to stop Trafira service before migration' 'Не удалось остановить сервис Trafira перед миграцией')"
+		fi
 		TRAFIRA_STOPPED=1
+		if ! "$ROUTEX_ROOT/etc/init.d/trafira" disable >>"$LOG" 2>&1; then
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 4 "$(t 'Failed to disable Trafira autostart before migration' 'Не удалось отключить автозапуск Trafira перед миграцией')"
+		fi
+		if ! write_update_state "trafira_migrating"; then
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 1 "$(t 'Failed to update Trafira migration state' 'Не удалось обновить состояние миграции Trafira')"
+		fi
 	fi
-
-	write_update_state "trafira_migrating"
 
 	# Remove conflicting Trafira packages before installing RouteX (routex declares Conflicts: trafira)
 	# Order: LuCI packages first, then base trafira package.
@@ -536,13 +584,18 @@ prepare_trafira_migration() {
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
 			if ! pkg_remove "$pkg"; then
 				rollback_trafira_migration
+				cleanup_dual_rollback_state
 				fail 3 "$(t 'Failed to remove conflicting Trafira package %s before RouteX install' 'Не удалось удалить конфликтующий пакет Trafira %s перед установкой RouteX' "$pkg")"
 			fi
 			TRAFIRA_REMOVED_PKGS=1
 		fi
 	done
 
-	write_update_state "trafira_removed"
+	if ! write_update_state "trafira_removed"; then
+		rollback_trafira_migration
+		cleanup_dual_rollback_state
+		fail 1 "$(t 'Failed to record Trafira package removal state' 'Не удалось записать состояние удаления пакетов Trafira')"
+	fi
 }
 
 finalize_trafira_migration() {
@@ -609,7 +662,7 @@ rollback_trafira_migration() {
 	if trafira_check_manifest_drift "$rb"; then
 		need_pkg_restore=1
 	fi
-	if [ "$TRAFIRA_STOPPED" != 1 ] && [ "$need_pkg_restore" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
+	if [ "${TRAFIRA_MIGRATION_ACTIVE:-0}" != 1 ] && [ "$TRAFIRA_STOPPED" != 1 ] && [ "$need_pkg_restore" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_CFG" != 1 ] && [ "$TRAFIRA_CREATED_ROUTEX_DIR" != 1 ] && [ -z "${TRAFIRA_PREV_ROUTEX_CFG:-}" ]; then
 		TRAFIRA_ROLLBACK_CONFIRMED=1
 		return 0
 	fi
@@ -651,10 +704,8 @@ rollback_trafira_migration() {
 			mkdir -p "$ROUTEX_ROOT/usr/lib/opkg/info"
 			cp -a "$rb/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
 		fi
-		if [ "$PM" = "apk" ] && [ -f "$rb/apk.world.bak" ]; then
-			cp -f "$rb/apk.world.bak" "$ROUTEX_ROOT/etc/apk/world" 2>/dev/null || rb_ok=0
-		fi
-		restore_pkg_db_exact "$rb" || rb_ok=0
+		# shellcheck disable=SC2086
+		restore_pkg_db_exact "$rb" $restore_pkgs || rb_ok=0
 	fi
 
 	if [ -n "$rb" ] && [ -f "$rb/trafira.config.bak" ]; then
@@ -757,6 +808,7 @@ rollback_trafira_migration() {
 		warn "$(t 'Trafira rollback incomplete; preserving rollback materials in %s' 'Откат Trafira не подтверждён; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
 	fi
 	TRAFIRA_STOPPED=0
+	TRAFIRA_MIGRATION_ACTIVE=0
 	TRAFIRA_REMOVED_PKGS=0
 	TRAFIRA_CREATED_ROUTEX_CFG=0
 	TRAFIRA_CREATED_ROUTEX_DIR=0
@@ -872,10 +924,32 @@ resolve_signing_pubkey() {
 	return 1
 }
 
+verify_sig_with_pubkey() {
+	local sums="$1" sig="$2" pubkey="$3" is_pem=0
+	[ -n "$pubkey" ] && [ -s "$pubkey" ] || return 1
+	if grep -q 'BEGIN PUBLIC KEY' "$pubkey" 2>/dev/null; then
+		is_pem=1
+	fi
+	if [ "$is_pem" = 1 ]; then
+		if command -v openssl >/dev/null 2>&1; then
+			openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1
+			return $?
+		fi
+		return 2
+	fi
+	if command -v usign >/dev/null 2>&1; then
+		usign -V -m "$sums" -x "$sig" -p "$pubkey" >>"$LOG" 2>&1
+		return $?
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1
+		return $?
+	fi
+	return 3
+}
+
 verify_manifest_signature() {
-	local sums="$1" sig="$2" pubkey=""
+	local sums="$1" sig="$2" role="${3:-target}" pubkey="" prev_pubkey="" vrc=0
 	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-auto}"
-	local is_pem=0
 
 	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
 		return 0
@@ -897,33 +971,30 @@ verify_manifest_signature() {
 		fail 1 "$(t 'SHA256SUMS.sig signature file is missing or empty; refusing to install' 'Файл подписи SHA256SUMS.sig отсутствует или пуст; установка отменена')"
 	fi
 
-	if grep -q 'BEGIN PUBLIC KEY' "$pubkey" 2>/dev/null; then
-		is_pem=1
+	vrc=0
+	verify_sig_with_pubkey "$sums" "$sig" "$pubkey" || vrc=$?
+	if [ "$vrc" = 0 ]; then
+		return 0
 	fi
-
-	if [ "$is_pem" = 1 ]; then
-		if command -v openssl >/dev/null 2>&1; then
-			if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
-				fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
-			fi
-			return 0
-		fi
+	if [ "$vrc" = 2 ]; then
 		fail 1 "$(t 'openssl is required to verify PEM manifest signature' 'Для проверки PEM-подписи манифеста требуется openssl')"
 	fi
-
-	if command -v usign >/dev/null 2>&1; then
-		if ! usign -V -m "$sums" -x "$sig" -p "$pubkey" >>"$LOG" 2>&1; then
-			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
-		fi
-		return 0
-	elif command -v openssl >/dev/null 2>&1; then
-		if ! openssl dgst -sha256 -verify "$pubkey" -signature "$sig" "$sums" >>"$LOG" 2>&1; then
-			fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
-		fi
-		return 0
+	if [ "$vrc" = 3 ]; then
+		fail 1 "$(t 'No signature verification tool (usign/openssl) available' 'Отсутствует инструмент проверки подписи (usign/openssl)')"
 	fi
 
-	fail 1 "$(t 'No signature verification tool (usign/openssl) available' 'Отсутствует инструмент проверки подписи (usign/openssl)')"
+	# Rollback bundles created before a verified key rotation (K1 -> K2) may still
+	# be signed by the previously trusted key saved in release-signing.prev.pub.
+	# Target releases NEVER fall back to the previous key.
+	if [ "$role" = "rollback" ] && [ -z "${ROUTEX_SIGNING_PUBKEY:-}" ]; then
+		prev_pubkey="$ROUTEX_ROOT$ROUTEX_PREV_PUBKEY_PATH"
+		if [ -s "$prev_pubkey" ] && verify_sig_with_pubkey "$sums" "$sig" "$prev_pubkey"; then
+			log "info: Rollback manifest signature verified using previous rotated signing key ($prev_pubkey)"
+			return 0
+		fi
+	fi
+
+	fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
 }
 
 update_state_dir() {
@@ -937,11 +1008,13 @@ acquire_state_lock() {
 	lockdir="$sdir/op.lock"
 	if mkdir "$lockdir" 2>/dev/null; then
 		printf 'cli:%s\n' "$$" >"$lockdir/owner"
+		STATE_LOCKED=1
 		return 0
 	fi
 	if [ -f "$lockdir/owner" ]; then
 		pid=$(cut -d: -f2 "$lockdir/owner" 2>/dev/null || true)
 		if [ "$pid" = "$$" ]; then
+			STATE_LOCKED=1
 			return 0
 		fi
 		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -951,12 +1024,18 @@ acquire_state_lock() {
 	rm -rf "$lockdir" 2>/dev/null || true
 	mkdir "$lockdir" 2>/dev/null || fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
 	printf 'cli:%s\n' "$$" >"$lockdir/owner"
+	STATE_LOCKED=1
 }
 
 release_state_lock() {
-	local sdir
+	local sdir owner
+	[ "${STATE_LOCKED:-0}" = 1 ] || return 0
 	sdir=$(update_state_dir)
-	rm -rf "$sdir/op.lock" 2>/dev/null || true
+	owner=$(cat "$sdir/op.lock/owner" 2>/dev/null || true)
+	if [ "$owner" = "cli:$$" ]; then
+		rm -rf "$sdir/op.lock" 2>/dev/null || true
+	fi
+	STATE_LOCKED=0
 }
 
 write_update_state() {
@@ -965,10 +1044,10 @@ write_update_state() {
 		return 0
 	fi
 	sdir=$(update_state_dir)
-	mkdir -p "$sdir"
+	mkdir -p "$sdir" 2>/dev/null || return 1
 	sfile="$sdir/state"
-	tmpfile="$sdir/state.tmp"
-	{
+	tmpfile="$sdir/state.tmp.$$"
+	if ! {
 		printf 'STATE_OWNER=cli\n'
 		printf 'STATE_PHASE=%s\n' "$phase"
 		printf 'STATE_ROUTEX_ROLLBACK_READY=%s\n' "${ROLLBACK_READY:-0}"
@@ -993,13 +1072,21 @@ write_update_state() {
 		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG:-}"
 		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-}"
 		printf 'STATE_TRAFIRA_CREATED_ROUTEX_DIR=%s\n' "${TRAFIRA_CREATED_ROUTEX_DIR:-0}"
-	} >"$tmpfile" && mv -f "$tmpfile" "$sfile"
+	} >"$tmpfile" 2>/dev/null; then
+		rm -f "$tmpfile" 2>/dev/null || true
+		return 1
+	fi
+	if ! mv -f "$tmpfile" "$sfile" 2>/dev/null; then
+		rm -f "$tmpfile" 2>/dev/null || true
+		return 1
+	fi
 }
 
 clear_update_state() {
 	local sdir
 	sdir=$(update_state_dir)
 	rm -rf "$sdir" 2>/dev/null || true
+	STATE_LOCKED=0
 }
 
 cleanup_dual_rollback_state() {
@@ -1113,7 +1200,8 @@ recover_interrupted_update() {
 			rollback_failed_update "Recovered interrupted update (owner: $STATE_OWNER, phase: $STATE_PHASE)" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
 		fi
 		if [ "$TRAFIRA_PRESENT" = 1 ]; then
-			write_update_state "rolling_back"
+			TRAFIRA_MIGRATION_ACTIVE=1
+			write_update_state "rolling_back" || true
 			rollback_trafira_migration
 		fi
 
@@ -1136,8 +1224,8 @@ recover_interrupted_update() {
 
 prepare_update_rollback_bundle() {
 	local old_ver="$1" old_app_ver="$2" old_i18n_ver="$3"
-	local rb_rel_json="" rb_sums="" rb_pkg_backend rb_pkg_app rb_pkg_i18n
-	local rb_url_backend rb_url_app rb_url_i18n rb_url_sums
+	local rb_rel_json="" rb_sums="" rb_sig="" rb_pkg_backend rb_pkg_app rb_pkg_i18n
+	local rb_url_backend rb_url_app rb_url_i18n rb_url_sums rb_url_sig
 	local sdir
 
 	ROLLBACK_READY=0
@@ -1188,6 +1276,7 @@ prepare_update_rollback_bundle() {
 	rb_url_app=$(asset_url_for_version "$old_ver" "$rb_pkg_app" "$rb_rel_json")
 	rb_url_i18n=$(asset_url_for_version "$old_ver" "$rb_pkg_i18n" "$rb_rel_json")
 	rb_url_sums=$(asset_url_for_version "$old_ver" "SHA256SUMS" "$rb_rel_json")
+	rb_url_sig=$(asset_url_for_version "$old_ver" "SHA256SUMS.sig" "$rb_rel_json")
 
 	if [ -z "$rb_url_backend" ] || ! download_retry "$rb_url_backend" "$ROLLBACK_DIR/$rb_pkg_backend"; then
 		fail 1 "$(t 'Cannot prepare rollback bundle: failed to download %s; aborting before modifying system' 'Невозможно подготовить комплект восстановления: не удалось скачать %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
@@ -1213,6 +1302,14 @@ prepare_update_rollback_bundle() {
 			rb_sums=""
 		fi
 	fi
+
+	if [ -n "$rb_url_sig" ] && [ -n "$rb_sums" ]; then
+		rb_sig="$ROLLBACK_DIR/SHA256SUMS.sig"
+		if ! download_retry "$rb_url_sig" "$rb_sig"; then
+			rb_sig=""
+		fi
+	fi
+	verify_manifest_signature "$rb_sums" "$rb_sig" "rollback"
 
 	if ! verify_checksum_soft "$ROLLBACK_PKG_BACKEND" "$rb_sums"; then
 		fail 1 "$(t 'Cannot verify rollback package %s; aborting before modifying system' 'Не удалось проверить контрольную сумму пакета восстановления %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
@@ -1555,21 +1652,272 @@ verify_core_candidate_config() {
 }
 
 backup_pkg_db() {
-	local dst="$1"
-	if [ "$PM" = "apk" ] && [ -f "$ROUTEX_ROOT/lib/apk/db/installed" ]; then
-		cp -f "$ROUTEX_ROOT/lib/apk/db/installed" "$dst/apk.installed.bak" 2>/dev/null || true
-	elif [ "$PM" = "opkg" ] && [ -f "$ROUTEX_ROOT/usr/lib/opkg/status" ]; then
-		cp -f "$ROUTEX_ROOT/usr/lib/opkg/status" "$dst/opkg.status.bak" 2>/dev/null || true
+	local dst="$1" src="" bak="" tmp="" world_src="" world_bak="" world_tmp=""
+	[ -n "$dst" ] && mkdir -p "$dst" 2>/dev/null || return 1
+	if [ "$PM" = "apk" ]; then
+		src="$ROUTEX_ROOT/lib/apk/db/installed"
+		bak="$dst/apk.installed.bak"
+	elif [ "$PM" = "opkg" ]; then
+		src="$ROUTEX_ROOT/usr/lib/opkg/status"
+		bak="$dst/opkg.status.bak"
+	else
+		return 0
 	fi
+	if [ -f "$src" ]; then
+		[ -r "$src" ] || return 1
+		tmp="${bak}.tmp.$$"
+		if ! cp -f "$src" "$tmp" 2>/dev/null || ! mv -f "$tmp" "$bak" 2>/dev/null; then
+			rm -f "$tmp" 2>/dev/null || true
+			return 1
+		fi
+		if [ -s "$src" ] && [ ! -s "$bak" ]; then
+			rm -f "$bak" 2>/dev/null || true
+			return 1
+		fi
+	fi
+	if [ "$PM" = "apk" ]; then
+		world_src="$ROUTEX_ROOT/etc/apk/world"
+		world_bak="$dst/apk.world.bak"
+		if [ -f "$world_src" ]; then
+			[ -r "$world_src" ] || return 1
+			world_tmp="${world_bak}.tmp.$$"
+			if ! cp -f "$world_src" "$world_tmp" 2>/dev/null || ! mv -f "$world_tmp" "$world_bak" 2>/dev/null; then
+				rm -f "$world_tmp" 2>/dev/null || true
+				return 1
+			fi
+			if [ -s "$world_src" ] && [ ! -s "$world_bak" ]; then
+				rm -f "$world_bak" 2>/dev/null || true
+				return 1
+			fi
+		fi
+	fi
+	return 0
+}
+
+prepare_apk_world_merge() {
+	local dst="$1" out_tmp="$2"
+	shift 2
+	local pkgs="$*" cur="$ROUTEX_ROOT/etc/apk/world" bak="$dst/apk.world.bak" cur_input="/dev/null"
+	[ "$PM" = "apk" ] || return 0
+	[ -r "$bak" ] && [ -s "$bak" ] || return 1
+	if [ -f "$cur" ] && [ ! -r "$cur" ]; then
+		return 1
+	fi
+	mkdir -p "${cur%/*}" 2>/dev/null || return 1
+	[ -s "$cur" ] && cur_input="$cur"
+	if ! awk -v pkgs="$pkgs" '
+		BEGIN {
+			n = split(pkgs, arr, " ")
+			for (i = 1; i <= n; i++) {
+				if (arr[i] != "") target[arr[i]] = 1
+			}
+		}
+		function world_pkg(line,    name) {
+			name = line
+			sub(/[=<>~].*/, "", name)
+			return name
+		}
+		NR == FNR {
+			p = world_pkg($0)
+			if (p != "" && (p in target)) bak_line[p] = $0
+			next
+		}
+		{
+			p = world_pkg($0)
+			if (p != "" && (p in target)) next
+			print $0
+		}
+		END {
+			for (i = 1; i <= n; i++) {
+				p = arr[i]
+				if (p != "" && (p in bak_line)) print bak_line[p]
+			}
+		}
+	' "$bak" "$cur_input" >"$out_tmp" 2>/dev/null; then
+		rm -f "$out_tmp" 2>/dev/null || true
+		return 1
+	fi
+	return 0
+}
+
+restore_apk_world_exact() {
+	local dst="$1"
+	shift
+	local cur="$ROUTEX_ROOT/etc/apk/world" tmp="${ROUTEX_ROOT}/etc/apk/world.routex-restore.$$"
+	[ "$PM" = "apk" ] || return 0
+	if ! prepare_apk_world_merge "$dst" "$tmp" "$@"; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if [ -f "$cur" ] && cmp -s "$tmp" "$cur" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 0
+	fi
+	if ! mv -f "$tmp" "$cur" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	return 0
 }
 
 restore_pkg_db_exact() {
+	local match_mode="all"
+	case "${1:-}" in
+	--any)
+		match_mode="any"
+		shift
+		;;
+	--all)
+		match_mode="all"
+		shift
+		;;
+	esac
 	local dst="$1"
-	if [ "$PM" = "apk" ] && [ -f "$dst/apk.installed.bak" ]; then
-		cp -f "$dst/apk.installed.bak" "$ROUTEX_ROOT/lib/apk/db/installed" 2>/dev/null || return 1
-	elif [ "$PM" = "opkg" ] && [ -f "$dst/opkg.status.bak" ]; then
-		cp -f "$dst/opkg.status.bak" "$ROUTEX_ROOT/usr/lib/opkg/status" 2>/dev/null || return 1
+	shift
+	local pkgs="$*" cur="" bak="" tmp="" prev_cur="" cur_input=""
+	local need_cur_commit=0 has_world=0 world_cur="" world_tmp="" need_world_commit=0
+	if [ "$PM" = "apk" ]; then
+		cur="$ROUTEX_ROOT/lib/apk/db/installed"
+		bak="$dst/apk.installed.bak"
+		world_cur="$ROUTEX_ROOT/etc/apk/world"
+		if [ -f "$dst/apk.world.bak" ] || [ -f "$world_cur" ]; then
+			has_world=1
+		fi
+	elif [ "$PM" = "opkg" ]; then
+		cur="$ROUTEX_ROOT/usr/lib/opkg/status"
+		bak="$dst/opkg.status.bak"
+	else
+		return 0
 	fi
+	[ -r "$bak" ] && [ -s "$bak" ] || return 1
+	if [ -f "$cur" ] && [ ! -r "$cur" ]; then
+		return 1
+	fi
+	mkdir -p "${cur%/*}" 2>/dev/null || return 1
+	tmp="${cur}.routex-restore.$$"
+	if [ -z "$pkgs" ]; then
+		if ! cp -f "$bak" "$tmp" 2>/dev/null; then
+			rm -f "$tmp" 2>/dev/null || true
+			return 1
+		fi
+	else
+		cur_input="/dev/null"
+		[ -s "$cur" ] && cur_input="$cur"
+		if ! awk -v pm="$PM" -v pkgs="$pkgs" -v mode="$match_mode" '
+			BEGIN {
+				RS = ""
+				ORS = "\n\n"
+				n = split(pkgs, arr, " ")
+				need_count = 0
+				for (i = 1; i <= n; i++) {
+					if (arr[i] != "" && !(arr[i] in target)) {
+						target[arr[i]] = 1
+						need_count++
+					}
+				}
+				found_count = 0
+			}
+			function stanza_pkg(rec,    lines, m, j, line) {
+				m = split(rec, lines, "\n")
+				for (j = 1; j <= m; j++) {
+					line = lines[j]
+					if (pm == "apk" && substr(line, 1, 2) == "P:") return substr(line, 3)
+					if (pm == "opkg" && substr(line, 1, 9) == "Package: ") return substr(line, 10)
+				}
+				return ""
+			}
+			NR == FNR {
+				p = stanza_pkg($0)
+				if (p != "" && (p in target)) {
+					if (!(p in bak_rec)) found_count++
+					bak_rec[p] = $0
+				}
+				next
+			}
+			{
+				p = stanza_pkg($0)
+				if (p != "" && (p in target)) next
+				print $0
+			}
+			END {
+				if (mode == "any") {
+					if (found_count == 0) exit 2
+				} else {
+					if (need_count == 0 || found_count < need_count) exit 2
+				}
+				for (i = 1; i <= n; i++) {
+					p = arr[i]
+					if (p != "" && (p in bak_rec) && !(p in printed)) {
+						print bak_rec[p]
+						printed[p] = 1
+					}
+				}
+			}
+		' "$bak" "$cur_input" >"$tmp" 2>/dev/null; then
+			rm -f "$tmp" 2>/dev/null || true
+			return 1
+		fi
+	fi
+	if [ ! -s "$tmp" ]; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if [ ! -f "$cur" ] || ! cmp -s "$tmp" "$cur" 2>/dev/null; then
+		need_cur_commit=1
+	fi
+
+	# Prepare and validate apk world BEFORE committing installed
+	if [ "$has_world" = 1 ]; then
+		world_tmp="${world_cur}.routex-restore.$$"
+		# shellcheck disable=SC2086
+		if ! prepare_apk_world_merge "$dst" "$world_tmp" $pkgs; then
+			rm -f "$tmp" "$world_tmp" 2>/dev/null || true
+			return 1
+		fi
+		if [ ! -f "$world_cur" ] || ! cmp -s "$world_tmp" "$world_cur" 2>/dev/null; then
+			need_world_commit=1
+		fi
+	fi
+
+	if [ "$need_cur_commit" = 0 ] && [ "$need_world_commit" = 0 ]; then
+		rm -f "$tmp" "$world_tmp" 2>/dev/null || true
+		return 0
+	fi
+
+	if [ "$need_cur_commit" = 1 ]; then
+		if [ "$need_world_commit" = 1 ] && [ -f "$cur" ]; then
+			prev_cur="${cur}.routex-prev.$$"
+			if ! cp -f "$cur" "$prev_cur" 2>/dev/null; then
+				rm -f "$tmp" "$world_tmp" "$prev_cur" 2>/dev/null || true
+				return 1
+			fi
+		fi
+		if ! mv -f "$tmp" "$cur" 2>/dev/null; then
+			rm -f "$tmp" "$world_tmp" "$prev_cur" 2>/dev/null || true
+			return 1
+		fi
+	else
+		rm -f "$tmp" 2>/dev/null || true
+	fi
+
+	if [ "$need_world_commit" = 1 ]; then
+		if ! mv -f "$world_tmp" "$world_cur" 2>/dev/null; then
+			rm -f "$world_tmp" 2>/dev/null || true
+			if [ "$need_cur_commit" = 1 ]; then
+				if [ -n "$prev_cur" ] && [ -f "$prev_cur" ]; then
+					mv -f "$prev_cur" "$cur" 2>/dev/null || cp -f "$prev_cur" "$cur" 2>/dev/null || true
+				else
+					rm -f "$cur" 2>/dev/null || true
+				fi
+			fi
+			rm -f "$prev_cur" 2>/dev/null || true
+			return 1
+		fi
+	else
+		rm -f "$world_tmp" 2>/dev/null || true
+	fi
+
+	rm -f "$prev_cur" 2>/dev/null || true
 	return 0
 }
 
@@ -1685,7 +2033,10 @@ install_tachyon_core_binary() {
 		local had_sb_bin=0 had_sb_init=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha="" stopped_for_switch=0
 		rm -rf "$core_bak"
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
-		backup_pkg_db "$core_bak"
+		if ! backup_pkg_db "$core_bak"; then
+			warn "$(t 'Failed to back up package database before Tachyon Core switch' 'Не удалось сохранить базу пакетов перед переключением на Tachyon Core')"
+			return 1
+		fi
 		if [ "$PM" = "opkg" ]; then
 			mkdir -p "$core_bak/opkg-info"
 			cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/sing-box"* "$core_bak/opkg-info/" 2>/dev/null || true
@@ -1760,7 +2111,10 @@ install_tachyon_core_binary() {
 				cp -a "$core_bak/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
 			fi
 			if [ -n "$prev_sb_pkg" ]; then
-				restore_pkg_db_exact "$core_bak" || true
+				if ! restore_pkg_db_exact "$core_bak" "$prev_sb_pkg"; then
+					warn "$(t 'Failed to restore package database entry for %s; preserving backup' 'Не удалось восстановить запись базы пакетов для %s; резервная копия сохранена' "$prev_sb_pkg")"
+					cp -a "$core_bak" "$ROUTEX_ROOT/etc/routex/core-rollback-failed" 2>/dev/null || true
+				fi
 			fi
 			if [ "$had_sb_bin" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/bin"
@@ -1835,7 +2189,10 @@ install_sing_box_core_package() {
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
 	rm -rf "$core_bak"
 	mkdir -p "$core_bak"
-	backup_pkg_db "$core_bak"
+	if ! backup_pkg_db "$core_bak"; then
+		warn "$(t 'Failed to back up package database before sing-box switch' 'Не удалось сохранить базу пакетов перед переключением на sing-box')"
+		return 1
+	fi
 	if [ "$PM" = "opkg" ]; then
 		mkdir -p "$core_bak/opkg-info"
 		cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/tachyon-core"* "$core_bak/opkg-info/" 2>/dev/null || true
@@ -1899,7 +2256,10 @@ install_sing_box_core_package() {
 				cp -a "$core_bak/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
 			fi
 			if [ "$had_tc_pkg" = 1 ]; then
-				restore_pkg_db_exact "$core_bak" || true
+				if ! restore_pkg_db_exact "$core_bak" "tachyon-core"; then
+					warn "$(t 'Failed to restore package database entry for tachyon-core; preserving backup' 'Не удалось восстановить запись базы пакетов для tachyon-core; резервная копия сохранена')"
+					cp -a "$core_bak" "$ROUTEX_ROOT/etc/routex/core-rollback-failed" 2>/dev/null || true
+				fi
 			fi
 			if [ "$had_tc_bin" = 1 ]; then
 				mkdir -p "$ROUTEX_ROOT/usr/bin"
@@ -2089,6 +2449,12 @@ do_install_or_update() {
 
 	prepare_trafira_migration
 
+	local pre_install_pubkey=""
+	if [ -s "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" ]; then
+		pre_install_pubkey="$WORK/pre-install-signing.pub"
+		cp -f "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" "$pre_install_pubkey" 2>/dev/null || pre_install_pubkey=""
+	fi
+
 	step install "$(t 'Installing RouteX packages' 'Установка пакетов RouteX')"
 	write_update_state "installing"
 	if [ "$PM" = "apk" ]; then
@@ -2171,8 +2537,21 @@ do_install_or_update() {
 		fi
 	fi
 
-	finalize_trafira_migration
+	if [ -n "$pre_install_pubkey" ] && [ -s "$pre_install_pubkey" ] && [ -s "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" ]; then
+		local pre_pub_sha="" cur_pub_sha=""
+		pre_pub_sha=$(compute_sha256 "$pre_install_pubkey" 2>/dev/null || true)
+		cur_pub_sha=$(compute_sha256 "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" 2>/dev/null || true)
+		if [ -n "$pre_pub_sha" ] && [ -n "$cur_pub_sha" ] && [ "$pre_pub_sha" != "$cur_pub_sha" ]; then
+			mkdir -p "${ROUTEX_ROOT}${ROUTEX_PREV_PUBKEY_PATH%/*}" 2>/dev/null || true
+			cp -f "$pre_install_pubkey" "$ROUTEX_ROOT$ROUTEX_PREV_PUBKEY_PATH" 2>/dev/null || true
+			chmod 0644 "$ROUTEX_ROOT$ROUTEX_PREV_PUBKEY_PATH" 2>/dev/null || true
+		elif [ -n "$pre_pub_sha" ] && [ "$pre_pub_sha" = "$cur_pub_sha" ]; then
+			rm -f "$ROUTEX_ROOT$ROUTEX_PREV_PUBKEY_PATH" 2>/dev/null || true
+		fi
+	fi
+
 	clear_update_state
+	finalize_trafira_migration
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"
 	if ! command -v sing-box >/dev/null 2>&1 && ! command -v tachyon-core >/dev/null 2>&1; then
@@ -2181,6 +2560,10 @@ do_install_or_update() {
 }
 
 main() {
+	trap 'cleanup' EXIT
+	trap 'trap - EXIT; cleanup; exit 130' INT
+	trap 'trap - EXIT; cleanup; exit 143' TERM
+
 	setup_output
 	parse_args "$@"
 	pick_language

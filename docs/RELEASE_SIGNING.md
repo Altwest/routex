@@ -30,8 +30,18 @@ chmod 0644 release-signing.pub
 И в `install.sh`, и в `routex/files/usr/lib/routex/components/action.uc`:
 
 - Как только на роутере присутствует `/etc/routex/release-signing.pub` (или ключ встроен в `install.sh`), **строгая проверка `SHA256SUMS.sig` активна автоматически** — без передачи `ROUTEX_REQUIRE_SIGNATURE=1` и без ручного `ROUTEX_SIGNING_PUBKEY`.
-- При отсутствии `SHA256SUMS.sig`, битой подписи или подписи чужим ключом обновление **останавливается до замены пакетов**.
+- Проверяется подпись `SHA256SUMS.sig` **как для целевого релиза (`VERSION` / `latest_version`), так и для rollback-бандла предыдущей версии (`old_ver` / `prev_version`)**.
+- При отсутствии `SHA256SUMS.sig`, пустом ключе или подписи, битой подписи, изменённом манифесте или подписи чужим ключом обновление **останавливается до замены пакетов**.
 - Явный аварийный обход возможен только при ручном вмешательстве администратора (`--allow-unverified` или `ROUTEX_REQUIRE_SIGNATURE=0` без `ROUTEX_SIGNING_PUBKEY`).
+
+### Ротация ключа `K1 → K2` и автоматический откат (`/etc/routex/release-signing.prev.pub`)
+
+1. Ни CLI (`install.sh`), ни LuCI (`action.uc`) **не заменяют** локальный ключ `/etc/routex/release-signing.pub` автоматически из файла `release-signing.pub` в релизе. Новый ключ `K2` попадает на роутер **только** после верификации переходного релиза `N+1` (подписанного `K1`) и установки его пакета `routex`.
+2. Если после успешной установки верифицированного релиза `N+1` содержимое `/etc/routex/release-signing.pub` изменилось (`K1 → K2`), установщик (и LuCI self-update) автоматически сохраняет прежний ключ `K1` в `/etc/routex/release-signing.prev.pub` (путь переопределяется `ROUTEX_PREV_PUBKEY_PATH`).
+3. **Разделение ролей ключей:**
+   - **Целевые релизы (`N+2`, ...)** проверяются **строго активным ключом** (`/etc/routex/release-signing.pub` = `K2`). Файл `release-signing.prev.pub` для целевых релизов **никогда не используется** — новый релиз, подписанный старым `K1`, отклоняется.
+   - **Rollback-бандл (`old_ver` / `prev_version`)** сначала проверяется активным ключом `K2`, и только при отказе (и без ручного `ROUTEX_SIGNING_PUBKEY`) допускает проверку по `/etc/routex/release-signing.prev.pub` (`K1`). Это позволяет выполнять штатный автоматический откат с `N+2` (`K2`) обратно на `N+1` (`K1`) без ручных переменных окружения, сохраняя отказ при поддельной подписи (`K3`) или подменённом пакете.
+4. Как только постротационный релиз `N+2` (подписанный `K2`) успешно установлен и ключ больше не менялся, `/etc/routex/release-signing.prev.pub` автоматически удаляется (`K1` выводится из доверия).
 
 ## 3. Сборка подписанного релиза (`build.sh` и CI)
 
@@ -40,18 +50,20 @@ chmod 0644 release-signing.pub
 ```bash
 ROUTEX_SIGNING_PUBKEY=/path/to/release-signing.pub \
 ROUTEX_SIGNING_SECRET_KEY=/path/to/release-signing.sec \
-./build.sh 3.2.10 dist/release
+./build.sh 3.2.12 dist/release
 ```
 
 `build.sh` автоматически:
-1. Кладёт `/etc/routex/release-signing.pub` (права `0644`) в пакет `routex` (если `ROUTEX_EMBED_PUBKEY_IN_PACKAGE != 0`).
-2. Копирует `release-signing.pub` в каталог релиза и встраивает его в `dist/release/install.sh`.
-3. Включает `release-signing.pub` в `SHA256SUMS`.
-4. Подписывает `SHA256SUMS` → `SHA256SUMS.sig` (через `usign` из PATH/SDK или `openssl`) и **сразу проверяет подпись** перед завершением сборки.
+1. Определяет публичный ключ через `resolve_release_pubkey`: использует `ROUTEX_SIGNING_PUBKEY`, либо `routex/files/etc/routex/release-signing.pub`, либо для PEM-секрета автоматически выводит публичный ключ через `openssl pkey -pubout` (для `usign` требуется явный `.pub`).
+2. Запрещает самопротиворечивую сборку: если ключ встраивается (`ROUTEX_EMBED_PUBKEY_IN_PACKAGE != 0`), но `ROUTEX_SIGNING_SECRET_KEY` не задан, сборка прерывается (иначе релиз не содержал бы `SHA256SUMS.sig`).
+3. Кладёт `/etc/routex/release-signing.pub` (права `0644`) в пакет `routex` (если `ROUTEX_EMBED_PUBKEY_IN_PACKAGE != 0`), копирует `release-signing.pub` в каталог релиза и встраивает его в `dist/release/install.sh`.
+4. Включает `release-signing.pub` в `SHA256SUMS`.
+5. Подписывает `SHA256SUMS` → `SHA256SUMS.sig` (через `usign` из PATH/SDK или `openssl`) и **обязательно проверяет подпись** перед завершением сборки (для переходных релизов ротации `K1 → K2` поддерживается переменная `ROUTEX_SIGNING_VERIFY_PUBKEY=K1.pub`).
 
 В `.github/workflows/build.yml` используются:
 - Secret `ROUTEX_SIGNING_SECRET_KEY` — содержимое `release-signing.sec`.
-- Repository Variable `ROUTEX_SIGNING_PUBKEY` — содержимое `release-signing.pub`.
+- Repository Variable `ROUTEX_SIGNING_PUBKEY` — содержимое `release-signing.pub` (для переходного релиза — новый ключ `K2`).
+- Repository Variable `ROUTEX_SIGNING_VERIFY_PUBKEY` — опционально, старый ключ `K1` для самопроверки переходного релиза при ротации.
 - Repository Variable `ROUTEX_EMBED_PUBKEY_IN_PACKAGE` — опционально `0` на Этапе 1 (по умолчанию `1`).
 
 ## 4. Согласованный поэтапный план перехода (для одобрения владельцем)
