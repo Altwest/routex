@@ -667,7 +667,10 @@ rollback_trafira_migration() {
 		return 0
 	fi
 
-	write_update_state "rolling_back"
+	if ! write_update_state "rolling_back"; then
+		warn "$(t 'Failed to record rolling_back state in update journal; preserving rollback materials' 'Не удалось записать этап rolling_back в журнал состояния; материалы отката будут сохранены')"
+		rb_ok=0
+	fi
 	warn "$(t 'Rolling back to previous Trafira package and service state offline' 'Офлайн-откат к прежним пакетам, настройкам и состоянию сервиса Trafira')"
 	# Only remove RouteX when this was a pure Trafira -> RouteX migration (no prior RouteX update rollback).
 	if [ "${ROLLBACK_READY:-0}" != 1 ]; then
@@ -791,16 +794,18 @@ rollback_trafira_migration() {
 	fi
 	if [ "$rb_ok" = 1 ]; then
 		TRAFIRA_ROLLBACK_CONFIRMED=1
-		if [ "${ROLLBACK_READY:-0}" != 1 ] || [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
-			if [ -n "$rb" ]; then
-				rm -rf "$rb" 2>/dev/null || true
-				TRAFIRA_RB_DIR=""
-			fi
-		fi
 		if [ "${ROLLBACK_READY:-0}" != 1 ]; then
-			clear_update_state
-			if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
-				rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
+			if ! clear_update_state; then
+				TRAFIRA_ROLLBACK_CONFIRMED=0
+				warn "$(t 'Trafira rollback restored, but update state could not be cleared; preserving rollback materials in %s' 'Trafira восстановлена, но журнал состояния не удалось очистить; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
+			else
+				if [ -n "$rb" ]; then
+					rm -rf "$rb" 2>/dev/null || true
+					TRAFIRA_RB_DIR=""
+				fi
+				if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
+					rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
+				fi
 			fi
 		fi
 	else
@@ -1085,18 +1090,35 @@ write_update_state() {
 clear_update_state() {
 	local sdir
 	sdir=$(update_state_dir)
-	rm -rf "$sdir" 2>/dev/null || true
-	STATE_LOCKED=0
+	rm -f "$sdir/state" "$sdir/state.json" 2>/dev/null || true
+	if [ ! -e "$sdir/state" ] && [ ! -e "$sdir/state.json" ]; then
+		rm -rf "$sdir" 2>/dev/null || true
+	fi
+	if [ ! -d "$sdir/op.lock" ]; then
+		STATE_LOCKED=0
+	fi
+	if [ -e "$sdir" ]; then
+		warn "$(t 'Failed to remove update state directory %s' 'Не удалось удалить каталог состояния обновления %s' "$sdir")"
+		return 1
+	fi
+	return 0
 }
 
 cleanup_dual_rollback_state() {
 	if [ "${ROLLBACK_READY:-0}" = 1 ] && [ "${TRAFIRA_PRESENT:-0}" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" = 1 ]; then
-		clear_update_state
+		if clear_update_state; then
+			if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
+				rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+				TRAFIRA_RB_DIR=""
+			fi
+		else
+			warn "$(t 'Rollback succeeded, but update state directory could not be cleared; preserving rollback materials' 'Откат выполнен, но каталог состояния обновления не удалось очистить; материалы отката сохранены')"
+		fi
 	fi
 }
 
 recover_interrupted_update() {
-	local sdir sfile jfile rec_ok
+	local sdir sfile jfile rec_ok rec_state_ok=1
 	local STATE_OWNER="cli" STATE_PHASE="" STATE_ROUTEX_ROLLBACK_READY=""
 	local STATE_OLD_VER=""
 	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
@@ -1166,8 +1188,11 @@ recover_interrupted_update() {
 	fi
 
 	case "$STATE_PHASE" in
-	prepared | "")
-		clear_update_state
+	prepared | completed | "")
+		if ! clear_update_state; then
+			release_state_lock
+			fail 1 "$(t 'Failed to clear stale update state directory %s; aborting before modifying system' 'Не удалось очистить устаревший каталог состояния %s; операция прервана до изменения системы' "$sdir")"
+		fi
 		return 0
 		;;
 	trafira_migrating | trafira_removed | installing | backend_installed | rolling_back)
@@ -1201,16 +1226,27 @@ recover_interrupted_update() {
 		fi
 		if [ "$TRAFIRA_PRESENT" = 1 ]; then
 			TRAFIRA_MIGRATION_ACTIVE=1
-			write_update_state "rolling_back" || true
+			if ! write_update_state "rolling_back"; then
+				warn "$(t 'Failed to record rolling_back state during interrupted recovery; preserving rollback materials' 'Не удалось записать этап rolling_back при восстановлении; материалы отката будут сохранены')"
+				rec_state_ok=0
+			fi
 			rollback_trafira_migration
 		fi
 
 		rec_ok=1
+		[ "$rec_state_ok" = 1 ] || rec_ok=0
 		[ "$ROLLBACK_READY" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
 		[ "$TRAFIRA_PRESENT" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
 
 		if [ "$rec_ok" = 1 ]; then
-			clear_update_state
+			if ! clear_update_state; then
+				release_state_lock
+				fail 4 "$(t 'Interrupted update restored, but failed to clear state directory %s' 'Прерванное обновление восстановлено, но не удалось очистить каталог состояния %s' "$sdir")"
+			fi
+			if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
+				rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+				TRAFIRA_RB_DIR=""
+			fi
 			info "$(t 'Interrupted update recovery completed; previous state (%s) is consistent' 'Восстановление после прерванного обновления завершено; прежнее состояние (%s) согласовано' "${STATE_OLD_VER:-trafira}")"
 			return 2
 		fi
@@ -1244,8 +1280,9 @@ prepare_update_rollback_bundle() {
 
 	acquire_state_lock
 	step rollback-prep "$(t 'Preparing rollback bundle for RouteX %s' 'Подготовка комплекта восстановления RouteX %s' "$old_ver")"
-	rm -rf "$ROLLBACK_DIR"
-	mkdir -p "$ROLLBACK_DIR"
+	rm -rf "$ROLLBACK_DIR" 2>/dev/null || true
+	mkdir -p "$ROLLBACK_DIR" 2>/dev/null ||
+		fail 1 "$(t 'Cannot prepare rollback directory %s; aborting before modifying system' 'Невозможно подготовить каталог восстановления %s; обновление прервано до изменения системы' "$ROLLBACK_DIR")"
 
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		ROLLBACK_CFG_BACKUP="$ROLLBACK_DIR/routex.config.backup"
@@ -1323,7 +1360,9 @@ prepare_update_rollback_bundle() {
 	fi
 
 	ROLLBACK_READY=1
-	write_update_state "prepared"
+	if ! write_update_state "prepared"; then
+		fail 1 "$(t 'Failed to persist prepared state in update journal; aborting before modifying system' 'Не удалось записать этап prepared в журнал состояния; операция прервана до изменения системы')"
+	fi
 }
 
 pkg_install_rollback_files() {
@@ -1341,7 +1380,10 @@ rollback_failed_update() {
 	ROLLBACK_CONFIRMED=0
 	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
 
-	write_update_state "rolling_back"
+	if ! write_update_state "rolling_back"; then
+		warn "$(t 'Failed to record rolling_back state in update journal; preserving rollback materials' 'Не удалось записать этап rolling_back в журнал состояния; материалы отката будут сохранены')"
+		rb_ok=0
+	fi
 	warn "$(t 'Original update error: %s' 'Исходная ошибка обновления: %s' "$orig_reason")"
 	warn "$(t 'Rolling back RouteX to previous version %s' 'Откат RouteX к предыдущей версии %s' "$ROLLBACK_OLD_VER")"
 
@@ -1436,9 +1478,15 @@ rollback_failed_update() {
 	if [ "$rb_ok" = 1 ]; then
 		ROLLBACK_CONFIRMED=1
 		if [ "${TRAFIRA_PRESENT:-0}" != 1 ]; then
-			clear_update_state
+			if ! clear_update_state; then
+				ROLLBACK_CONFIRMED=0
+			fi
 		fi
-		info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
+		if [ "$ROLLBACK_CONFIRMED" = 1 ]; then
+			info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
+		else
+			warn "$(t 'Rollback result: restored RouteX %s, but failed to clear update state directory' 'Результат отката: RouteX %s восстановлен, но не удалось очистить каталог состояния обновления' "$ROLLBACK_OLD_VER")"
+		fi
 	else
 		ROLLBACK_CONFIRMED=0
 		warn "$(t 'Rollback result: automatic rollback to RouteX %s encountered errors; rollback materials preserved; check %s' 'Результат отката: при автоматическом откате к RouteX %s возникли ошибки; материалы восстановления сохранены; проверьте %s' "$ROLLBACK_OLD_VER" "$LOG")"
@@ -2440,7 +2488,9 @@ do_install_or_update() {
 
 	UPDATE_WAS_RUNNING="$was_running"
 	UPDATE_WAS_ENABLED="$was_enabled"
-	prepare_update_rollback_bundle "$old_ver" "$old_app_ver" "$old_i18n_ver"
+	if ! prepare_update_rollback_bundle "$old_ver" "$old_app_ver" "$old_i18n_ver"; then
+		fail 1 "$(t 'Failed to prepare rollback bundle; aborting before modifying system' 'Не удалось подготовить комплект восстановления; обновление прервано до изменения системы')"
+	fi
 
 	if [ -s "$ROUTEX_ROOT/etc/config/routex" ]; then
 		cfg_backup="$WORK/routex.config.backup"
@@ -2456,7 +2506,14 @@ do_install_or_update() {
 	fi
 
 	step install "$(t 'Installing RouteX packages' 'Установка пакетов RouteX')"
-	write_update_state "installing"
+	if ! write_update_state "installing"; then
+		if [ "$TRAFIRA_PRESENT" = 1 ]; then
+			rollback_failed_update "Failed to persist installing state in update journal" "$was_running" "$was_enabled"
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+		fi
+		fail 1 "$(t 'Failed to persist installing state in update journal; aborting before installing packages' 'Не удалось записать этап установки в журнал состояния; операция прервана до установки пакетов')"
+	fi
 	if [ "$PM" = "apk" ]; then
 		if [ -f "$WORK/$pkg_i18n" ]; then
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
@@ -2480,7 +2537,12 @@ do_install_or_update() {
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
 		fi
-		write_update_state "backend_installed"
+		if ! write_update_state "backend_installed"; then
+			rollback_failed_update "Failed to persist backend_installed state after installing $pkg_backend" "$was_running" "$was_enabled"
+			rollback_trafira_migration
+			cleanup_dual_rollback_state
+			fail 3 "$(t 'Failed to persist backend_installed state in update journal' 'Не удалось записать этап backend_installed в журнал состояния')"
+		fi
 		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
 			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
@@ -2550,7 +2612,16 @@ do_install_or_update() {
 		fi
 	fi
 
-	clear_update_state
+	local state_completed=0
+	if write_update_state "completed"; then
+		state_completed=1
+	fi
+	if ! clear_update_state; then
+		if [ "$state_completed" != 1 ] && [ -s "$(update_state_dir)/state" ]; then
+			fail 4 "$(t 'RouteX %s passed health check, but failed to finalize or clear update state journal; next run will recover from the journal; rollback materials preserved in %s' 'RouteX %s прошёл проверку состояния, но не удалось зафиксировать завершение или очистить журнал состояния; следующий запуск выполнит восстановление по журналу; материалы отката сохранены в %s' "$VERSION" "$(update_state_dir)")"
+		fi
+		warn "$(t 'RouteX %s installed, but failed to clear update state directory; remove %s manually if needed' 'RouteX %s установлен, но не удалось очистить каталог состояния обновления; при необходимости удалите %s вручную' "$VERSION" "$(update_state_dir)")"
+	fi
 	finalize_trafira_migration
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"

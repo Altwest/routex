@@ -1575,6 +1575,9 @@ disable)
 	exit 0
 	;;
 start)
+	if [ "\${MOCK_TRAFIRA_START_FAIL:-0}" = 1 ]; then
+		exit 1
+	fi
 	: >"$SB/trafira.running"
 	exit 0
 	;;
@@ -2463,6 +2466,288 @@ EOF
 	assert_eq "$rc" "0" "t67e successful update to 3.2.8 (K2) succeeds"
 	assert_eq "$([ -e "$SB_ROOT/etc/routex/release-signing.prev.pub" ] && echo exists || echo retired)" "retired" "t67e previous key K1 is retired once post-rotation 3.2.8 succeeds"
 fi
+
+# ------------------------------------------------------------------------------
+# Helper: fail write_update_state atomic mv commit for a specific STATE_PHASE
+# ------------------------------------------------------------------------------
+install_mock_state_mv_fail() {
+	local target_phase="$1"
+	cat >"$SB_BIN/mv" <<EOF
+#!/bin/sh
+case "\$*" in
+*"/update-state/state")
+	if [ -f "\$2" ] && grep -Fq "STATE_PHASE=${target_phase}" "\$2" 2>/dev/null; then
+		echo "mv: simulated ENOSPC on state commit (${target_phase})" >&2
+		exit 1
+	fi
+	;;
+esac
+exec "$SYS_BIN/mv" "\$@"
+EOF
+	chmod 0755 "$SB_BIN/mv"
+}
+
+# ------------------------------------------------------------------------------
+# Test 68: prepare_update_rollback_bundle aborts if write_update_state "prepared" fails
+# ------------------------------------------------------------------------------
+setup_sandbox "t68_prepared_state_write_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+install_mock_state_mv_fail "prepared"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t68 write_update_state prepared failure aborts immediately with exit 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:" "t68 no package installed when prepared state write fails"
+ver_t68=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t68" "3.2.6" "t68 routex remains at 3.2.6 when prepared state write fails"
+assert_eq "$(find "$SB_ROOT/etc/routex/update-state" -name 'state.tmp*' 2>/dev/null | head -n 1)" "" "t68 failed prepared state write cleans up state.tmp"
+rm -f "$SB_BIN/mv"
+
+# ------------------------------------------------------------------------------
+# Test 69: do_install_or_update state write failures (installing & backend_installed)
+# ------------------------------------------------------------------------------
+# 69a: write_update_state "installing" fails (no Trafira) -> aborts before pkg_install_files
+setup_sandbox "t69a_installing_state_write_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+install_mock_state_mv_fail "installing"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t69a write_update_state installing failure aborts with exit 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:" "t69a no package installed when installing state write fails"
+ver_t69a=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t69a" "3.2.6" "t69a routex remains at 3.2.6"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=prepared" "t69a prior prepared state remains intact"
+rm -f "$SB_BIN/mv"
+
+# 69b: write_update_state "backend_installed" fails after routex_3.2.7.ipk -> rolls back to 3.2.6
+setup_sandbox "t69b_backend_installed_state_write_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+install_mock_state_mv_fail "backend_installed"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "t69b write_update_state backend_installed failure triggers rollback and exits 3"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:luci-app-routex_3.2.7.ipk" "t69b luci-app-routex is NOT installed without backend_installed state"
+ver_t69b=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t69b" "3.2.6" "t69b rollback downgraded routex back to 3.2.6"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t69b confirmed rollback cleans update-state"
+rm -f "$SB_BIN/mv"
+
+# ------------------------------------------------------------------------------
+# Test 70: rollback_failed_update preserves rollback materials when rolling_back state write fails
+# ------------------------------------------------------------------------------
+setup_sandbox "t70_rollback_failed_update_state_write_fail" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+install_mock_state_mv_fail "rolling_back"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_FAIL_PKG="luci-app-routex_3.2.7.ipk" MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "3" "t70 failed update with rolling_back state write error exits 3"
+ver_t70=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t70" "3.2.6" "t70 best-effort rollback still restores routex 3.2.6"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t70 update-state/state preserved when rolling_back state write fails"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo missing)" "preserved" "t70 rollback bundle preserved when rolling_back state write fails"
+rm -f "$SB_BIN/mv"
+
+# ------------------------------------------------------------------------------
+# Test 71: rollback_trafira_migration & recover_interrupted_update preserve materials
+#          and return error when rolling_back state write fails
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t71_trafira_rollback_state_write_fail"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_DISABLE=1 run_installer >/dev/null 2>&1 || rc=$?
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+install_mock_state_mv_fail "rolling_back"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "4" "t71 recovery returns exit 4 when rolling_back state write fails"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t71 best-effort rollback still restarts Trafira"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t71 best-effort rollback still re-enables Trafira"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t71 update-state/state preserved when rolling_back state write fails"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo missing)" "preserved" "t71 trafira-rollback preserved when rolling_back state write fails"
+rm -f "$SB_BIN/mv"
+
+# ------------------------------------------------------------------------------
+# Test 72: do_install_or_update rolls back Trafira if write_update_state "installing" fails
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t72_trafira_installing_state_write_fail"
+install_mock_state_mv_fail "installing"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t72 installing state write failure during Trafira migration exits 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.7.ipk" "t72 RouteX packages NOT installed when installing state write fails"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t72 Trafira service rolled back to running"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t72 Trafira autostart rolled back to enabled"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t72 Trafira package restored in opkg status"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t72 confirmed Trafira rollback cleans update-state"
+rm -f "$SB_BIN/mv"
+
+# ------------------------------------------------------------------------------
+# Helper: fail rm on /etc/routex/update-state paths to simulate clear_update_state failure
+# ------------------------------------------------------------------------------
+install_mock_state_rm_fail() {
+	cat >"$SB_BIN/rm" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do
+	case "\$_arg" in
+	*"/update-state" | *"/update-state/state" | *"/update-state/state.json")
+		echo "rm: simulated EROFS on update-state (\$_arg)" >&2
+		exit 1
+		;;
+	esac
+done
+exec "$SYS_BIN/rm" "\$@"
+EOF
+	chmod 0755 "$SB_BIN/rm"
+}
+
+# ------------------------------------------------------------------------------
+# Test 73: clear_update_state failure after healthy install & after Trafira rollback
+# ------------------------------------------------------------------------------
+# 73a: Healthy 3.2.6 -> 3.2.7 install, clear_update_state fails -> rerun does NOT roll back
+setup_sandbox "t73a_clear_state_fail_after_healthcheck" "opkg"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+install_mock_state_rm_fail
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t73a healthy update still succeeds when clear_update_state fails"
+ver_t73a=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t73a" "3.2.7" "t73a routex upgraded to 3.2.7"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=completed" "t73a state journal finalized to completed before clear_update_state"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo missing)" "preserved" "t73a rollback dir not partially stripped while state file remains"
+rm -f "$SB_BIN/rm"
+: >"$SB_EVENTS"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t73a rerun after completed state succeeds cleanly"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.6.ipk" "t73a rerun does NOT roll back completed 3.2.7 install"
+ver_t73a_rerun=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t73a_rerun" "3.2.7" "t73a routex stays at 3.2.7 after rerun"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t73a rerun clears stale completed update-state"
+
+# 73b: Dual RouteX (3.2.6) + Trafira where both completed-state write AND clear_update_state fail ->
+#      exits non-zero with explicit diagnostic, preserves journal & both rollback bundles,
+#      and rerun after fault removal recovers cleanly from the journal
+setup_stateful_trafira_sandbox "t73b_active_journal_keeps_both_rb"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/etc/routex"
+printf 'original-routex-3.2.6-config\n' >"$SB_ROOT/etc/config/routex"
+install_mock_state_mv_fail "completed"
+install_mock_state_rm_fail
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/t73b.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t73b exits 4 when completed write and clear_update_state both fail"
+assert_file_contains "$SB/t73b.log" "passed health check, but failed to finalize or clear update state journal; next run will recover from the journal" "t73b prints explicit diagnostic that next run will recover from journal"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo exists || echo missing)" "exists" "t73b active state journal remains on disk"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo deleted)" "preserved" "t73b RouteX rollback bundle preserved"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo deleted)" "preserved" "t73b Trafira rollback bundle preserved"
+rm -f "$SB_BIN/mv" "$SB_BIN/rm"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >"$SB/t73b_rerun.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t73b rerun after fault removal recovers cleanly from active journal"
+ver_t73b_rerun=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t73b_rerun" "3.2.6" "t73b rerun recovers RouteX back to 3.2.6 via journal"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t73b rerun recovers Trafira service to running"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t73b rerun recovers Trafira autostart to enabled"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t73b rerun restores Trafira package"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t73b rerun cleans update-state after recovery"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t73b rerun cleans trafira-rollback after recovery"
+
+# 73c: Confirmed Trafira rollback where clear_update_state fails ->
+#      trafira-rollback is NOT deleted before update-state is cleared; retry cleans both
+setup_stateful_trafira_sandbox "t73c_trafira_rollback_clear_state_fail"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_KILL_AFTER_DISABLE=1 run_installer >/dev/null 2>&1 || rc=$?
+rm -rf "$SB_ROOT/tmp"/* "$SB_ROOT/var/lock/routex-install.lock"
+install_mock_state_rm_fail
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "4" "t73c Trafira recovery exits 4 when update-state cannot be cleared"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t73c Trafira service restored"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t73c Trafira autostart restored"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t73c update-state/state preserved on clear failure"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo deleted)" "preserved" "t73c trafira-rollback NOT deleted before update-state is cleared"
+rm -f "$SB_BIN/rm"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t73c retry recovery succeeds once update-state can be cleared"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t73c retry cleans update-state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t73c retry cleans trafira-rollback"
+
+# ------------------------------------------------------------------------------
+# Test 74: Dual RouteX (3.2.6) + Trafira present; write_update_state "installing" fails
+#          (ROLLBACK_READY=1 and TRAFIRA_PRESENT=1)
+# ------------------------------------------------------------------------------
+# 74a: Both rollbacks succeed -> both states restored, target 3.2.7 NOT installed, both bundles cleaned
+setup_stateful_trafira_sandbox "t74a_dual_installing_state_fail"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/etc/routex"
+printf 'original-routex-3.2.6-config\n' >"$SB_ROOT/etc/config/routex"
+install_mock_state_mv_fail "installing"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t74a dual RouteX+Trafira installing state write failure exits 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.7.ipk" "t74a target RouteX 3.2.7 NOT installed"
+ver_t74a=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t74a" "3.2.6" "t74a RouteX remains at 3.2.6"
+assert_file_contains "$SB_ROOT/etc/config/routex" "original-routex-3.2.6-config" "t74a original /etc/config/routex restored"
+assert_eq "$([ -f "$SB/trafira.running" ] && echo up || echo down)" "up" "t74a Trafira service restored to running"
+assert_eq "$([ -f "$SB/trafira.enabled" ] && echo on || echo off)" "on" "t74a Trafira autostart restored to enabled"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Package: trafira" "t74a Trafira package restored in opkg status"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/update-state" ] && echo exists || echo cleaned)" "cleaned" "t74a dual confirmed rollback cleans update-state"
+assert_eq "$([ -e "$SB_ROOT/etc/routex/trafira-rollback" ] && echo exists || echo cleaned)" "cleaned" "t74a dual confirmed rollback cleans trafira-rollback"
+rm -f "$SB_BIN/mv"
+
+# 74b: Dual rollback where RouteX rollback confirms (ROLLBACK_CONFIRMED=1) but Trafira start fails
+#      (TRAFIRA_ROLLBACK_CONFIRMED=0) -> BOTH rollback bundles preserved!
+setup_stateful_trafira_sandbox "t74b_dual_partial_confirm_preserves_both"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/etc/routex"
+printf 'original-routex-3.2.6-config\n' >"$SB_ROOT/etc/config/routex"
+install_mock_state_mv_fail "installing"
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 MOCK_TRAFIRA_START_FAIL=1 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t74b dual installing state write failure with Trafira start failure exits 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.7.ipk" "t74b target RouteX 3.2.7 NOT installed"
+ver_t74b=$(awk 'BEGIN{RS=""} $0 ~ /Package: routex(\n|$)/ { if (match($0, /Version: [^\n]+/)) { print substr($0, RSTART+9, RLENGTH-9); exit } }' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$ver_t74b" "3.2.6" "t74b RouteX remains at 3.2.6"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo deleted)" "preserved" "t74b RouteX rollback bundle preserved while Trafira rollback unconfirmed"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo deleted)" "preserved" "t74b Trafira rollback bundle preserved while Trafira rollback unconfirmed"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/state" ] && echo preserved || echo missing)" "preserved" "t74b update-state/state preserved for recovery"
+rm -f "$SB_BIN/mv"
+
+# 74c: Dual rollback where BOTH sides confirm, but clear_update_state fails ->
+#      BOTH rollback bundles remain preserved until state is cleared!
+setup_stateful_trafira_sandbox "t74c_dual_clear_state_fail_preserves_both"
+printf 'Package: routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+printf 'Package: luci-app-routex\nVersion: 3.2.6\nStatus: install user installed\n\n' >>"$SB_ROOT/usr/lib/opkg/status"
+mkdir -p "$SB_ROOT/etc/routex"
+printf 'original-routex-3.2.6-config\n' >"$SB_ROOT/etc/config/routex"
+install_mock_state_mv_fail "installing"
+install_mock_state_rm_fail
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 MOCK_ROUTEX_ENABLED=0 \
+	run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t74c dual installing state write failure with clear_update_state failure exits 1"
+assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.7.ipk" "t74c target RouteX 3.2.7 NOT installed"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo deleted)" "preserved" "t74c RouteX rollback bundle preserved when clear_update_state fails"
+assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo deleted)" "preserved" "t74c Trafira rollback bundle preserved when clear_update_state fails"
+rm -f "$SB_BIN/mv" "$SB_BIN/rm"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
