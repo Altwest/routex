@@ -299,6 +299,129 @@ EOF
 	echo "[PASS] LuCI action.uc key rotation K1 -> K2 & rollback prev.pub verified"
 fi
 
+echo "[*] Checking LuCI action.uc & updater.uc external download SHA256 checks under real ucode..."
+EXT_DL_DIR="$TMP_SUB/luci-ext-dl"
+mkdir -p "$EXT_DL_DIR/tmp" "$EXT_DL_DIR/mirror" "$EXT_DL_DIR/bin"
+printf 'valid-component-payload\n' >"$EXT_DL_DIR/mirror/comp.ipk"
+VALID_COMP_SHA=$(sha256sum "$EXT_DL_DIR/mirror/comp.ipk" | awk '{print tolower($1)}')
+printf 'tampered-component-payload\n' >"$EXT_DL_DIR/mirror/tampered.ipk"
+printf 'tampered-zip-payload\n' >"$EXT_DL_DIR/mirror/zapret.zip"
+
+cat >"$EXT_DL_DIR/bin/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	-m | --connect-timeout | --max-time | --speed-limit | --speed-time | --retry | --retry-delay | -H | -A | -w | -x | --proxy) shift 2 ;;
+	-*) shift ;;
+	*) url="$1"; shift ;;
+	esac
+done
+src="${url#mock://}"
+if [ -f "$src" ]; then
+	cp "$src" "$out"
+	exit 0
+fi
+exit 22
+EOF
+cat >"$EXT_DL_DIR/bin/unzip" <<EOF
+#!/bin/sh
+echo "UNZIP_CALLED \$*" >>"$EXT_DL_DIR/unzip.events"
+exit 1
+EOF
+chmod 0755 "$EXT_DL_DIR/bin/curl" "$EXT_DL_DIR/bin/unzip"
+
+# 1. updater.uc release-asset-digest-by-url extracts valid sha256 from object and array, rejects invalid/missing
+printf '{"assets":[{"browser_download_url":"https://example/a.ipk","digest":"sha256:%s"},{"browser_download_url":"https://example/bad.ipk","digest":"sha256:short"}]}\n' "$VALID_COMP_SHA" \
+	| ucode -L "$LIB_DIR" "$LIB_DIR/components/updater.uc" release-asset-digest-by-url "https://example/a.ipk" | grep -qx "$VALID_COMP_SHA"
+printf '[{"assets":[{"browser_download_url":"https://example/arr.ipk","digest":"sha256:%s"}]}]\n' "$VALID_COMP_SHA" \
+	| ucode -L "$LIB_DIR" "$LIB_DIR/components/updater.uc" release-asset-digest-by-url "https://example/arr.ipk" | grep -qx "$VALID_COMP_SHA"
+BAD_DIGEST_OUT=$(printf '{"assets":[{"browser_download_url":"https://example/bad.ipk","digest":"sha256:short"}]}\n' \
+	| ucode -L "$LIB_DIR" "$LIB_DIR/components/updater.uc" release-asset-digest-by-url "https://example/bad.ipk")
+[ -z "$BAD_DIGEST_OUT" ] || { echo "[FAIL] updater.uc accepted malformed digest" >&2; exit 1; }
+echo "[PASS] updater.uc release-asset-digest-by-url validates 64-hex sha256 digests"
+
+# 2. action.uc verify_downloaded_asset_sha256, download_release_package & download_and_extract_zip_package
+awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$EXT_DL_DIR/action_ext_dl_harness.uc"
+cat >>"$EXT_DL_DIR/action_ext_dl_harness.uc" <<'EOF'
+tmp_dir = getenv("TEST_EXT_TMP");
+let valid_file = getenv("TEST_EXT_MIRROR") + "/comp.ipk";
+let tampered_file = getenv("TEST_EXT_MIRROR") + "/tampered.ipk";
+let zip_file = getenv("TEST_EXT_MIRROR") + "/zapret.zip";
+let valid_sha = getenv("TEST_EXT_SHA");
+
+let res_ok = download_release_package({
+	arch: "x86_64",
+	package_name: "ok.ipk",
+	package_url: "mock://" + valid_file,
+	version: "1.0.0",
+	asset_sha256: valid_sha
+});
+if (res_ok == null || !file_exists(res_ok.file)) {
+	warn("valid artifact rejected\n");
+	exit(11);
+}
+
+let res_tampered = download_release_package({
+	arch: "x86_64",
+	package_name: "tampered.ipk",
+	package_url: "mock://" + tampered_file,
+	version: "1.0.0",
+	asset_sha256: valid_sha
+});
+if (res_tampered != null || file_exists(tmp_dir + "/tampered.ipk")) {
+	warn("tampered artifact was not rejected/removed\n");
+	exit(12);
+}
+
+let res_missing = download_release_package({
+	arch: "x86_64",
+	package_name: "missing.ipk",
+	package_url: "mock://" + valid_file,
+	version: "1.0.0",
+	asset_sha256: ""
+});
+if (res_missing != null || file_exists(tmp_dir + "/missing.ipk")) {
+	warn("artifact with missing digest was not rejected/removed\n");
+	exit(13);
+}
+
+let res_zip_tampered = download_and_extract_zip_package({
+	arch: "x86_64",
+	bundle_name: "zapret-tampered.zip",
+	bundle_url: "mock://" + zip_file,
+	version: "1.0.0",
+	asset_sha256: valid_sha
+}, "zapret");
+if (res_zip_tampered != null || file_exists(tmp_dir + "/zapret-tampered.zip")) {
+	warn("tampered zip bundle was not rejected/removed\n");
+	exit(14);
+}
+
+let res_zip_missing = download_and_extract_zip_package({
+	arch: "x86_64",
+	bundle_name: "zapret-missing.zip",
+	bundle_url: "mock://" + zip_file,
+	version: "1.0.0",
+	asset_sha256: ""
+}, "zapret");
+if (res_zip_missing != null || file_exists(tmp_dir + "/zapret-missing.zip")) {
+	warn("zip bundle with missing digest was not rejected/removed\n");
+	exit(15);
+}
+exit(0);
+EOF
+: >"$EXT_DL_DIR/unzip.events"
+PATH="$EXT_DL_DIR/bin:$PATH" TEST_EXT_TMP="$EXT_DL_DIR/tmp" TEST_EXT_MIRROR="$EXT_DL_DIR/mirror" TEST_EXT_SHA="$VALID_COMP_SHA" \
+	ucode -L "$LIB_DIR" "$EXT_DL_DIR/action_ext_dl_harness.uc"
+if grep -Fq "UNZIP_CALLED" "$EXT_DL_DIR/unzip.events"; then
+	echo "[FAIL] unzip was called on tampered/unverified zip bundle" >&2
+	exit 1
+fi
+echo "[PASS] LuCI action.uc accepts valid artifact and rejects tampered/unverified downloads before unzip/install"
+
 echo "[*] Checking LuCI action.uc package DB merge functions under real ucode..."
 DB_TEST_DIR="$TMP_SUB/luci-db-merge"
 mkdir -p "$DB_TEST_DIR"

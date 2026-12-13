@@ -73,7 +73,7 @@ USE_WRAPPERS=0
 case "$(uname -s 2>/dev/null || true)" in
 MINGW* | MSYS* | CYGWIN*) USE_WRAPPERS=1 ;;
 esac
-for tool in sh awk sed grep sha256sum openssl usign mktemp rm cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill tar stat; do
+for tool in sh awk sed grep sha256sum openssl usign mktemp rm rmdir cp mv mkdir cat chmod tee tr sleep find head tail cut printf kill tar gzip uname stat; do
 	tool_path=$(command -v "$tool" 2>/dev/null || true)
 	if [ -n "$tool_path" ] && [ -x "$tool_path" ]; then
 		if [ "$USE_WRAPPERS" = 1 ]; then
@@ -2748,6 +2748,952 @@ assert_file_not_contains "$SB_EVENTS" "opkg_install:routex_3.2.7.ipk" "t74c targ
 assert_eq "$([ -d "$SB_ROOT/etc/routex/update-state/rollback" ] && echo preserved || echo deleted)" "preserved" "t74c RouteX rollback bundle preserved when clear_update_state fails"
 assert_eq "$([ -d "$SB_ROOT/etc/routex/trafira-rollback" ] && echo preserved || echo deleted)" "preserved" "t74c Trafira rollback bundle preserved when clear_update_state fails"
 rm -f "$SB_BIN/mv" "$SB_BIN/rm"
+
+# ------------------------------------------------------------------------------
+# Test 75: --uninstall --purge cleans only RouteX-owned paths and preserves
+#          unrelated /tmp/routex* files and symlink targets (sandboxed only)
+# ------------------------------------------------------------------------------
+setup_sandbox "t75_purge_scoped_cleanup" "opkg"
+{
+	printf 'Package: routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: luci-app-routex\nVersion: 3.2.7\nStatus: install user installed\n\n'
+	printf 'Package: luci-i18n-routex-ru\nVersion: 3.2.7\nStatus: install user installed\n\n'
+} >>"$SB_ROOT/usr/lib/opkg/status"
+
+# RouteX-owned config, state, and runtime temp paths that --purge must remove
+printf 'routex-cfg\n' >"$SB_ROOT/etc/config/routex"
+mkdir -p \
+	"$SB_ROOT/etc/routex/subdir" \
+	"$SB_ROOT/var/run/routex/ui-state" \
+	"$SB_ROOT/tmp/run/routex/ui-state" \
+	"$SB_ROOT/tmp/routex" \
+	"$SB_ROOT/tmp/routex-bytecode" \
+	"$SB_ROOT/tmp/routex-backup" \
+	"$SB_ROOT/tmp/routex-rule-cache.1234" \
+	"$SB_ROOT/tmp/routex-updates.abc123" \
+	"$SB_ROOT/tmp/routex-gaming-plan-1a-2b" \
+	"$SB_ROOT/tmp/routex-section-nft.abc" \
+	"$SB_ROOT/tmp/routex-ruleset-bootstrap.abc" \
+	"$SB_ROOT/tmp/luci-modulecache"
+printf 'data\n' >"$SB_ROOT/etc/routex/subdir/state.dat"
+printf '{}\n' >"$SB_ROOT/var/run/routex/ui-state/view.json"
+printf '{}\n' >"$SB_ROOT/tmp/run/routex/ui-state/view.json"
+printf '{}\n' >"$SB_ROOT/tmp/routex/system-info.json"
+printf 'bin\n' >"$SB_ROOT/tmp/routex-bytecode/cache.bin"
+printf 'tar\n' >"$SB_ROOT/tmp/routex-backup/all_system_backup.tar.gz"
+printf '3.2.7\n' >"$SB_ROOT/tmp/routex.latest-version.cache"
+printf 'report\n' >"$SB_ROOT/tmp/routex-doctor-report.txt"
+printf '1\n' >"$SB_ROOT/tmp/routex-package-was-running"
+printf 'rule\n' >"$SB_ROOT/tmp/routex-rule-cache.1234/entry"
+printf 'upd\n' >"$SB_ROOT/tmp/routex-updates.abc123/pkg"
+printf 'upd2\n' >"$SB_ROOT/tmp/routex-updates-pkg.xyz"
+printf 'plan\n' >"$SB_ROOT/tmp/routex-gaming-plan-1a-2b/p.json"
+printf 'exp\n' >"$SB_ROOT/tmp/routex-explain.abc"
+printf 'dns\n' >"$SB_ROOT/tmp/routex-route-dns.abc"
+printf 'nft\n' >"$SB_ROOT/tmp/routex-section-nft.abc/rules.nft"
+printf 'rsb\n' >"$SB_ROOT/tmp/routex-ruleset-bootstrap.abc/set"
+printf 'rsc\n' >"$SB_ROOT/tmp/routex-ruleset-check.abc"
+printf 'rsd\n' >"$SB_ROOT/tmp/routex-ruleset-download.abc"
+printf 'tmp\n' >"$SB_ROOT/tmp/routex-scratch.tmp"
+printf 'mod\n' >"$SB_ROOT/tmp/luci-modulecache/cached.js"
+
+# Non-RouteX sentinel files/dirs that --purge must NOT remove
+printf 'network-cfg\n' >"$SB_ROOT/etc/config/network"
+printf '#!/bin/sh\n' >"$SB_ROOT/tmp/routex-install.sh"
+printf 'sha\n' >"$SB_ROOT/tmp/routex-SHA256SUMS"
+printf 'log\n' >"$SB_ROOT/tmp/routex-install.log"
+mkdir -p "$SB_ROOT/tmp/routex-user-notes" "$SB_ROOT/tmp/routex2" "$SB/t75_outside_sentinel"
+printf 'keep-notes\n' >"$SB_ROOT/tmp/routex-user-notes/keep.txt"
+printf 'keep-r2\n' >"$SB_ROOT/tmp/routex2/keep.txt"
+printf 'keep-custom\n' >"$SB_ROOT/tmp/routex_custom.txt"
+printf 'keep-outside\n' >"$SB/t75_outside_sentinel/secret.txt"
+ln -s "$SB/t75_outside_sentinel" "$SB_ROOT/tmp/routex-rule-cache.symlink"
+
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer --uninstall --purge >"$SB/t75.log" 2>&1 || rc=$?
+assert_eq "$rc" "0" "t75 --uninstall --purge succeeds in sandbox"
+assert_eq "$([ -e "$SB_ROOT/etc/config/routex" ] && echo exists || echo removed)" "removed" "t75 --purge removes /etc/config/routex"
+assert_eq "$([ -e "$SB_ROOT/etc/routex" ] && echo exists || echo removed)" "removed" "t75 --purge removes /etc/routex"
+assert_eq "$([ -e "$SB_ROOT/var/run/routex" ] && echo exists || echo removed)" "removed" "t75 --purge removes /var/run/routex"
+assert_eq "$([ -e "$SB_ROOT/tmp/run/routex" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/run/routex"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-bytecode" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-bytecode"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-backup" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-backup"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex.latest-version.cache" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex.latest-version.cache"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-doctor-report.txt" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-doctor-report.txt"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-package-was-running" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-package-was-running"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-rule-cache.1234" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-rule-cache.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-updates.abc123" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-updates.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-updates-pkg.xyz" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-updates-*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-gaming-plan-1a-2b" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-gaming-plan-*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-explain.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-explain.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-route-dns.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-route-dns.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-section-nft.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-section-nft.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-ruleset-bootstrap.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-ruleset-bootstrap.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-ruleset-check.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-ruleset-check.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-ruleset-download.abc" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-ruleset-download.*"
+assert_eq "$([ -e "$SB_ROOT/tmp/routex-scratch.tmp" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/routex-*.tmp"
+assert_eq "$([ -e "$SB_ROOT/tmp/luci-modulecache" ] && echo exists || echo removed)" "removed" "t75 --purge removes /tmp/luci-modulecache"
+
+assert_file_contains "$SB_ROOT/etc/config/network" "network-cfg" "t75 --purge preserves /etc/config/network"
+assert_file_contains "$SB_ROOT/tmp/routex-install.sh" "#!/bin/sh" "t75 --purge preserves /tmp/routex-install.sh"
+assert_file_contains "$SB_ROOT/tmp/routex-SHA256SUMS" "sha" "t75 --purge preserves /tmp/routex-SHA256SUMS"
+assert_file_contains "$SB_ROOT/tmp/routex-install.log" "log" "t75 --purge preserves /tmp/routex-install.log"
+assert_file_contains "$SB_ROOT/tmp/routex-user-notes/keep.txt" "keep-notes" "t75 --purge preserves /tmp/routex-user-notes"
+assert_file_contains "$SB_ROOT/tmp/routex2/keep.txt" "keep-r2" "t75 --purge preserves /tmp/routex2"
+assert_file_contains "$SB_ROOT/tmp/routex_custom.txt" "keep-custom" "t75 --purge preserves /tmp/routex_custom.txt"
+assert_file_contains "$SB/t75_outside_sentinel/secret.txt" "keep-outside" "t75 --purge does not follow symlink outside /tmp"
+
+# ------------------------------------------------------------------------------
+# Test 76: install.sh safe_rm_rf boundary guards for rollback state, lock dir,
+#          empty values, root, '..', spaces, and symlinks
+# ------------------------------------------------------------------------------
+setup_sandbox "t76_installer_safe_rm_guards" "opkg"
+t76_lib="$SB/install_safe_rm_lib.sh"
+awk '/^strip_trailing_slashes\(\)/{p=1} /^setup_output\(\)/{p=0} p{print}' "$INSTALLER" >"$t76_lib"
+
+# 76a: Unit-test safe_rm_rf_under & safe_rm_rf_state_dir against dangerous paths & spaces
+mkdir -p \
+	"$SB/root with spaces/etc/routex/trafira-rollback" \
+	"$SB/t76_sentinel_outside" \
+	"$SB/t76_sentinel_dotdot" \
+	"$SB/t76_sentinel_symlink" \
+	"$SB/t76_sentinel_parent_symlink"
+printf 'ok-to-clean\n' >"$SB/root with spaces/etc/routex/trafira-rollback/item.dat"
+printf 'keep-outside\n' >"$SB/t76_sentinel_outside/keep.txt"
+printf 'keep-dotdot\n' >"$SB/t76_sentinel_dotdot/keep.txt"
+printf 'keep-symlink\n' >"$SB/t76_sentinel_symlink/keep.txt"
+printf 'keep-parent-symlink\n' >"$SB/t76_sentinel_parent_symlink/keep.txt"
+ln -s "$SB/t76_sentinel_symlink" "$SB/root with spaces/etc/routex/symlink-rb"
+ln -s "$SB/t76_sentinel_parent_symlink" "$SB/root with spaces/etc/symlink-routex"
+
+rc=0
+t76_root="$SB/root with spaces"
+t76_sb="$SB"
+ROUTEX_ROOT="$t76_root" T76_SB="$t76_sb" T76_LIB="$t76_lib" sh -c '
+	set -u
+	warn() { :; }
+	t() { printf "%s" "$1"; }
+	. "$T76_LIB"
+
+	# Legitimate cleanup inside path with spaces must succeed
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/routex/trafira-rollback" "$ROUTEX_ROOT/etc/routex" || exit 11
+
+	# Dangerous paths must ALL be refused
+	safe_rm_rf_under "" "$ROUTEX_ROOT/etc/routex" && exit 12
+	safe_rm_rf_under "   " "$ROUTEX_ROOT/etc/routex" && exit 13
+	safe_rm_rf_under "/" "$ROUTEX_ROOT/etc/routex" && exit 14
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/routex" "$ROUTEX_ROOT/etc/routex" && exit 15
+	safe_rm_rf_under "$T76_SB/t76_sentinel_outside" "$ROUTEX_ROOT/etc/routex" && exit 16
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/routex/../../../t76_sentinel_dotdot" "$ROUTEX_ROOT/etc/routex" && exit 17
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/routex/symlink-rb" "$ROUTEX_ROOT/etc/routex" && exit 18
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/symlink-routex/keep.txt" "$ROUTEX_ROOT/etc/symlink-routex" && exit 19
+	exit 0
+' || rc=$?
+assert_eq "$rc" "0" "t76a safe_rm_rf_under cleans valid path with spaces and rejects all dangerous paths"
+assert_eq "$([ -e "$SB/root with spaces/etc/routex/trafira-rollback" ] && echo exists || echo removed)" "removed" "t76a valid trafira-rollback inside path with spaces is removed"
+assert_file_contains "$SB/t76_sentinel_outside/keep.txt" "keep-outside" "t76a outside sentinel preserved"
+assert_file_contains "$SB/t76_sentinel_dotdot/keep.txt" "keep-dotdot" "t76a traversal sentinel preserved"
+assert_file_contains "$SB/t76_sentinel_symlink/keep.txt" "keep-symlink" "t76a symlink target sentinel preserved"
+assert_file_contains "$SB/t76_sentinel_parent_symlink/keep.txt" "keep-parent-symlink" "t76a symlinked parent sentinel preserved"
+
+# 76b: Dangerous ROUTEX_LOCK_DIR values are refused by real install.sh lock()
+mkdir -p "$SB/t76_lock_sentinel"
+printf 'keep-lock\n' >"$SB/t76_lock_sentinel/keep.txt"
+ln -s "$SB/t76_lock_sentinel" "$SB_ROOT/var/lock/symlink.lock"
+
+for bad_lock in "/" "   " "$SB_ROOT/var/lock/../t76_lock_sentinel" "$SB_ROOT/var/lock/symlink.lock"; do
+	rc=0
+	PATH="$SB_BIN:$SYS_BIN" \
+		ROUTEX_ROOT="$SB_ROOT" \
+		ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+		ROUTEX_INSTALL_LOG="$SB_LOG" \
+		ROUTEX_LOCK_DIR="$bad_lock" \
+		ROUTEX_REQUIRE_SIGNATURE=0 \
+		sh "$INSTALLER" --lang en --uninstall >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "t76b installer refuses dangerous ROUTEX_LOCK_DIR='$bad_lock'"
+done
+assert_file_contains "$SB/t76_lock_sentinel/keep.txt" "keep-lock" "t76b lock sentinel preserved after dangerous ROUTEX_LOCK_DIR attempts"
+
+# 76c: Tampered STATE_TRAFIRA_RB_DIR in update-state/state cannot delete outside sentinel during recovery
+setup_stateful_trafira_sandbox "t76c_tampered_rollback_state"
+mkdir -p "$SB/t76c_sentinel" "$SB_ROOT/etc/routex/update-state"
+printf 'keep-state-sentinel\n' >"$SB/t76c_sentinel/keep.txt"
+cat >"$SB_ROOT/etc/routex/update-state/state" <<EOF
+STATE_OWNER=cli
+STATE_PHASE=trafira_migrating
+STATE_ROUTEX_ROLLBACK_READY=0
+STATE_TRAFIRA_PRESENT=1
+STATE_TRAFIRA_INSTALLED_PKGS=
+STATE_TRAFIRA_WAS_RUNNING=0
+STATE_TRAFIRA_WAS_ENABLED=0
+STATE_TRAFIRA_STOPPED=0
+STATE_TRAFIRA_REMOVED_PKGS=0
+STATE_TRAFIRA_RB_DIR=$SB/t76c_sentinel
+STATE_TRAFIRA_CREATED_ROUTEX_CFG=0
+STATE_TRAFIRA_CREATED_ROUTEX_DIR=0
+EOF
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >/dev/null 2>&1 || rc=$?
+assert_file_contains "$SB/t76c_sentinel/keep.txt" "keep-state-sentinel" "t76c tampered STATE_TRAFIRA_RB_DIR cannot delete outside sentinel"
+
+# ------------------------------------------------------------------------------
+# Test 77: build.sh BUILD_DIR / OUTPUT_DIR validation and safe_rm_rf_under guards
+# ------------------------------------------------------------------------------
+if [ "$ROUTEX_TEST_SCOPE" = "openwrt" ]; then
+	printf '[SKIP] t77 host-only build.sh safe-rm checks skipped (ROUTEX_TEST_SCOPE=openwrt)\n'
+elif command -v bash >/dev/null 2>&1; then
+	setup_sandbox "t77_build_safe_rm_guards" "opkg"
+	mkdir -p \
+		"$SB/t77_sentinel_outside" \
+		"$SB/t77_sentinel_dotdot" \
+		"$SB/t77_sentinel_symlink" \
+		"$SB/t77_sentinel_parent_symlink"
+	printf 'keep-outside\n' >"$SB/t77_sentinel_outside/keep.txt"
+	printf 'keep-dotdot\n' >"$SB/t77_sentinel_dotdot/keep.txt"
+	printf 'keep-symlink\n' >"$SB/t77_sentinel_symlink/keep.txt"
+	printf 'keep-parent-symlink\n' >"$SB/t77_sentinel_parent_symlink/keep.txt"
+	ln -s "$SB/t77_sentinel_symlink" "$SB/symlink_build"
+
+	# 77a: End-to-end build.sh refuses dangerous BUILD_DIR and OUTPUT_DIR values
+	for bad_bdir in "" "   " "/" "/tmp" "$SB/a/../t77_sentinel_dotdot" "$SB/symlink_build"; do
+		rc=0
+		BUILD_DIR="$bad_bdir" bash "$REPO_ROOT/build.sh" 3.2.12 "$SB/out" >/dev/null 2>&1 || rc=$?
+		assert_eq "$rc" "2" "t77a build.sh refuses dangerous BUILD_DIR='$bad_bdir'"
+	done
+	for bad_out in "" "   " "/" "$SB/a/../t77_sentinel_dotdot"; do
+		rc=0
+		BUILD_DIR="$SB/valid-build" bash "$REPO_ROOT/build.sh" 3.2.12 "$bad_out" >/dev/null 2>&1 || rc=$?
+		assert_eq "$rc" "2" "t77a build.sh refuses dangerous OUTPUT_DIR='$bad_out'"
+	done
+	assert_file_contains "$SB/t77_sentinel_outside/keep.txt" "keep-outside" "t77a outside sentinel preserved"
+	assert_file_contains "$SB/t77_sentinel_dotdot/keep.txt" "keep-dotdot" "t77a dotdot sentinel preserved"
+	assert_file_contains "$SB/t77_sentinel_symlink/keep.txt" "keep-symlink" "t77a symlink sentinel preserved"
+
+	# 77b/77c: Custom BUILD_DIR with spaces works; safe_rm_rf_under blocks all escapes
+	t77_lib="$SB/build_safe_rm_lib.sh"
+	awk '/^strip_trailing_slashes\(\)/{p=1} /^BUILD_DIR="\$\(resolve_and_validate_managed_dir/{p=0} p{print}' "$REPO_ROOT/build.sh" >"$t77_lib"
+
+	rc=0
+	SB="$SB" ROOT_DIR="$REPO_ROOT" T77_LIB="$t77_lib" bash -c '
+		set -euo pipefail
+		source "$T77_LIB"
+
+		custom_build="$(resolve_and_validate_managed_dir "BUILD_DIR" "$SB/my custom build dir")"
+		mkdir -p "$custom_build/manual/backend-root"
+		printf "artifact\n" >"$custom_build/manual/backend-root/file.txt"
+
+		# Valid cleanup inside custom BUILD_DIR with spaces
+		safe_rm_rf_under "$custom_build/manual/backend-root" "$custom_build/manual"
+		[[ ! -e "$custom_build/manual/backend-root" ]] || exit 21
+
+		# Dangerous targets must be refused
+		! safe_rm_rf_under "" "$custom_build/manual" 2>/dev/null || exit 22
+		! safe_rm_rf_under "/" "$custom_build/manual" 2>/dev/null || exit 23
+		! safe_rm_rf_under "$custom_build/manual" "$custom_build/manual" 2>/dev/null || exit 24
+		! safe_rm_rf_under "$custom_build/manual/../../t77_sentinel_outside" "$custom_build/manual" 2>/dev/null || exit 25
+
+		ln -s "$SB/t77_sentinel_symlink" "$custom_build/manual/backend-root"
+		! safe_rm_rf_under "$custom_build/manual/backend-root" "$custom_build/manual" 2>/dev/null || exit 26
+		rm -f "$custom_build/manual/backend-root"
+
+		safe_rm_rf_under "$custom_build/manual" "$custom_build"
+		[[ ! -e "$custom_build/manual" ]] || exit 27
+
+		ln -s "$SB/t77_sentinel_parent_symlink" "$custom_build/manual"
+		! safe_rm_rf_under "$custom_build/manual/backend-root" "$custom_build/manual" 2>/dev/null || exit 28
+		! safe_rm_rf_under "$custom_build/manual" "$custom_build" 2>/dev/null || exit 29
+	' || rc=$?
+	assert_eq "$rc" "0" "t77b-c build.sh supports custom BUILD_DIR with spaces and blocks all dangerous rm targets"
+	assert_file_contains "$SB/t77_sentinel_outside/keep.txt" "keep-outside" "t77b-c outside sentinel preserved"
+	assert_file_contains "$SB/t77_sentinel_symlink/keep.txt" "keep-symlink" "t77b-c symlink sentinel preserved"
+	assert_file_contains "$SB/t77_sentinel_parent_symlink/keep.txt" "keep-parent-symlink" "t77b-c parent symlink sentinel preserved"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 78: Custom ROUTEX_LOCK_DIR and ROUTEX_STATE_DIR ownership checks
+#          - existing directories with unrelated files are preserved with clear error
+#          - valid custom directories with only installer entries clean normally
+# ------------------------------------------------------------------------------
+setup_sandbox "t78_custom_dir_ownership" "opkg"
+
+# 78a: Custom ROUTEX_LOCK_DIR with unrelated file is refused and preserved
+mkdir -p "$SB/custom_lock_with_files" "$SB/custom_lock_clean"
+printf 'user-lock-file\n' >"$SB/custom_lock_with_files/keep.txt"
+printf '999999\n' >"$SB/custom_lock_with_files/pid"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_LOCK_DIR="$SB/custom_lock_with_files" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en --uninstall >"$SB/t78a.log" 2>&1 || rc=$?
+assert_eq "$rc" "1" "t78a installer refuses custom ROUTEX_LOCK_DIR containing unexpected files"
+assert_file_contains "$SB/t78a.log" "contains unexpected entry" "t78a prints clear diagnostic for unexpected lock directory entry"
+assert_file_contains "$SB/custom_lock_with_files/keep.txt" "user-lock-file" "t78a preserves unrelated file inside custom ROUTEX_LOCK_DIR"
+
+# Valid custom ROUTEX_LOCK_DIR with only stale pid succeeds and cleans up
+printf '999999\n' >"$SB/custom_lock_clean/pid"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_LOCK_DIR="$SB/custom_lock_clean" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en --uninstall >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t78a valid custom ROUTEX_LOCK_DIR with only stale pid succeeds"
+assert_eq "$([ -e "$SB/custom_lock_clean" ] && echo exists || echo cleaned)" "cleaned" "t78a valid custom ROUTEX_LOCK_DIR is cleaned after exit"
+
+# 78b: Custom ROUTEX_STATE_DIR with unrelated files preserves user files, journal,
+#      and rollback bundle BEFORE any deletion; after removing unexpected files,
+#      rerun cleans state cleanly
+mkdir -p "$SB/custom_state_with_files/user-subdir" "$SB/custom_state_with_files/rollback"
+printf 'user-state-sentinel\n' >"$SB/custom_state_with_files/user-sentinel.txt"
+printf 'nested-user-data\n' >"$SB/custom_state_with_files/user-subdir/nested.txt"
+printf 'STATE_OWNER=cli\nSTATE_PHASE=completed\n' >"$SB/custom_state_with_files/state"
+printf 'backup-cfg\n' >"$SB/custom_state_with_files/rollback/routex.config.backup"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_LOCK_DIR="$SB_ROOT/var/lock/routex-install.lock" \
+	ROUTEX_STATE_DIR="$SB/custom_state_with_files" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en >"$SB/t78b.log" 2>&1 || rc=$?
+assert_eq "$rc" "1" "t78b installer fails cleanly when custom ROUTEX_STATE_DIR contains unexpected entries"
+assert_file_contains "$SB/t78b.log" "contains unexpected entry" "t78b prints clear diagnostic for unexpected state directory entry"
+assert_file_contains "$SB/custom_state_with_files/user-sentinel.txt" "user-state-sentinel" "t78b preserves unrelated file in custom ROUTEX_STATE_DIR"
+assert_file_contains "$SB/custom_state_with_files/user-subdir/nested.txt" "nested-user-data" "t78b preserves unrelated subdirectory in custom ROUTEX_STATE_DIR"
+assert_file_contains "$SB/custom_state_with_files/state" "STATE_PHASE=completed" "t78b preserves state journal when validation fails"
+assert_file_contains "$SB/custom_state_with_files/rollback/routex.config.backup" "backup-cfg" "t78b preserves rollback bundle when validation fails"
+
+# After removing the unexpected user entries, rerun cleans state cleanly via rmdir
+rm -rf "$SB/custom_state_with_files/user-sentinel.txt" "$SB/custom_state_with_files/user-subdir"
+rc=0
+ROUTEX_STATE_DIR="$SB/custom_state_with_files" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t78b rerun succeeds once unexpected entries are removed from ROUTEX_STATE_DIR"
+assert_eq "$([ -e "$SB/custom_state_with_files" ] && echo exists || echo cleaned)" "cleaned" "t78b rerun cleans custom ROUTEX_STATE_DIR completely"
+
+# Compatible LuCI journal (state.json + state.json.tmp + rollback) cleans completely
+mkdir -p "$SB/custom_state_luci/rollback"
+printf '{"owner":"luci","phase":"completed"}\n' >"$SB/custom_state_luci/state.json"
+printf '{"tmp":1}\n' >"$SB/custom_state_luci/state.json.tmp"
+printf 'backup-cfg\n' >"$SB/custom_state_luci/rollback/routex.config.backup"
+rc=0
+ROUTEX_STATE_DIR="$SB/custom_state_luci" MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t78b compatible LuCI journal in custom ROUTEX_STATE_DIR cleans cleanly"
+assert_eq "$([ -e "$SB/custom_state_luci" ] && echo exists || echo cleaned)" "cleaned" "t78b custom LuCI state directory removed via rmdir"
+
+# 78c: ROUTEX_STATE_DIR through a disallowed intermediate symlink preserves state & state.json
+mkdir -p "$SB/t78c_real_host/target_state"
+printf 'STATE_OWNER=cli\nSTATE_PHASE=completed\n' >"$SB/t78c_real_host/target_state/state"
+printf '{"owner":"luci","phase":"completed"}\n' >"$SB/t78c_real_host/target_state/state.json"
+ln -s "$SB/t78c_real_host" "$SB/t78c_mid_link"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_LOCK_DIR="$SB_ROOT/var/lock/routex-install.lock" \
+	ROUTEX_STATE_DIR="$SB/t78c_mid_link/target_state" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "1" "t78c installer rejects ROUTEX_STATE_DIR through disallowed intermediate symlink"
+assert_file_contains "$SB/t78c_real_host/target_state/state" "STATE_PHASE=completed" "t78c preserves state in symlink destination"
+assert_file_contains "$SB/t78c_real_host/target_state/state.json" '"phase":"completed"' "t78c preserves state.json in symlink destination"
+
+# Also verify clear_update_state directly rejects the symlinked path before touching state/state.json
+t78c_lib="$SB/install_clear_state_lib.sh"
+awk '/^strip_trailing_slashes\(\)/{p=1} /^setup_output\(\)/{p=0} p{print}' "$INSTALLER" >"$t78c_lib"
+awk '/^update_state_dir\(\)/{p=1} /^cleanup_dual_rollback_state\(\)/{p=0} p{print}' "$INSTALLER" >>"$t78c_lib"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" ROUTEX_STATE_DIR="$SB/t78c_mid_link/target_state" T78C_LIB="$t78c_lib" sh -c '
+	set -u
+	warn() { :; }
+	t() { printf "%s" "$1"; }
+	STATE_LOCKED=0
+	. "$T78C_LIB"
+	clear_update_state && exit 1
+	exit 0
+' || rc=$?
+assert_eq "$rc" "0" "t78c clear_update_state directly refuses ROUTEX_STATE_DIR behind intermediate symlink"
+assert_file_contains "$SB/t78c_real_host/target_state/state" "STATE_PHASE=completed" "t78c clear_update_state preserves state in symlink destination"
+assert_file_contains "$SB/t78c_real_host/target_state/state.json" '"phase":"completed"' "t78c clear_update_state preserves state.json in symlink destination"
+
+# ------------------------------------------------------------------------------
+# Test 79: Tampered STATE_TRAFIRA_RB_DIR pointing to sibling dir inside /etc/routex
+#          is rejected BEFORE reading/restoring or deleting its contents
+# ------------------------------------------------------------------------------
+setup_stateful_trafira_sandbox "t79_tampered_sibling_trafira_rb"
+mkdir -p "$SB_ROOT/etc/routex/sibling-data" "$SB_ROOT/etc/routex/update-state"
+printf 'sibling-secret\n' >"$SB_ROOT/etc/routex/sibling-data/important.txt"
+printf 'DECOY-TRAFIRA-CONFIG\n' >"$SB_ROOT/etc/routex/sibling-data/trafira.config.bak"
+printf 'original-trafira-config\n' >"$SB_ROOT/etc/config/trafira"
+cat >"$SB_ROOT/etc/routex/update-state/state" <<EOF
+STATE_OWNER=cli
+STATE_PHASE=trafira_migrating
+STATE_ROUTEX_ROLLBACK_READY=0
+STATE_TRAFIRA_PRESENT=1
+STATE_TRAFIRA_INSTALLED_PKGS=
+STATE_TRAFIRA_WAS_RUNNING=0
+STATE_TRAFIRA_WAS_ENABLED=0
+STATE_TRAFIRA_STOPPED=0
+STATE_TRAFIRA_REMOVED_PKGS=0
+STATE_TRAFIRA_RB_DIR=$SB_ROOT/etc/routex/sibling-data
+STATE_TRAFIRA_CREATED_ROUTEX_CFG=0
+STATE_TRAFIRA_CREATED_ROUTEX_DIR=0
+EOF
+rc=0
+MOCK_OPKG_TRACK_STATUS=1 run_installer >"$SB/t79.log" 2>&1 || rc=$?
+assert_eq "$rc" "4" "t79 recovery rejects tampered sibling STATE_TRAFIRA_RB_DIR inside /etc/routex"
+assert_file_contains "$SB/t79.log" "Ignoring invalid STATE_TRAFIRA_RB_DIR" "t79 logs explicit refusal of invalid STATE_TRAFIRA_RB_DIR"
+assert_file_contains "$SB_ROOT/etc/routex/sibling-data/important.txt" "sibling-secret" "t79 preserves sibling directory contents inside /etc/routex"
+assert_file_contains "$SB_ROOT/etc/config/trafira" "original-trafira-config" "t79 does not read or restore decoy config from sibling directory"
+
+# ------------------------------------------------------------------------------
+# Test 80: Intermediate symlink checks in build.sh and OpenWrt /var aliases in install.sh
+# ------------------------------------------------------------------------------
+if [ "$ROUTEX_TEST_SCOPE" = "openwrt" ]; then
+	printf '[SKIP] t80a host-only build.sh intermediate symlink check skipped (ROUTEX_TEST_SCOPE=openwrt)\n'
+elif command -v bash >/dev/null 2>&1; then
+	setup_sandbox "t80a_build_mid_symlink" "opkg"
+	mkdir -p "$SB/real_outside/sub" "$SB/valid_build/manual"
+	printf 'keep-mid-symlink\n' >"$SB/real_outside/sub/keep.txt"
+	ln -s "$SB/real_outside" "$SB/mid_link"
+	ln -s "$SB/real_outside" "$SB/valid_build/manual/mid_link"
+
+	# Mid-path symlink followed by real existing directory must be rejected by build.sh
+	rc=0
+	BUILD_DIR="$SB/mid_link/sub" bash "$REPO_ROOT/build.sh" 3.2.12 "$SB/out" >"$SB/t80a.log" 2>&1 || rc=$?
+	assert_eq "$rc" "2" "t80a build.sh rejects BUILD_DIR with intermediate symlink before existing dir"
+	assert_file_contains "$SB/t80a.log" "Refusing symlink component" "t80a logs symlink component refusal"
+	assert_file_contains "$SB/real_outside/sub/keep.txt" "keep-mid-symlink" "t80a preserves sentinel behind intermediate symlink"
+
+	# safe_rm_rf_under in build.sh also rejects intermediate symlink before existing dir
+	t80_lib="$SB/build_safe_rm_lib.sh"
+	awk '/^strip_trailing_slashes\(\)/{p=1} /^BUILD_DIR="\$\(resolve_and_validate_managed_dir/{p=0} p{print}' "$REPO_ROOT/build.sh" >"$t80_lib"
+	rc=0
+	SB="$SB" ROOT_DIR="$REPO_ROOT" T80_LIB="$t80_lib" bash -c '
+		set -euo pipefail
+		source "$T80_LIB"
+		! safe_rm_rf_under "$SB/valid_build/manual/mid_link/sub" "$SB/valid_build/manual" 2>/dev/null
+	' || rc=$?
+	assert_eq "$rc" "0" "t80a build.sh safe_rm_rf_under rejects target behind intermediate symlink"
+	assert_file_contains "$SB/real_outside/sub/keep.txt" "keep-mid-symlink" "t80a sentinel still preserved after safe_rm_rf_under check"
+fi
+
+# 80b: install.sh supports standard OpenWrt /var/run -> /tmp/run, /var/lock -> /tmp/lock, and /var -> /tmp
+#      while rejecting non-OpenWrt symlink redirects
+setup_sandbox "t80b_openwrt_var_aliases" "opkg"
+rm -rf "$SB_ROOT/var/run" "$SB_ROOT/var/lock"
+mkdir -p "$SB_ROOT/tmp/run/routex" "$SB_ROOT/tmp/lock/routex-install.lock"
+printf '{}\n' >"$SB_ROOT/tmp/run/routex/state.json"
+printf '999999\n' >"$SB_ROOT/tmp/lock/routex-install.lock/pid"
+ln -s "$SB_ROOT/tmp/run" "$SB_ROOT/var/run"
+ln -s "$SB_ROOT/tmp/lock" "$SB_ROOT/var/lock"
+
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en --uninstall --purge >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t80b --uninstall --purge succeeds with OpenWrt /var/run -> /tmp/run and /var/lock -> /tmp/lock symlinks"
+assert_eq "$([ -e "$SB_ROOT/tmp/run/routex" ] && echo exists || echo removed)" "removed" "t80b --purge removes /var/run/routex through OpenWrt /var/run alias"
+assert_eq "$([ -e "$SB_ROOT/tmp/lock/routex-install.lock" ] && echo exists || echo cleaned)" "cleaned" "t80b lock cleans up through OpenWrt /var/lock alias"
+
+# OpenWrt /var -> /tmp symlink layout
+rm -rf "${SB_ROOT:?}/var"
+mkdir -p "$SB_ROOT/tmp/run/routex" "$SB_ROOT/tmp/lock"
+printf '{}\n' >"$SB_ROOT/tmp/run/routex/state.json"
+ln -s "$SB_ROOT/tmp" "$SB_ROOT/var"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	ROUTEX_ROOT="$SB_ROOT" \
+	ROUTEX_DOWNLOAD_URL="file://$SB_MIRROR" \
+	ROUTEX_INSTALL_LOG="$SB_LOG" \
+	ROUTEX_REQUIRE_SIGNATURE=0 \
+	sh "$INSTALLER" --lang en --uninstall --purge >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "t80b --uninstall --purge succeeds with OpenWrt /var -> /tmp symlink"
+assert_eq "$([ -e "$SB_ROOT/tmp/run/routex" ] && echo exists || echo removed)" "removed" "t80b --purge removes /var/run/routex through OpenWrt /var -> /tmp alias"
+
+# Non-OpenWrt symlink at /var/run pointing outside /tmp/run must be refused
+rm -f "$SB_ROOT/var"
+mkdir -p "$SB_ROOT/var" "$SB/t80b_outside_sentinel/routex"
+printf 'keep-outside-var-run\n' >"$SB/t80b_outside_sentinel/routex/secret.txt"
+ln -s "$SB/t80b_outside_sentinel" "$SB_ROOT/var/run"
+t80b_lib="$SB/install_safe_rm_lib.sh"
+awk '/^strip_trailing_slashes\(\)/{p=1} /^setup_output\(\)/{p=0} p{print}' "$INSTALLER" >"$t80b_lib"
+rc=0
+ROUTEX_ROOT="$SB_ROOT" T80B_LIB="$t80b_lib" sh -c '
+	set -u
+	warn() { :; }
+	t() { printf "%s" "$1"; }
+	. "$T80B_LIB"
+	safe_rm_rf_under "$ROUTEX_ROOT/var/run/routex" "$ROUTEX_ROOT/var/run" 1 && exit 1
+	exit 0
+' || rc=$?
+assert_eq "$rc" "0" "t80b install.sh rejects /var/run symlink redirecting outside /tmp/run"
+assert_file_contains "$SB/t80b_outside_sentinel/routex/secret.txt" "keep-outside-var-run" "t80b preserves sentinel behind malicious /var/run symlink"
+
+# ------------------------------------------------------------------------------
+# Test 81: build.sh SDK SHA256 / GPG sha256sums.asc & LuCI feed commit pinning
+#          (local fixtures; verifies extraction/build never starts on failure)
+# ------------------------------------------------------------------------------
+if [ "$ROUTEX_TEST_SCOPE" = "openwrt" ]; then
+	printf '[SKIP] t81 host-only build.sh integrity fixture checks skipped (ROUTEX_TEST_SCOPE=openwrt)\n'
+elif command -v bash >/dev/null 2>&1 && command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+	setup_sandbox "t81_build_download_integrity" "opkg"
+	t81_lib="$SB/build_integrity_lib.sh"
+	awk '/^strip_trailing_slashes\(\)/{p=1} /^BUILD_DIR="\$\(resolve_and_validate_managed_dir/{p=0} p{print}' "$REPO_ROOT/build.sh" >"$t81_lib"
+	awk '/^resolve_trusted_sdk_sha256\(\)/{p=1} /^make_dir\(\)/{p=0} p{print}' "$REPO_ROOT/build.sh" >>"$t81_lib"
+
+	# 81a: SDK pinned SHA256 (valid accepted, tampered rejected before tar, missing metadata rejected before tar)
+	mkdir -p "$SB/sdk_src/fake-sdk" "$SB/sdk_mirror" "$SB/sdk_cache" "$SB/sdk_dir" "$SB/spy_bin"
+	printf 'sdk-marker\n' >"$SB/sdk_src/fake-sdk/README"
+	tar -cf "$SB/sdk_mirror/test-sdk.tar" -C "$SB/sdk_src" fake-sdk
+	t81_sdk_sha=$(sha256sum "$SB/sdk_mirror/test-sdk.tar" | awk '{print tolower($1)}')
+	printf 'tampered-sdk-bytes\n' >"$SB/sdk_mirror/tampered-sdk.tar"
+
+	# Spy tar wrapper to prove extraction NEVER starts on integrity failure
+	cat >"$SB/spy_bin/tar" <<EOF
+#!/bin/sh
+echo "TAR_CALLED \$*" >>"$SB/tar.events"
+# Strip --zstd for uncompressed fixture tarball
+args=""
+for a in "\$@"; do
+	[ "\$a" = "--zstd" ] && continue
+	args="\$args '\$a'"
+done
+eval exec "$(command -v tar)" "\$args"
+EOF
+	chmod 0755 "$SB/spy_bin/tar"
+
+	# Valid pinned SHA256 -> accepted and extracted
+	: >"$SB/tar.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		SDK_CACHE_DIR="$T81_SB/sdk_cache"
+		SDK_DIR="$T81_SB/sdk_dir"
+		OPENWRT_SDK_GPG_KEYRING=""
+		source "$T81_LIB"
+		arch_path="$(download_sdk_archive "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		sdk_out="$(extract_sdk ipk "$arch_path" "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		[[ -f "$sdk_out/README" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81a valid SDK archive with matching pinned SHA256 is accepted and extracted"
+	assert_file_contains "$SB/tar.events" "TAR_CALLED" "t81a extraction ran for verified SDK archive"
+
+	# Tampered SDK archive -> rejected, deleted, and tar NEVER called
+	: >"$SB/tar.events"
+	rm -rf "$SB/sdk_cache" "$SB/sdk_dir"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		SDK_CACHE_DIR="$T81_SB/sdk_cache"
+		SDK_DIR="$T81_SB/sdk_dir"
+		OPENWRT_SDK_GPG_KEYRING=""
+		source "$T81_LIB"
+		arch_path="$(download_sdk_archive "file://$T81_SB/sdk_mirror/tampered-sdk.tar" "$T81_SHA")"
+		extract_sdk ipk "$arch_path" "file://$T81_SB/sdk_mirror/tampered-sdk.tar" "$T81_SHA"
+	' >"$SB/t81a_tampered.log" 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t81a tampered SDK archive is rejected"
+	assert_file_contains "$SB/t81a_tampered.log" "SHA256 mismatch" "t81a reports SHA256 mismatch for tampered SDK"
+	assert_file_not_contains "$SB/tar.events" "TAR_CALLED" "t81a tar extraction NEVER starts on tampered SDK"
+	assert_eq "$([ -e "$SB/sdk_cache/tampered-sdk.tar" ] && echo exists || echo removed)" "removed" "t81a tampered SDK archive removed from cache"
+
+	# Missing pinned SHA256 and no GPG keyring -> fails closed BEFORE download/extraction
+	: >"$SB/tar.events"
+	rm -rf "$SB/sdk_cache" "$SB/sdk_dir"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		SDK_CACHE_DIR="$T81_SB/sdk_cache"
+		SDK_DIR="$T81_SB/sdk_dir"
+		OPENWRT_SDK_GPG_KEYRING=""
+		source "$T81_LIB"
+		arch_path="$(download_sdk_archive "file://$T81_SB/sdk_mirror/test-sdk.tar" "")"
+		extract_sdk ipk "$arch_path" "file://$T81_SB/sdk_mirror/test-sdk.tar" ""
+	' >"$SB/t81a_missing.log" 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t81a SDK without pinned SHA256 or GPG keyring fails closed"
+	assert_file_contains "$SB/t81a_missing.log" "Refusing unverified SDK" "t81a prints explicit refusal for unverified SDK"
+	assert_file_not_contains "$SB/tar.events" "TAR_CALLED" "t81a tar extraction NEVER starts when SDK metadata is missing"
+
+	# Legacy URL-only marker (.routex-sdk-url) is NOT reused; re-extracts with .routex-sdk-id
+	mkdir -p "$SB/sdk_dir/ipk" "$SB/sdk_cache"
+	printf 'stale-legacy-sdk\n' >"$SB/sdk_dir/ipk/README"
+	printf 'file://%s/sdk_mirror/test-sdk.tar\n' "$SB" >"$SB/sdk_dir/ipk/.routex-sdk-url"
+	: >"$SB/tar.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		SDK_CACHE_DIR="$T81_SB/sdk_cache"
+		SDK_DIR="$T81_SB/sdk_dir"
+		OPENWRT_SDK_GPG_KEYRING=""
+		source "$T81_LIB"
+		arch_path="$(download_sdk_archive "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		sdk_out="$(extract_sdk ipk "$arch_path" "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		[[ -f "$sdk_out/.routex-sdk-id" && ! -e "$sdk_out/.routex-sdk-url" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81a legacy URL-only SDK marker triggers verified re-extraction"
+	assert_file_contains "$SB/tar.events" "TAR_CALLED" "t81a tar ran instead of reusing legacy URL-only marker"
+	assert_file_contains "$SB/sdk_dir/ipk/README" "sdk-marker" "t81a legacy SDK cache replaced with verified SDK"
+
+	# Same URL with changed SHA256 invalidates extracted SDK cache and re-extracts v2
+	mkdir -p "$SB/sdk_src_v2/fake-sdk"
+	printf 'sdk-marker-v2\n' >"$SB/sdk_src_v2/fake-sdk/README"
+	tar -cf "$SB/sdk_mirror/test-sdk.tar" -C "$SB/sdk_src_v2" fake-sdk
+	t81_sdk_sha_v2=$(sha256sum "$SB/sdk_mirror/test-sdk.tar" | awk '{print tolower($1)}')
+	rm -f "$SB/sdk_cache/test-sdk.tar"
+	: >"$SB/tar.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha_v2" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		SDK_CACHE_DIR="$T81_SB/sdk_cache"
+		SDK_DIR="$T81_SB/sdk_dir"
+		OPENWRT_SDK_GPG_KEYRING=""
+		source "$T81_LIB"
+		arch_path="$(download_sdk_archive "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		sdk_out="$(extract_sdk ipk "$arch_path" "file://$T81_SB/sdk_mirror/test-sdk.tar" "$T81_SHA")"
+		grep -Fqx "sha256=$T81_SHA" "$sdk_out/.routex-sdk-id"
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81a changed SHA256 at same SDK URL invalidates cache and re-extracts"
+	assert_file_contains "$SB/tar.events" "TAR_CALLED" "t81a tar ran for new SHA256 at same URL"
+	assert_file_contains "$SB/sdk_dir/ipk/README" "sdk-marker-v2" "t81a extracted SDK updated to v2 payload"
+
+	# 81c: GPG-verified sha256sums.asc path passes verified SHA256 end-to-end into extract_sdk
+	if command -v gpg >/dev/null 2>&1; then
+		mkdir -p "$SB/gnupg" "$SB/gpg_mirror" "$SB/gpg_cache" "$SB/gpg_sdk_dir"
+		chmod 0700 "$SB/gnupg"
+		cp "$SB/sdk_mirror/test-sdk.tar" "$SB/gpg_mirror/gpg-sdk.tar"
+		printf '%s *gpg-sdk.tar\n' "$t81_sdk_sha_v2" >"$SB/gpg_mirror/sha256sums"
+		GNUPGHOME="$SB/gnupg" gpg --batch --passphrase '' --quick-generate-key "RouteX Test <test@example.invalid>" default default never >/dev/null 2>&1
+		GNUPGHOME="$SB/gnupg" gpg --batch --export >"$SB/openwrt-test.gpg"
+		GNUPGHOME="$SB/gnupg" gpg --batch --yes --armor --detach-sign --output "$SB/gpg_mirror/sha256sums.asc" "$SB/gpg_mirror/sha256sums" >/dev/null 2>&1
+
+		: >"$SB/tar.events"
+		rc=0
+		T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha_v2" PATH="$SB/spy_bin:$PATH" bash -c '
+			set -euo pipefail
+			ROOT_DIR="$T81_SB"
+			SDK_CACHE_DIR="$T81_SB/gpg_cache"
+			SDK_DIR="$T81_SB/gpg_sdk_dir"
+			OPENWRT_SDK_GPG_KEYRING="$T81_SB/openwrt-test.gpg"
+			source "$T81_LIB"
+			resolved_sha="$(resolve_trusted_sdk_sha256 "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "gpg-sdk.tar" "")"
+			[[ "$resolved_sha" == "$T81_SHA" ]]
+			arch_path="$(download_sdk_archive "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "$resolved_sha")"
+			sdk_out="$(extract_sdk ipk "$arch_path" "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "$resolved_sha")"
+			grep -Fqx "sha256=$resolved_sha" "$sdk_out/.routex-sdk-id"
+		' >/dev/null 2>&1 || rc=$?
+		assert_eq "$rc" "0" "t81c GPG-verified sha256sums.asc resolves SHA256 and binds extracted SDK cache"
+
+		# Tampered sha256sums fails GPG signature check BEFORE download/extraction
+		printf '0000000000000000000000000000000000000000000000000000000000000000 *forged.tar\n' >>"$SB/gpg_mirror/sha256sums"
+		rm -rf "$SB/gpg_cache" "$SB/gpg_sdk_dir"
+		: >"$SB/tar.events"
+		rc=0
+		T81_SB="$SB" T81_LIB="$t81_lib" PATH="$SB/spy_bin:$PATH" bash -c '
+			set -euo pipefail
+			ROOT_DIR="$T81_SB"
+			SDK_CACHE_DIR="$T81_SB/gpg_cache"
+			SDK_DIR="$T81_SB/gpg_sdk_dir"
+			OPENWRT_SDK_GPG_KEYRING="$T81_SB/openwrt-test.gpg"
+			source "$T81_LIB"
+			resolved_sha="$(resolve_trusted_sdk_sha256 "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "gpg-sdk.tar" "")"
+			arch_path="$(download_sdk_archive "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "$resolved_sha")"
+			extract_sdk ipk "$arch_path" "file://$T81_SB/gpg_mirror/gpg-sdk.tar" "$resolved_sha"
+		' >"$SB/t81c_bad_gpg.log" 2>&1 || rc=$?
+		assert_ne "$rc" "0" "t81c tampered sha256sums is rejected by GPG verification"
+		assert_file_contains "$SB/t81c_bad_gpg.log" "GPG signature verification failed" "t81c reports GPG signature verification failure"
+		assert_file_not_contains "$SB/tar.events" "TAR_CALLED" "t81c tar extraction NEVER starts when GPG verification fails"
+	fi
+
+	# 81b: LuCI feed commit pinning in BOTH primary and fallback paths (spy make proves build never starts on mismatch)
+	mkdir -p "$SB/luci_origin/modules/luci-base/src" "$SB/luci_wrong/modules/luci-base/src" "$SB/fake_sdk_primary" "$SB/fake_sdk_fallback/scripts" "$SB/fake_sdk_wrong/scripts"
+	printf 'int main(void){return 0;}\n' >"$SB/luci_origin/modules/luci-base/src/po2lmo.c"
+	printf 'po2lmo:\n\t@touch po2lmo\n' >"$SB/luci_origin/modules/luci-base/src/Makefile"
+	git -C "$SB/luci_origin" init -q
+	git -C "$SB/luci_origin" config user.email "test@example.invalid"
+	git -C "$SB/luci_origin" config user.name "RouteX Test"
+	git -C "$SB/luci_origin" add .
+	git -C "$SB/luci_origin" commit -q -m "pinned commit"
+	t81_pinned_commit=$(git -C "$SB/luci_origin" rev-parse HEAD)
+	printf '// floating tip\n' >>"$SB/luci_origin/modules/luci-base/src/po2lmo.c"
+	git -C "$SB/luci_origin" commit -q -am "floating newer commit"
+
+	printf 'int main(void){return 0;}\n' >"$SB/luci_wrong/modules/luci-base/src/po2lmo.c"
+	git -C "$SB/luci_wrong" init -q
+	git -C "$SB/luci_wrong" config user.email "test@example.invalid"
+	git -C "$SB/luci_wrong" config user.name "RouteX Test"
+	git -C "$SB/luci_wrong" add .
+	git -C "$SB/luci_wrong" commit -q -m "unrelated commit"
+
+	cat >"$SB/spy_bin/make" <<EOF
+#!/bin/sh
+echo "MAKE_CALLED \$*" >>"$SB/make.events"
+# Create dummy po2lmo in -C target dir
+if [ "\$1" = "-C" ] && [ -n "\$2" ]; then
+	printf '#!/bin/sh\nexit 0\n' >"\$2/po2lmo"
+	chmod 0755 "\$2/po2lmo"
+fi
+exit 0
+EOF
+	chmod 0755 "$SB/spy_bin/make"
+
+	# Primary path pins exact commit (NOT floating tip)
+	: >"$SB/make.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_COMMIT="$t81_pinned_commit" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		LUCI_FEED_URL="file://$T81_SB/luci_origin"
+		LUCI_FEED_COMMIT="$T81_COMMIT"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/fake_sdk_primary" >/dev/null
+		[[ "$(git -C "$T81_SB/fake_sdk_primary/feeds/luci" rev-parse HEAD)" == "$T81_COMMIT" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81b primary LuCI feed path checks out exact pinned commit"
+	assert_file_contains "$SB/make.events" "MAKE_CALLED" "t81b make ran after verifying pinned LuCI commit"
+
+	# Fallback path (./scripts/feeds update luci) with wrong commit -> fails BEFORE make!
+	cat >"$SB/fake_sdk_wrong/scripts/feeds" <<EOF
+#!/bin/sh
+mkdir -p feeds
+git clone -q "file://$SB/luci_wrong" feeds/luci
+EOF
+	chmod 0755 "$SB/fake_sdk_wrong/scripts/feeds"
+	: >"$SB/make.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_COMMIT="$t81_pinned_commit" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		LUCI_FEED_URL="file://$T81_SB/nonexistent_luci_repo"
+		LUCI_FEED_COMMIT="$T81_COMMIT"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/fake_sdk_wrong" >/dev/null
+	' >"$SB/t81b_wrong.log" 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t81b fallback LuCI feed path rejects unpinned/wrong commit"
+	assert_file_contains "$SB/t81b_wrong.log" "LuCI feed revision mismatch" "t81b reports LuCI feed revision mismatch"
+	assert_file_not_contains "$SB/make.events" "MAKE_CALLED" "t81b make NEVER runs on mismatched LuCI feed commit"
+
+	# Fallback path when ./scripts/feeds clones floating repo that contains pinned commit -> checks out pinned commit!
+	cat >"$SB/fake_sdk_fallback/scripts/feeds" <<EOF
+#!/bin/sh
+mkdir -p feeds
+git clone -q "file://$SB/luci_origin" feeds/luci
+EOF
+	chmod 0755 "$SB/fake_sdk_fallback/scripts/feeds"
+	: >"$SB/make.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_COMMIT="$t81_pinned_commit" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		LUCI_FEED_URL="file://$T81_SB/nonexistent_luci_repo"
+		LUCI_FEED_COMMIT="$T81_COMMIT"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/fake_sdk_fallback" >/dev/null
+		[[ "$(git -C "$T81_SB/fake_sdk_fallback/feeds/luci" rev-parse HEAD)" == "$T81_COMMIT" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81b fallback LuCI feed path pins repo to exact LUCI_FEED_COMMIT before building"
+
+	# 81d: Cached po2lmo provenance & dirty working tree at same HEAD
+	# Stale po2lmo without .routex-po2lmo-commit marker at same HEAD is NOT reused -> rebuilt
+	rm -f "$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/.routex-po2lmo-commit"
+	printf '#!/bin/sh\necho STALE_PO2LMO\n' >"$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/po2lmo"
+	chmod 0755 "$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/po2lmo"
+	: >"$SB/make.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_COMMIT="$t81_pinned_commit" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		LUCI_FEED_URL="file://$T81_SB/luci_origin"
+		LUCI_FEED_COMMIT="$T81_COMMIT"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/fake_sdk_primary" >/dev/null
+		[[ "$(cat "$T81_SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/.routex-po2lmo-commit")" == "$T81_COMMIT" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81d stale po2lmo without commit marker is rebuilt cleanly"
+	assert_file_contains "$SB/make.events" "MAKE_CALLED" "t81d make ran to rebuild stale unmarked po2lmo"
+	assert_file_not_contains "$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/po2lmo" "STALE_PO2LMO" "t81d stale po2lmo binary was replaced"
+
+	# Modified po2lmo.c while HEAD still equals LUCI_FEED_COMMIT -> wiped, re-fetched clean, rebuilt
+	printf '// TAMPERED_PO2LMO_SOURCE\n' >>"$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/po2lmo.c"
+	: >"$SB/make.events"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_COMMIT="$t81_pinned_commit" PATH="$SB/spy_bin:$PATH" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		LUCI_FEED_URL="file://$T81_SB/luci_origin"
+		LUCI_FEED_COMMIT="$T81_COMMIT"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/fake_sdk_primary" >/dev/null
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81d dirty po2lmo.c at same HEAD triggers clean re-fetch and rebuild"
+	assert_file_contains "$SB/make.events" "MAKE_CALLED" "t81d make ran after cleaning dirty LuCI working tree"
+	assert_file_not_contains "$SB/fake_sdk_primary/feeds/luci/modules/luci-base/src/po2lmo.c" "TAMPERED_PO2LMO_SOURCE" "t81d modified po2lmo.c was replaced with clean pinned source"
+
+	# SDK-bundled po2lmo requires verified .routex-sdk-id matching expected SDK SHA256
+	mkdir -p "$SB/sdk_bundled_po2lmo/staging_dir/hostpkg/bin"
+	printf '#!/bin/sh\nexit 0\n' >"$SB/sdk_bundled_po2lmo/staging_dir/hostpkg/bin/po2lmo"
+	chmod 0755 "$SB/sdk_bundled_po2lmo/staging_dir/hostpkg/bin/po2lmo"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha_v2" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		source "$T81_LIB"
+		ensure_po2lmo "$T81_SB/sdk_bundled_po2lmo" "$T81_SHA" >/dev/null
+	' >"$SB/t81d_unverified_sdk.log" 2>&1 || rc=$?
+	assert_ne "$rc" "0" "t81d SDK-bundled po2lmo without .routex-sdk-id is rejected"
+	assert_file_contains "$SB/t81d_unverified_sdk.log" "Refusing unverified SDK-bundled po2lmo" "t81d reports refusal of unverified SDK-bundled po2lmo"
+	printf 'url=file://test\nsha256=%s\n' "$t81_sdk_sha_v2" >"$SB/sdk_bundled_po2lmo/.routex-sdk-id"
+	rc=0
+	T81_SB="$SB" T81_LIB="$t81_lib" T81_SHA="$t81_sdk_sha_v2" bash -c '
+		set -euo pipefail
+		ROOT_DIR="$T81_SB"
+		source "$T81_LIB"
+		out="$(ensure_po2lmo "$T81_SB/sdk_bundled_po2lmo" "$T81_SHA")"
+		[[ "$out" == "$T81_SB/sdk_bundled_po2lmo/staging_dir/hostpkg/bin/po2lmo" ]]
+	' >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "0" "t81d SDK-bundled po2lmo with verified .routex-sdk-id is accepted"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 82: install.sh Tachyon Core download integrity (tampered archive & missing
+#          digest fail closed BEFORE tar extraction or package installation)
+# ------------------------------------------------------------------------------
+setup_sandbox "t82_installer_tachyon_integrity" "opkg"
+mkdir -p "$SB/tc_src" "$SB/tc_mirror" "$SB/tc_work"
+printf '#!/bin/sh\necho "tachyon-core 0.9.0"\n' >"$SB/tc_src/tachyon-core"
+chmod 0755 "$SB/tc_src/tachyon-core"
+tar -czf "$SB/tc_mirror/tachyon-core-x86_64-v0.9.0.tar.gz" -C "$SB/tc_src" tachyon-core
+t82_valid_sha=$(sha256sum "$SB/tc_mirror/tachyon-core-x86_64-v0.9.0.tar.gz" | awk '{print tolower($1)}')
+printf 'tampered-tachyon-archive\n' >"$SB/tc_mirror/tampered.tar.gz"
+
+# Spy tar & mock ucode/jsonfilter to verify tar extraction NEVER starts on bad/missing digest
+cat >"$SB_BIN/tar" <<EOF
+#!/bin/sh
+echo "TAR_EXTRACT \$*" >>"$SB/t82.events"
+exec "$SYS_BIN/tar" "\$@"
+EOF
+cat >"$SB_BIN/ucode" <<EOF
+#!/bin/sh
+case "\$*" in
+*tachyon-core-arch-suffix*) echo "x86_64-musl" ;;
+*tachyon-core-release-tag*) echo "v0.9.0" ;;
+*release-by-tag*) cat ;;
+*tachyon-core-asset-url*) echo "\${MOCK_TC_URL:-}" ;;
+*release-asset-digest-by-url*) echo "\${MOCK_TC_DIGEST:-}" ;;
+*) exit 0 ;;
+esac
+EOF
+chmod 0755 "$SB_BIN/tar" "$SB_BIN/ucode"
+
+t82_harness="$SB/t82_harness.sh"
+awk '/^main\(\)/{exit} {print}' "$INSTALLER" >"$t82_harness"
+
+# 82a: Tampered tachyon-core archive -> rejected BEFORE tar extraction
+: >"$SB/t82.events"
+printf '[{"tag_name":"v0.9.0"}]\n' >"$SB/tc_releases.json"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	T82_SB="$SB" \
+	T82_ROOT="$SB_ROOT" \
+	T82_HARNESS="$t82_harness" \
+	MOCK_TC_URL="file://$SB/tc_mirror/tampered.tar.gz" \
+	MOCK_TC_DIGEST="$t82_valid_sha" \
+	sh -c '
+		. "$T82_HARNESS"
+		ROUTEX_ROOT="$T82_ROOT"
+		WORK="$T82_SB/tc_work"
+		LOG="$T82_SB/t82a.log"
+		PM="opkg"; EXT="ipk"; ALLOW_UNVERIFIED=0; RU=0
+		download_retry() {
+			case "$1" in
+			*releases*) cp "$T82_SB/tc_releases.json" "$2" ;;
+			file://*) cp "${1#file://}" "$2" ;;
+			*) return 1 ;;
+			esac
+		}
+		mkdir -p "$T82_ROOT/usr/lib/routex/components"
+		: >"$T82_ROOT/usr/lib/routex/components/updater.uc"
+		install_tachyon_core_binary
+	' >"$SB/t82a.out" 2>&1 || rc=$?
+assert_eq "$rc" "1" "t82a tampered tachyon-core archive returns exit 1"
+assert_file_contains "$SB/t82a.out" "Checksum mismatch" "t82a reports checksum mismatch for tampered tachyon-core archive"
+assert_file_not_contains "$SB/t82.events" "TAR_EXTRACT" "t82a tar extraction NEVER starts on tampered tachyon-core archive"
+assert_eq "$([ -e "$SB/tc_work/tampered.tar.gz" ] && echo exists || echo removed)" "removed" "t82a tampered tachyon-core archive removed"
+
+# 82b: Missing tachyon-core SHA256 digest -> rejected BEFORE tar extraction
+: >"$SB/t82.events"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	T82_SB="$SB" \
+	T82_ROOT="$SB_ROOT" \
+	T82_HARNESS="$t82_harness" \
+	MOCK_TC_URL="file://$SB/tc_mirror/tachyon-core-x86_64-v0.9.0.tar.gz" \
+	MOCK_TC_DIGEST="" \
+	sh -c '
+		. "$T82_HARNESS"
+		ROUTEX_ROOT="$T82_ROOT"
+		WORK="$T82_SB/tc_work"
+		LOG="$T82_SB/t82b.log"
+		PM="opkg"; EXT="ipk"; ALLOW_UNVERIFIED=0; RU=0
+		download_retry() {
+			case "$1" in
+			*releases*) cp "$T82_SB/tc_releases.json" "$2" ;;
+			file://*) cp "${1#file://}" "$2" ;;
+			*) return 1 ;;
+			esac
+		}
+		mkdir -p "$T82_ROOT/usr/lib/routex/components"
+		: >"$T82_ROOT/usr/lib/routex/components/updater.uc"
+		install_tachyon_core_binary
+	' >"$SB/t82b.out" 2>&1 || rc=$?
+assert_eq "$rc" "1" "t82b tachyon-core with missing SHA256 digest returns exit 1"
+assert_file_contains "$SB/t82b.out" "No SHA256 digest available" "t82b reports missing SHA256 digest"
+assert_file_not_contains "$SB/t82.events" "TAR_EXTRACT" "t82b tar extraction NEVER starts when tachyon-core digest is missing"
+assert_eq "$([ -e "$SB/tc_work/tachyon-core-x86_64-v0.9.0.tar.gz" ] && echo exists || echo removed)" "removed" "t82b unverified tachyon-core archive removed"
+
+# 82c: Valid tachyon-core archive with matching SHA256 digest proceeds to extraction
+: >"$SB/t82.events"
+rc=0
+PATH="$SB_BIN:$SYS_BIN" \
+	T82_SB="$SB" \
+	T82_ROOT="$SB_ROOT" \
+	T82_HARNESS="$t82_harness" \
+	MOCK_TC_URL="file://$SB/tc_mirror/tachyon-core-x86_64-v0.9.0.tar.gz" \
+	MOCK_TC_DIGEST="$t82_valid_sha" \
+	sh -c '
+		. "$T82_HARNESS"
+		ROUTEX_ROOT="$T82_ROOT"
+		WORK="$T82_SB/tc_work"
+		LOG="$T82_SB/t82c.log"
+		PM="opkg"; EXT="ipk"; ALLOW_UNVERIFIED=0; RU=0
+		download_retry() {
+			case "$1" in
+			*releases*) cp "$T82_SB/tc_releases.json" "$2" ;;
+			file://*) cp "${1#file://}" "$2" ;;
+			*) return 1 ;;
+			esac
+		}
+		verify_core_candidate_config() { return 0; }
+		backup_pkg_db() { return 1; }
+		mkdir -p "$T82_ROOT/usr/lib/routex/components"
+		: >"$T82_ROOT/usr/lib/routex/components/updater.uc"
+		install_tachyon_core_binary
+	' >/dev/null 2>&1 || rc=$?
+assert_file_contains "$SB/t82.events" "TAR_EXTRACT" "t82c valid tachyon-core archive passes SHA256 check and starts tar extraction"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -37,6 +37,9 @@ jobs:
             node --check "$file"
           done < <(find luci-app-routex -type f -name '*.js' -print0)
 
+      - name: Verify LuCI bundle is up to date
+        run: node scripts/build-luci-main.mjs --check
+
       - name: Validate JSON files
         run: |
           while IFS= read -r -d '' file; do

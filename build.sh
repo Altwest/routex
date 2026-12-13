@@ -28,18 +28,253 @@ if (( $# < 1 || $# > 2 )); then
 fi
 
 RELEASE_VERSION="$1"
-OUTPUT_DIR="${2:-$ROOT_DIR/dist/release}"
+if (( $# == 2 )); then
+  OUTPUT_DIR="$2"
+else
+  OUTPUT_DIR="$ROOT_DIR/dist/release"
+fi
 
 if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "Expected release version in the form x.y.z" >&2
   exit 2
 fi
 
-BUILD_DIR="${BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/routex/build}"
-SDK_CACHE_DIR="${SDK_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/routex/openwrt-sdk}"
-SDK_DIR="${SDK_DIR:-$SDK_CACHE_DIR/extracted}"
-IPK_SDK_URL="${IPK_SDK_URL:-https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/openwrt-sdk-24.10.6-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst}"
-APK_SDK_URL="${APK_SDK_URL:-https://downloads.openwrt.org/releases/25.12.3/targets/x86/64/openwrt-sdk-25.12.3-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst}"
+if [[ -z "${BUILD_DIR+x}" ]]; then
+  BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/routex/build"
+fi
+if [[ -z "${SDK_CACHE_DIR+x}" ]]; then
+  SDK_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/routex/openwrt-sdk"
+fi
+if [[ -z "${SDK_DIR+x}" ]]; then
+  SDK_DIR="$SDK_CACHE_DIR/extracted"
+fi
+IPK_SDK_DEFAULT_URL="https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/openwrt-sdk-24.10.6-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+IPK_SDK_DEFAULT_SHA256="9e398ea7efc098e4a986f97efff595e32d08c615fe356bcb3d885d7ad3a39ac0"
+APK_SDK_DEFAULT_URL="https://downloads.openwrt.org/releases/25.12.3/targets/x86/64/openwrt-sdk-25.12.3-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+APK_SDK_DEFAULT_SHA256="70fc990b2f9a2705e8bbca610e421a55e789901d4aeba10d9fdd7c89777bf695"
+
+IPK_SDK_URL="${IPK_SDK_URL:-$IPK_SDK_DEFAULT_URL}"
+APK_SDK_URL="${APK_SDK_URL:-$APK_SDK_DEFAULT_URL}"
+if [[ -z "${IPK_SDK_SHA256+x}" && "$IPK_SDK_URL" == "$IPK_SDK_DEFAULT_URL" ]]; then
+  IPK_SDK_SHA256="$IPK_SDK_DEFAULT_SHA256"
+fi
+if [[ -z "${APK_SDK_SHA256+x}" && "$APK_SDK_URL" == "$APK_SDK_DEFAULT_URL" ]]; then
+  APK_SDK_SHA256="$APK_SDK_DEFAULT_SHA256"
+fi
+IPK_SDK_SHA256="${IPK_SDK_SHA256:-}"
+APK_SDK_SHA256="${APK_SDK_SHA256:-}"
+OPENWRT_SDK_GPG_KEYRING="${OPENWRT_SDK_GPG_KEYRING:-}"
+LUCI_FEED_URL="${LUCI_FEED_URL:-https://github.com/openwrt/luci.git}"
+LUCI_FEED_COMMIT="${LUCI_FEED_COMMIT:-edc454743e333d836a1e13fdc51149336d68ae18}"
+
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+path_has_unsafe_syntax() {
+  local p="$1"
+  [[ -n "$p" ]] || return 0
+  if [[ "$p" == *$'\n'* || "$p" == *$'\r'* ]]; then
+    return 0
+  fi
+  if [[ -z "${p//[[:space:]]/}" ]]; then
+    return 0
+  fi
+  case "$p" in
+    .. | ../* | */.. | */../*) return 0 ;;
+  esac
+  return 1
+}
+
+is_forbidden_dir() {
+  local p
+  p="$(strip_trailing_slashes "$1")"
+  case "$p" in
+    "" | "/" | "." | "/bin" | "/boot" | "/dev" | "/etc" | "/home" | "/lib" | "/lib64" | "/media" | "/mnt" | "/opt" | "/proc" | "/root" | "/run" | "/sbin" | "/srv" | "/sys" | "/tmp" | "/usr" | "/var" | "/var/run" | "/var/lock")
+      return 0
+      ;;
+  esac
+  if [[ -n "${HOME:-}" && "$p" == "$(strip_trailing_slashes "$HOME")" ]]; then
+    return 0
+  fi
+  if [[ -n "${ROOT_DIR:-}" && "$p" == "$(strip_trailing_slashes "$ROOT_DIR")" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+canonicalize_existing_dir() {
+  (CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+path_has_symlink_component() {
+  local p="$1"
+  local cur="" rest part
+
+  p="$(strip_trailing_slashes "$p")"
+  [[ "$p" == /* ]] || return 0
+  rest="${p#/}"
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      part="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      part="$rest"
+      rest=""
+    fi
+    [[ -n "$part" ]] || continue
+    cur="$cur/$part"
+    if [[ -L "$cur" ]]; then
+      return 0
+    fi
+    if [[ ! -e "$cur" ]]; then
+      break
+    fi
+  done
+  return 1
+}
+
+resolve_and_validate_managed_dir() {
+  local label="$1" raw="$2"
+  local path probe suffix canon_probe resolved
+
+  if path_has_unsafe_syntax "$raw"; then
+    echo "Refusing unsafe ${label}: empty, whitespace, or contains '..'" >&2
+    return 2
+  fi
+
+  path="$(strip_trailing_slashes "$raw")"
+  if [[ "$path" == "." ]]; then
+    echo "Refusing unsafe ${label}: '.'" >&2
+    return 2
+  fi
+  if [[ "$path" != /* ]]; then
+    while [[ "$path" == ./* ]]; do
+      path="${path#./}"
+    done
+    if [[ -z "$path" || "$path" == "." ]]; then
+      echo "Refusing unsafe ${label}: relative current directory" >&2
+      return 2
+    fi
+    path="$(strip_trailing_slashes "$PWD")/$path"
+  fi
+
+  if is_forbidden_dir "$path"; then
+    echo "Refusing unsafe ${label}: $path" >&2
+    return 2
+  fi
+  if path_has_symlink_component "$path"; then
+    echo "Refusing symlink component in ${label}: $path" >&2
+    return 2
+  fi
+  if [[ -e "$path" && ! -d "$path" ]]; then
+    echo "Refusing non-directory for ${label}: $path" >&2
+    return 2
+  fi
+
+  probe="$path"
+  suffix=""
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
+    suffix="${probe##*/}${suffix:+/$suffix}"
+    probe="${probe%/*}"
+    [[ -n "$probe" ]] || probe="/"
+  done
+  if [[ -L "$probe" ]]; then
+    echo "Refusing ${label} under symlinked ancestor: $probe" >&2
+    return 2
+  fi
+  canon_probe="$(canonicalize_existing_dir "$probe")" || {
+    echo "Failed to resolve ${label} ancestor: $probe" >&2
+    return 2
+  }
+  resolved="${canon_probe%/}${suffix:+/$suffix}"
+  if is_forbidden_dir "$resolved"; then
+    echo "Refusing unsafe resolved ${label}: $resolved" >&2
+    return 2
+  fi
+  printf '%s\n' "$resolved"
+}
+
+validate_rm_target_under() {
+  local raw_target="$1" raw_base="$2"
+  local target base canon_base parent leaf canon_parent canon_target probe suffix canon_probe
+
+  path_has_unsafe_syntax "$raw_target" && return 1
+  path_has_unsafe_syntax "$raw_base" && return 1
+
+  target="$(strip_trailing_slashes "$raw_target")"
+  base="$(strip_trailing_slashes "$raw_base")"
+
+  is_forbidden_dir "$target" && return 1
+  [[ "$base" != "/" && "$target" != "$base" ]] || return 1
+  [[ ! -L "$target" ]] || return 1
+  [[ ! -L "$base" ]] || return 1
+  path_has_symlink_component "$base" && return 1
+  path_has_symlink_component "$target" && return 1
+
+  if [[ ! -e "$base" && ! -L "$base" ]]; then
+    [[ "$target" == "$base"/* ]] || return 1
+    [[ ! -e "$target" && ! -L "$target" ]] || return 1
+    return 0
+  fi
+
+  [[ -d "$base" ]] || return 1
+  canon_base="$(canonicalize_existing_dir "$base")" || return 1
+  [[ -n "$canon_base" && "$canon_base" != "/" ]] || return 1
+
+  if [[ -e "$target" ]]; then
+    if [[ -d "$target" ]]; then
+      canon_target="$(canonicalize_existing_dir "$target")" || return 1
+    else
+      [[ "$target" == */* ]] || return 1
+      parent="${target%/*}"
+      [[ -n "$parent" ]] || parent="/"
+      leaf="${target##*/}"
+      [[ -n "$leaf" && "$leaf" != "." && "$leaf" != ".." ]] || return 1
+      canon_parent="$(canonicalize_existing_dir "$parent")" || return 1
+      canon_target="$canon_parent/$leaf"
+    fi
+    [[ "$canon_target" == "$canon_base"/* ]] || return 1
+    return 0
+  fi
+
+  probe="$target"
+  suffix=""
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
+    [[ "$probe" == */* ]] || return 1
+    leaf="${probe##*/}"
+    probe="${probe%/*}"
+    [[ -n "$probe" ]] || probe="/"
+    suffix="${leaf}${suffix:+/$suffix}"
+  done
+  [[ -n "$suffix" ]] || return 1
+  [[ ! -L "$probe" ]] || return 1
+  canon_probe="$(canonicalize_existing_dir "$probe")" || return 1
+  if [[ "$canon_probe" != "$canon_base" && "$canon_probe" != "$canon_base"/* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+safe_rm_rf_under() {
+  local target="$1" base="$2"
+  if ! validate_rm_target_under "$target" "$base"; then
+    echo "Refusing unsafe recursive removal of '$target' (outside '$base')" >&2
+    return 1
+  fi
+  if [[ -e "$target" ]]; then
+    rm -rf -- "$target"
+  fi
+}
+
+BUILD_DIR="$(resolve_and_validate_managed_dir "BUILD_DIR" "$BUILD_DIR")"
+SDK_CACHE_DIR="$(resolve_and_validate_managed_dir "SDK_CACHE_DIR" "$SDK_CACHE_DIR")"
+SDK_DIR="$(resolve_and_validate_managed_dir "SDK_DIR" "$SDK_DIR")"
+OUTPUT_DIR="$(resolve_and_validate_managed_dir "OUTPUT_DIR" "$OUTPUT_DIR")"
 
 MAINTAINER="${ROUTEX_MAINTAINER:-Altwest <altwest64@gmail.com>}"
 PROJECT_URL="${ROUTEX_PROJECT_URL:-https://github.com/Altwest/routex}"
@@ -74,13 +309,70 @@ ensure_host_deps() {
   fi
 }
 
+resolve_trusted_sdk_sha256() {
+  local url="$1" archive_name="$2" pinned_sha256="${3:-}"
+  local sums_url="${url%/*}/sha256sums"
+  local sums_sig_url="${sums_url}.asc"
+  local sums_path="$SDK_CACHE_DIR/${archive_name}.sha256sums"
+  local sums_sig_path="${sums_path}.asc"
+  local expected=""
+
+  if [[ -n "$pinned_sha256" ]]; then
+    expected="$(printf '%s' "$pinned_sha256" | tr 'A-F' 'a-f')"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Invalid pinned SHA256 for $archive_name: $pinned_sha256" >&2
+      return 1
+    fi
+    printf '%s\n' "$expected"
+    return 0
+  fi
+
+  if [[ -n "$OPENWRT_SDK_GPG_KEYRING" ]]; then
+    if [[ ! -s "$OPENWRT_SDK_GPG_KEYRING" ]]; then
+      echo "OPENWRT_SDK_GPG_KEYRING does not exist or is empty: $OPENWRT_SDK_GPG_KEYRING" >&2
+      return 1
+    fi
+    if ! command -v gpg >/dev/null 2>&1; then
+      echo "gpg is required to verify $sums_sig_url with OPENWRT_SDK_GPG_KEYRING" >&2
+      return 1
+    fi
+    mkdir -p "$SDK_CACHE_DIR"
+    if [[ ! -f "$sums_path" ]]; then
+      curl --http1.1 --fail --location --retry 5 --retry-delay 2 --output "$sums_path.part" "$sums_url"
+      mv "$sums_path.part" "$sums_path"
+    fi
+    if [[ ! -f "$sums_sig_path" ]]; then
+      curl --http1.1 --fail --location --retry 5 --retry-delay 2 --output "$sums_sig_path.part" "$sums_sig_url"
+      mv "$sums_sig_path.part" "$sums_sig_path"
+    fi
+    if ! gpg --batch --no-default-keyring --keyring "$OPENWRT_SDK_GPG_KEYRING" --verify "$sums_sig_path" "$sums_path" >/dev/null 2>&1; then
+      rm -f "$sums_path" "$sums_sig_path"
+      echo "GPG signature verification failed for $sums_url" >&2
+      return 1
+    fi
+    expected="$(awk -v n="$archive_name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums_path")"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Missing or invalid SHA256 entry for $archive_name in GPG-verified $sums_url" >&2
+      return 1
+    fi
+    printf '%s\n' "$expected"
+    return 0
+  fi
+
+  echo "Refusing unverified SDK $archive_name: provide IPK_SDK_SHA256/APK_SDK_SHA256 or OPENWRT_SDK_GPG_KEYRING to verify sha256sums.asc" >&2
+  return 1
+}
+
 download_sdk_archive() {
   local url="$1"
+  local pinned_sha256="${2:-}"
   local archive_name="${url##*/}"
   local archive_path="$SDK_CACHE_DIR/$archive_name"
-  local sums_url="${url%/*}/sha256sums"
-  local sums_path="$SDK_CACHE_DIR/${archive_name}.sha256sums"
+  local expected actual
+
   mkdir -p "$SDK_CACHE_DIR"
+  expected="$(resolve_trusted_sdk_sha256 "$url" "$archive_name" "$pinned_sha256")" || exit 1
+
   if [[ ! -f "$archive_path" ]]; then
     echo "Downloading SDK: $url" >&2
     local candidate_urls=()
@@ -104,21 +396,13 @@ download_sdk_archive() {
       echo "Mirror failed or too slow, trying next: $candidate" >&2
     done
     if (( ! downloaded )); then
+      rm -f "$archive_path.part"
       echo "Failed to download SDK from all mirrors: $url" >&2
       exit 1
     fi
     mv "$archive_path.part" "$archive_path"
   fi
-  if [[ ! -f "$sums_path" ]]; then
-    curl --http1.1 --fail --location --retry 5 --retry-delay 2 --output "$sums_path.part" "$sums_url"
-    mv "$sums_path.part" "$sums_path"
-  fi
-  local expected actual
-  expected="$(awk -v n="$archive_name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums_path")"
-  if [[ -z "$expected" ]]; then
-    echo "Missing SHA256 entry for $archive_name in $sums_url" >&2
-    exit 1
-  fi
+
   actual="$(sha256sum "$archive_path" | awk '{ print tolower($1) }')"
   if [[ "$actual" != "$expected" ]]; then
     rm -f "$archive_path"
@@ -129,24 +413,46 @@ download_sdk_archive() {
 }
 
 extract_sdk() {
-  local kind="$1" archive_path="$2" sdk_url="$3"
+  local kind="$1" archive_path="$2" sdk_url="$3" expected_sha256="${4:-}"
+  case "$kind" in
+    ipk | apk) ;;
+    *)
+      echo "Refusing invalid SDK kind: $kind" >&2
+      return 1
+      ;;
+  esac
+  local expected_norm
+  expected_norm="$(printf '%s' "$expected_sha256" | tr 'A-F' 'a-f')"
+  if [[ ! "$expected_norm" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Refusing to extract SDK without verified SHA256: $archive_path" >&2
+    return 1
+  fi
+
   local destination="$SDK_DIR/$kind"
-  local marker_file="$destination/.routex-sdk-url"
-  local temp_dir extracted_root
+  local marker_file="$destination/.routex-sdk-id"
+  local expected_marker="url=${sdk_url}"$'\n'"sha256=${expected_norm}"
+  local temp_dir extracted_root actual_sha256
 
   mkdir -p "$SDK_DIR"
-  if [[ -d "$destination" && -f "$marker_file" ]] && [[ "$(cat "$marker_file")" == "$sdk_url" ]]; then
+  if [[ -d "$destination" && -f "$marker_file" ]] && [[ "$(cat "$marker_file")" == "$expected_marker" ]]; then
     printf '%s\n' "$destination"
     return 0
   fi
 
-  rm -rf "$destination"
+  actual_sha256="$(sha256sum "$archive_path" | awk '{ print tolower($1) }')"
+  if [[ "$actual_sha256" != "$expected_norm" ]]; then
+    echo "Refusing to extract SDK archive with mismatched SHA256: $archive_path" >&2
+    return 1
+  fi
+
+  safe_rm_rf_under "$destination" "$SDK_DIR"
   temp_dir="$(mktemp -d "$SDK_DIR/.${kind}.XXXXXX")"
-  trap 'rm -rf -- "$temp_dir"' EXIT
+  trap 'safe_rm_rf_under "$temp_dir" "$SDK_DIR" || true' EXIT
   tar --zstd -xf "$archive_path" -C "$temp_dir"
   extracted_root="$(find "$temp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   mv "$extracted_root" "$destination"
-  printf '%s\n' "$sdk_url" > "$marker_file"
+  rm -f "$destination/.routex-sdk-url"
+  printf '%s\n' "$expected_marker" > "$marker_file"
   rmdir "$temp_dir" 2>/dev/null || true
   trap - EXIT
   printf '%s\n' "$destination"
@@ -154,26 +460,79 @@ extract_sdk() {
 
 ensure_po2lmo() {
   local ipk_sdk_dir="$1"
+  local expected_sdk_sha256="${2:-}"
   local po2lmo_bin="$ipk_sdk_dir/staging_dir/hostpkg/bin/po2lmo"
-  local luci_src_dir="$ipk_sdk_dir/feeds/luci/modules/luci-base/src"
+  local sdk_marker="$ipk_sdk_dir/.routex-sdk-id"
+  local luci_dir="$ipk_sdk_dir/feeds/luci"
+  local luci_src_dir="$luci_dir/modules/luci-base/src"
+  local po2lmo_marker="$luci_src_dir/.routex-po2lmo-commit"
+  local actual_luci_commit="" need_fetch=0 dirty_tree=0
 
-  if [[ -x "$po2lmo_bin" ]]; then
-    printf '%s\n' "$po2lmo_bin"
+  if [[ -x "$po2lmo_bin" && ! -L "$po2lmo_bin" ]]; then
+    if [[ -f "$sdk_marker" ]] && grep -Eq '^sha256=[0-9a-f]{64}$' "$sdk_marker"; then
+      if [[ -z "$expected_sdk_sha256" ]] || grep -Fqx "sha256=$(printf '%s' "$expected_sdk_sha256" | tr 'A-F' 'a-f')" "$sdk_marker"; then
+        printf '%s\n' "$po2lmo_bin"
+        return 0
+      fi
+    fi
+    echo "Refusing unverified SDK-bundled po2lmo (missing or mismatched .routex-sdk-id in $ipk_sdk_dir)" >&2
+    exit 1
+  fi
+
+  if [[ ! "$LUCI_FEED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Refusing unpinned or invalid LUCI_FEED_COMMIT: ${LUCI_FEED_COMMIT:-<empty>}" >&2
+    exit 1
+  fi
+
+  actual_luci_commit="$(git -C "$luci_dir" rev-parse HEAD 2>/dev/null || true)"
+  if [[ ! -f "$luci_src_dir/po2lmo.c" || "$actual_luci_commit" != "$LUCI_FEED_COMMIT" ]]; then
+    need_fetch=1
+  elif ! git -C "$luci_dir" diff --quiet HEAD -- 2>/dev/null || ! git -C "$luci_dir" diff --cached --quiet -- 2>/dev/null; then
+    dirty_tree=1
+    need_fetch=1
+  fi
+
+  if (( need_fetch )); then
+    (
+      cd "$ipk_sdk_dir"
+      safe_rm_rf_under "$luci_dir" "$ipk_sdk_dir"
+      mkdir -p feeds/luci
+      if git -C feeds/luci init -q \
+        && git -C feeds/luci remote add origin "$LUCI_FEED_URL" \
+        && git -C feeds/luci fetch --depth 1 origin "$LUCI_FEED_COMMIT" >&2 \
+        && git -C feeds/luci checkout --detach FETCH_HEAD >&2; then
+        :
+      else
+        safe_rm_rf_under "$luci_dir" "$ipk_sdk_dir"
+        if [[ -x ./scripts/feeds ]]; then
+          ./scripts/feeds update luci >&2 || true
+          if [[ "$(git -C feeds/luci rev-parse HEAD 2>/dev/null || true)" != "$LUCI_FEED_COMMIT" ]]; then
+            git -C feeds/luci fetch --depth 1 origin "$LUCI_FEED_COMMIT" >&2 || true
+            git -C feeds/luci checkout --detach "$LUCI_FEED_COMMIT" >&2 || true
+          fi
+        fi
+      fi
+    )
+  fi
+
+  actual_luci_commit="$(git -C "$luci_dir" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$actual_luci_commit" != "$LUCI_FEED_COMMIT" ]]; then
+    echo "LuCI feed revision mismatch (expected $LUCI_FEED_COMMIT, got ${actual_luci_commit:-none}); refusing to build po2lmo" >&2
+    exit 1
+  fi
+  if ! git -C "$luci_dir" diff --quiet HEAD -- 2>/dev/null || ! git -C "$luci_dir" diff --cached --quiet -- 2>/dev/null; then
+    echo "LuCI feed working tree is dirty at $LUCI_FEED_COMMIT; refusing to build po2lmo" >&2
+    exit 1
+  fi
+
+  if (( ! need_fetch && ! dirty_tree )) && [[ -x "$luci_src_dir/po2lmo" && ! -L "$luci_src_dir/po2lmo" && -f "$po2lmo_marker" ]] && [[ "$(cat "$po2lmo_marker")" == "$LUCI_FEED_COMMIT" ]]; then
+    printf '%s\n' "$luci_src_dir/po2lmo"
     return 0
   fi
 
-  (
-    cd "$ipk_sdk_dir"
-    if [[ ! -f "$luci_src_dir/po2lmo.c" ]]; then
-      rm -rf feeds/luci
-      mkdir -p feeds
-      git clone --depth 1 --branch openwrt-24.10 https://github.com/openwrt/luci.git feeds/luci >&2 || ./scripts/feeds update luci >&2
-    fi
-  )
-
-  if [[ ! -f "$luci_src_dir/po2lmo" ]]; then
-    make -C "$luci_src_dir" po2lmo >&2
-  fi
+  rm -f "$luci_src_dir/po2lmo" "$luci_src_dir"/*.o "$po2lmo_marker"
+  make -C "$luci_src_dir" po2lmo >&2
+  printf '%s\n' "$LUCI_FEED_COMMIT" > "$po2lmo_marker"
   printf '%s\n' "$luci_src_dir/po2lmo"
 }
 
@@ -193,7 +552,7 @@ normalize_package_root_modes() {
 
 build_backend_root() {
   local output_root="$1"
-  rm -rf "$output_root"
+  safe_rm_rf_under "$output_root" "$BUILD_DIR/manual"
   make_dir "$output_root/etc/init.d"
   make_dir "$output_root/etc/config"
   make_dir "$output_root/usr/bin"
@@ -231,7 +590,7 @@ build_backend_root() {
 
 build_app_root() {
   local output_root="$1"
-  rm -rf "$output_root"
+  safe_rm_rf_under "$output_root" "$BUILD_DIR/manual"
   make_dir "$output_root/www"
 
   cp -a "$ROOT_DIR/luci-app-routex/htdocs/." "$output_root/www/"
@@ -249,7 +608,7 @@ build_i18n_root() {
   local po2lmo_bin="$2"
   local lmo_path="$output_root/usr/lib/lua/luci/i18n/routex.ru.lmo"
 
-  rm -rf "$output_root"
+  safe_rm_rf_under "$output_root" "$BUILD_DIR/manual"
   make_dir "$output_root/etc/uci-defaults"
   make_dir "$(dirname "$lmo_path")"
 
@@ -290,7 +649,7 @@ installed_size_bytes() {
 
 write_backend_ipk_control() {
   local control_dir="$1" installed_size="$2"
-  rm -rf "$control_dir"
+  safe_rm_rf_under "$control_dir" "$BUILD_DIR/manual"
   make_dir "$control_dir"
 
   cat > "$control_dir/control" <<EOF
@@ -338,7 +697,7 @@ EOF
 
 write_app_ipk_control() {
   local control_dir="$1" installed_size="$2"
-  rm -rf "$control_dir"
+  safe_rm_rf_under "$control_dir" "$BUILD_DIR/manual"
   make_dir "$control_dir"
 
   cat > "$control_dir/control" <<EOF
@@ -374,7 +733,7 @@ EOF
 
 write_i18n_ipk_control() {
   local control_dir="$1" installed_size="$2"
-  rm -rf "$control_dir"
+  safe_rm_rf_under "$control_dir" "$BUILD_DIR/manual"
   make_dir "$control_dir"
 
   cat > "$control_dir/control" <<EOF
@@ -414,7 +773,7 @@ build_ipk_package() {
   local package_root="$build_dir/pkg"
   local built_file
 
-  rm -rf "$build_dir"
+  safe_rm_rf_under "$build_dir" "$BUILD_DIR/manual"
   make_dir "$package_root/CONTROL"
   cp -a "$data_root/." "$package_root/"
   cp -a "$control_root/." "$package_root/CONTROL/"
@@ -433,7 +792,7 @@ build_ipk_package() {
 
 write_backend_apk_scripts() {
   local scripts_dir="$1"
-  rm -rf "$scripts_dir"
+  safe_rm_rf_under "$scripts_dir" "$BUILD_DIR/manual"
   make_dir "$scripts_dir"
 
   cat > "$scripts_dir/backend-pre-install.sh" <<'EOF'
@@ -574,7 +933,8 @@ build_apk_package() {
   local temp_root="$BUILD_DIR/manual/${package_name}.apk-root"
   local temp_scripts="$BUILD_DIR/manual/${package_name}.apk-scripts"
 
-  rm -rf "$temp_root" "$temp_scripts"
+  safe_rm_rf_under "$temp_root" "$BUILD_DIR/manual"
+  safe_rm_rf_under "$temp_scripts" "$BUILD_DIR/manual"
   cp -a "$files_root" "$temp_root"
   cp -a "$scripts_dir" "$temp_scripts"
 
@@ -611,7 +971,7 @@ verify_ipk_metadata() {
   tar -xzf "$tmp_dir/control.tar.gz" -C "$tmp_dir"
   grep -q "^Package: ${expected_package}$" "$tmp_dir/control"
   grep -q "^Version: ${expected_version}$" "$tmp_dir/control"
-  rm -rf "$tmp_dir"
+  safe_rm_rf_under "$tmp_dir" "${TMPDIR:-/tmp}"
 }
 
 verify_apk_metadata() {
@@ -780,12 +1140,15 @@ main() {
     "$OUTPUT_DIR/install.sh" "$OUTPUT_DIR/release.json" "$OUTPUT_DIR/SHA256SUMS" \
     "$OUTPUT_DIR/SHA256SUMS.sig" "$OUTPUT_DIR/release-signing.pub"
 
-  ipk_archive="$(download_sdk_archive "$IPK_SDK_URL")"
-  apk_archive="$(download_sdk_archive "$APK_SDK_URL")"
-  ipk_sdk_dir="$(extract_sdk ipk "$ipk_archive" "$IPK_SDK_URL")"
-  apk_sdk_dir="$(extract_sdk apk "$apk_archive" "$APK_SDK_URL")"
+  local ipk_sdk_sha256 apk_sdk_sha256
+  ipk_sdk_sha256="$(resolve_trusted_sdk_sha256 "$IPK_SDK_URL" "${IPK_SDK_URL##*/}" "$IPK_SDK_SHA256")"
+  apk_sdk_sha256="$(resolve_trusted_sdk_sha256 "$APK_SDK_URL" "${APK_SDK_URL##*/}" "$APK_SDK_SHA256")"
+  ipk_archive="$(download_sdk_archive "$IPK_SDK_URL" "$ipk_sdk_sha256")"
+  apk_archive="$(download_sdk_archive "$APK_SDK_URL" "$apk_sdk_sha256")"
+  ipk_sdk_dir="$(extract_sdk ipk "$ipk_archive" "$IPK_SDK_URL" "$ipk_sdk_sha256")"
+  apk_sdk_dir="$(extract_sdk apk "$apk_archive" "$APK_SDK_URL" "$apk_sdk_sha256")"
 
-  po2lmo_bin="$(ensure_po2lmo "$ipk_sdk_dir")"
+  po2lmo_bin="$(ensure_po2lmo "$ipk_sdk_dir" "$ipk_sdk_sha256")"
   ipkg_build_bin="$ipk_sdk_dir/scripts/ipkg-build"
   apk_bin="$apk_sdk_dir/staging_dir/host/bin/apk"
   [[ -x "$ipkg_build_bin" ]] || { echo "ipkg-build not found at $ipkg_build_bin" >&2; exit 1; }
@@ -822,7 +1185,7 @@ main() {
   verify_apk_metadata "$apk_bin" "$OUTPUT_DIR/luci-i18n-routex-ru_${RELEASE_VERSION}.apk" "luci-i18n-routex-ru" "$RELEASE_VERSION"
 
   write_release_files "$OUTPUT_DIR" "$ipk_sdk_dir" "$apk_sdk_dir"
-  rm -rf "$BUILD_DIR/manual"
+  safe_rm_rf_under "$BUILD_DIR/manual" "$BUILD_DIR"
   echo "RouteX ${RELEASE_VERSION} packages built in $OUTPUT_DIR"
 }
 

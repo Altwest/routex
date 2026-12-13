@@ -205,6 +205,27 @@ function release_asset_size_by_url(url) {
 	}
 }
 
+function release_asset_digest_by_url(url) {
+	let parsed = read_stdin_json();
+	url = as_string(url);
+	let releases = type(parsed) == "array" ? parsed : type(parsed) == "object" ? [ parsed ] : [];
+
+	for (let release in releases) {
+		if (type(release) != "object")
+			continue;
+		for (let asset in array_or_empty(release.assets)) {
+			if (type(asset) != "object" ||
+				as_string(asset.browser_download_url || "") != url)
+				continue;
+
+			let digest = as_string(asset.digest || "");
+			if (match(digest, /^sha256:[a-fA-F0-9]{64}$/))
+				print(lc(substr(digest, 7)), "\n");
+			return;
+		}
+	}
+}
+
 function release_asset_name_by_suffix(suffix) {
 	let release = object_or_empty(read_stdin_json());
 	for (let asset in array_or_empty(release.assets)) {
@@ -1320,6 +1341,8 @@ else if (mode == "release-asset-url")
 	release_asset_url(ARGV[1]);
 else if (mode == "release-asset-size-by-url")
 	release_asset_size_by_url(ARGV[1]);
+else if (mode == "release-asset-digest-by-url")
+	release_asset_digest_by_url(ARGV[1]);
 else if (mode == "release-asset-name-by-suffix")
 	release_asset_name_by_suffix(ARGV[1]);
 else if (mode == "release-asset-url-by-suffix")

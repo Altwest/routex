@@ -948,6 +948,26 @@ function download_with_retry(url, output_path, label) {
 	return false;
 }
 
+function verify_downloaded_asset_sha256(file_path, expected_sha256, label) {
+	let expected = lc(trim(as_string(expected_sha256 || "")));
+	if (!match(expected, /^[0-9a-f]{64}$/)) {
+		if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1") {
+			updates_log("Skipping SHA256 verification for " + as_string(label || file_path) + " (ROUTEX_ALLOW_UNVERIFIED=1)", "warn");
+			return true;
+		}
+		updates_log("Missing expected SHA256 digest for " + as_string(label || file_path) + "; refusing unverified artifact", "error");
+		remove_file(file_path);
+		return false;
+	}
+	let actual = lc(trim(split(command_output_from_args([ "sha256sum", file_path ]), /\s+/)[0] || ""));
+	if (!match(actual, /^[0-9a-f]{64}$/) || actual != expected) {
+		updates_log("SHA256 mismatch for " + as_string(label || file_path) + " (expected " + expected + ", got " + (actual || "empty") + ")", "error");
+		remove_file(file_path);
+		return false;
+	}
+	return true;
+}
+
 function fetch_github_release_json(owner, repo) {
 	let response = http_get(ROUTEX_API_URL + "/repos/" + as_string(owner) + "/" + as_string(repo) + "/releases/latest");
 	if (response == "" || !helper_success_input(response, "github-response-ok", []))
@@ -1240,12 +1260,14 @@ function resolve_zapret_release(arch) {
 	let version = extract_zapret_bundle_version(fields[1]);
 	if (version == "")
 		version = trim(helper_output("string-remove-suffix", [ fields[1], ".zip" ]));
+	let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ]));
 	return {
 		arch: fields[0],
 		bundle_name: fields[1],
 		bundle_url: fields[2],
 		release_url: fields[3],
-		version
+		version,
+		asset_sha256
 	};
 }
 
@@ -1262,18 +1284,22 @@ function resolve_zapret2_release(arch) {
 	let version = normalize_zapret_version(fields[4]);
 	if (version == "")
 		return null;
+	let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ]));
 	return {
 		arch: fields[0],
 		package_name: fields[1],
 		package_url: fields[2],
 		release_url: fields[3],
-		version
+		version,
+		asset_sha256
 	};
 }
 
 function download_and_extract_zip_package(release, component) {
 	let bundle_file = tmp_dir + "/" + release.bundle_name;
 	if (!download_with_retry(release.bundle_url, bundle_file, release.bundle_name))
+		return null;
+	if (!verify_downloaded_asset_sha256(bundle_file, release.asset_sha256, release.bundle_name))
 		return null;
 
 	let inner_package_path = is_apk() ?
@@ -1317,18 +1343,22 @@ function resolve_byedpi_release(arch) {
 	let fields = split(resolved, "\t");
 	if (length(fields) < 4)
 		return null;
+	let asset_sha256 = trim(helper_output_input(releases_json, "release-asset-digest-by-url", [ fields[2] ]));
 	return {
 		arch: fields[0],
 		package_name: fields[1],
 		package_url: fields[2],
 		release_url: fields[3],
-		version: extract_arch_package_version(fields[1], fields[0])
+		version: extract_arch_package_version(fields[1], fields[0]),
+		asset_sha256
 	};
 }
 
 function download_release_package(release) {
 	let package_file = tmp_dir + "/" + release.package_name;
 	if (!download_with_retry(release.package_url, package_file, release.package_name) || !file_nonempty(package_file))
+		return null;
+	if (!verify_downloaded_asset_sha256(package_file, release.asset_sha256, release.package_name))
 		return null;
 	let version = as_string(release.version || "");
 	if (version == "")
@@ -1610,13 +1640,19 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		"release-asset-size-by-url",
 		[ asset_url ]
 	)) || "0");
+	let asset_sha256 = trim(helper_output_input(
+		release_json,
+		"release-asset-digest-by-url",
+		[ asset_url ]
+	));
 
 	return {
 		tag,
 		release_url: trim(helper_output_input(release_json, "object-get-default", [ "html_url", "" ])),
 		asset_url,
 		asset_name: path_basename(asset_url),
-		asset_size
+		asset_size,
+		asset_sha256
 	};
 }
 
@@ -2843,6 +2879,8 @@ function install_sing_box_extended_package(action) {
 	let package_file = selected_core ? selected_core.archive : tmp_dir + "/" + release.asset_name;
 	if (!selected_core && !download_with_retry(release.asset_url, package_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download sing-box-extended package", current_version, latest_version);
+	if (!selected_core && !verify_downloaded_asset_sha256(package_file, release.asset_sha256 || release.sha256, release.asset_name))
+		action_fail("sing_box", action, "SHA256 verification failed for sing-box-extended package", current_version, latest_version);
 
 	// apk add / opkg install may skip unpacking an identical installed package.
 	// Finish pin changes without removing a valid, already-current payload.
@@ -3041,6 +3079,8 @@ function install_sing_box_extended(action, compressed) {
 	let archive_file = selected_core ? selected_core.archive : tmp_dir + "/" + release.asset_name;
 	if (!selected_core && !download_with_retry(release.asset_url, archive_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download " + label, current_version, latest_version);
+	if (!selected_core && !verify_downloaded_asset_sha256(archive_file, release.asset_sha256 || release.sha256, release.asset_name))
+		action_fail("sing_box", action, "SHA256 verification failed for " + label, current_version, latest_version);
 
 	let binary_path = select_archive_member_path(archive_file, "sing-box");
 	if (binary_path == "") {
@@ -3880,6 +3920,7 @@ function resolve_tachyon_core_release() {
 				if (asset_url != "") {
 					let asset_name = path_basename(asset_url);
 					let asset_size = int(trim(helper_output_input(release_json, "release-asset-size-by-url", [ asset_url ])) || "0", 10) || 0;
+					let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
 					let release_url = trim(helper_output_input(release_json, "json-file-field", [ "-", "html_url", "" ]));
 					if (release_url == "")
 						release_url = "https://github.com/Dushnilin/tachyon-core/releases/tag/" + tag;
@@ -3889,7 +3930,8 @@ function resolve_tachyon_core_release() {
 						release_url,
 						asset_name,
 						asset_url,
-						asset_size
+						asset_size,
+						asset_sha256
 					};
 				}
 			}
@@ -3909,7 +3951,8 @@ function resolve_tachyon_core_release() {
 		release_url: "https://github.com/Dushnilin/tachyon-core/releases/tag/" + fallback_tag,
 		asset_name,
 		asset_url,
-		asset_size: 8388608
+		asset_size: 8388608,
+		asset_sha256: ""
 	};
 }
 
@@ -3963,6 +4006,8 @@ function install_tachyon_core(action) {
 	let package_file = tmp_dir + "/" + release.asset_name;
 	if (!download_with_retry(release.asset_url, package_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download Tachyon Core package", current_version, latest_version);
+	if (!verify_downloaded_asset_sha256(package_file, release.asset_sha256, release.asset_name))
+		action_fail("sing_box", action, "SHA256 verification failed for Tachyon Core package", current_version, latest_version);
 
 	let is_tarball = match(release.asset_name, /\.tar\.gz$/) != null;
 	if (!is_tarball && !run_logged("Updating package lists before Tachyon Core installation", pkg_list_update_command()))

@@ -114,17 +114,453 @@ fail() {
 cleanup() {
 	local lock_pid=""
 	if [ -n "$WORK" ]; then
-		rm -rf "$WORK" 2>/dev/null || true
+		case "$WORK" in
+		/tmp/routex-install.*)
+			safe_rm_rf_under "$WORK" "/tmp" 2>/dev/null || true
+			;;
+		*)
+			warn "$(t 'Refusing unsafe cleanup of work directory %s' 'Отказ от небезопасной очистки рабочего каталога %s' "$WORK")"
+			;;
+		esac
 		WORK=""
 	fi
 	if [ "$LOCKED" = 1 ]; then
 		lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
 		if [ "$lock_pid" = "$$" ]; then
-			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
 		fi
 		LOCKED=0
 	fi
 	release_state_lock
+}
+
+strip_trailing_slashes() {
+	local p="$1"
+	while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+		p="${p%/}"
+	done
+	printf '%s' "$p"
+}
+
+path_has_unsafe_syntax() {
+	local p="$1" nl cr
+	[ -n "$p" ] || return 0
+	nl=$(printf '\n_')
+	nl="${nl%_}"
+	cr=$(printf '\r')
+	case "$p" in
+	*"$nl"* | *"$cr"*) return 0 ;;
+	*[!' 	']*) ;;
+	*) return 0 ;;
+	esac
+	case "$p" in
+	.. | ../* | */.. | */../*) return 0 ;;
+	esac
+	return 1
+}
+
+is_forbidden_rm_target() {
+	local p
+	p=$(strip_trailing_slashes "$1")
+	case "$p" in
+	"" | "/" | "." | "/bin" | "/boot" | "/dev" | "/etc" | "/home" | "/lib" | "/lib64" | "/media" | "/mnt" | "/opt" | "/proc" | "/root" | "/run" | "/sbin" | "/srv" | "/sys" | "/tmp" | "/usr" | "/var" | "/var/run" | "/var/lock" | "/etc/config" | "/etc/init.d")
+		return 0
+		;;
+	esac
+	if [ -n "${HOME:-}" ] && [ "$p" = "$(strip_trailing_slashes "$HOME")" ]; then
+		return 0
+	fi
+	if [ -n "$ROUTEX_ROOT" ] && [ "$p" = "$(strip_trailing_slashes "$ROUTEX_ROOT")" ]; then
+		return 0
+	fi
+	return 1
+}
+
+canonicalize_existing_dir() {
+	(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+is_allowed_openwrt_symlink() {
+	local cur="$1"
+	local root canon_cur canon_tmp
+	root=$(strip_trailing_slashes "${ROUTEX_ROOT:-}")
+	[ "$root" != "/" ] || root=""
+
+	canon_cur=$(canonicalize_existing_dir "$cur") || return 1
+	canon_tmp=$(canonicalize_existing_dir "${root}/tmp") || canon_tmp=""
+
+	if [ "$cur" = "${root}/var" ]; then
+		[ -n "$canon_tmp" ] && [ "$canon_cur" = "$canon_tmp" ] && return 0
+		return 1
+	fi
+	if [ "$cur" = "${root}/var/run" ]; then
+		[ -n "$canon_tmp" ] && [ "$canon_cur" = "${canon_tmp}/run" ] && return 0
+		[ -z "$root" ] && [ "$canon_cur" = "/run" ] && return 0
+		return 1
+	fi
+	if [ "$cur" = "${root}/var/lock" ]; then
+		[ -n "$canon_tmp" ] && [ "$canon_cur" = "${canon_tmp}/lock" ] && return 0
+		[ -z "$root" ] && [ "$canon_cur" = "/run/lock" ] && return 0
+		return 1
+	fi
+	return 1
+}
+
+path_has_disallowed_symlink() {
+	local p="$1" allow_openwrt_aliases="${2:-0}"
+	local cur="" rest part
+
+	p=$(strip_trailing_slashes "$p")
+	case "$p" in
+	/*) ;;
+	*) return 0 ;;
+	esac
+
+	rest="${p#/}"
+	while [ -n "$rest" ]; do
+		case "$rest" in
+		*/*)
+			part="${rest%%/*}"
+			rest="${rest#*/}"
+			;;
+		*)
+			part="$rest"
+			rest=""
+			;;
+		esac
+		[ -n "$part" ] || continue
+		cur="$cur/$part"
+		if [ -L "$cur" ]; then
+			if [ "$allow_openwrt_aliases" = "1" ] && is_allowed_openwrt_symlink "$cur"; then
+				continue
+			fi
+			return 0
+		fi
+		if [ ! -e "$cur" ]; then
+			break
+		fi
+	done
+	return 1
+}
+
+validate_rm_standalone() {
+	local raw_target="$1" allow_openwrt_aliases="${2:-0}"
+	local target parent leaf canon_parent canon_target
+
+	path_has_unsafe_syntax "$raw_target" && return 1
+	target=$(strip_trailing_slashes "$raw_target")
+	is_forbidden_rm_target "$target" && return 1
+	[ ! -L "$target" ] || return 1
+
+	case "$target" in
+	/*) ;;
+	*) return 1 ;;
+	esac
+
+	path_has_disallowed_symlink "$target" "$allow_openwrt_aliases" && return 1
+
+	if [ -e "$target" ]; then
+		if [ -d "$target" ]; then
+			canon_target=$(canonicalize_existing_dir "$target") || return 1
+		else
+			parent="${target%/*}"
+			[ -n "$parent" ] || parent="/"
+			leaf="${target##*/}"
+			[ -n "$leaf" ] && [ "$leaf" != "." ] && [ "$leaf" != ".." ] || return 1
+			canon_parent=$(canonicalize_existing_dir "$parent") || return 1
+			canon_target="$canon_parent/$leaf"
+		fi
+		is_forbidden_rm_target "$canon_target" && return 1
+	fi
+	return 0
+}
+
+validate_rm_target_under() {
+	local raw_target="$1" raw_base="$2" allow_openwrt_aliases="${3:-0}"
+	local target base canon_base parent leaf canon_parent canon_target probe suffix canon_probe
+
+	path_has_unsafe_syntax "$raw_target" && return 1
+	path_has_unsafe_syntax "$raw_base" && return 1
+
+	target=$(strip_trailing_slashes "$raw_target")
+	base=$(strip_trailing_slashes "$raw_base")
+
+	is_forbidden_rm_target "$target" && return 1
+	[ "$base" != "/" ] || return 1
+	[ "$target" != "$base" ] || return 1
+	[ ! -L "$target" ] || return 1
+
+	path_has_disallowed_symlink "$base" "$allow_openwrt_aliases" && return 1
+	path_has_disallowed_symlink "$target" "$allow_openwrt_aliases" && return 1
+
+	if [ ! -e "$base" ] && [ ! -L "$base" ]; then
+		case "$target" in
+		"$base"/*) ;;
+		*) return 1 ;;
+		esac
+		[ ! -e "$target" ] && [ ! -L "$target" ] || return 1
+		return 0
+	fi
+
+	[ -d "$base" ] || return 1
+	canon_base=$(canonicalize_existing_dir "$base") || return 1
+	[ -n "$canon_base" ] && [ "$canon_base" != "/" ] || return 1
+
+	if [ -e "$target" ]; then
+		if [ -d "$target" ]; then
+			canon_target=$(canonicalize_existing_dir "$target") || return 1
+		else
+			case "$target" in
+			*/*)
+				parent="${target%/*}"
+				[ -n "$parent" ] || parent="/"
+				leaf="${target##*/}"
+				;;
+			*)
+				return 1
+				;;
+			esac
+			[ -n "$leaf" ] && [ "$leaf" != "." ] && [ "$leaf" != ".." ] || return 1
+			canon_parent=$(canonicalize_existing_dir "$parent") || return 1
+			canon_target="$canon_parent/$leaf"
+		fi
+		case "$canon_target" in
+		"$canon_base"/*) return 0 ;;
+		*) return 1 ;;
+		esac
+	fi
+
+	probe="$target"
+	suffix=""
+	while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do
+		case "$probe" in
+		*/*)
+			leaf="${probe##*/}"
+			probe="${probe%/*}"
+			[ -n "$probe" ] || probe="/"
+			suffix="${leaf}${suffix:+/$suffix}"
+			;;
+		*)
+			return 1
+			;;
+		esac
+	done
+	[ -n "$suffix" ] || return 1
+	canon_probe=$(canonicalize_existing_dir "$probe") || return 1
+	if [ "$canon_probe" != "$canon_base" ]; then
+		case "$canon_probe" in
+		"$canon_base"/*) ;;
+		*) return 1 ;;
+		esac
+	fi
+	return 0
+}
+
+safe_rm_rf_under() {
+	local target="$1" base="$2" allow_openwrt_aliases="${3:-0}"
+	if ! validate_rm_target_under "$target" "$base" "$allow_openwrt_aliases"; then
+		warn "$(t 'Refusing unsafe recursive removal of %s (outside %s)' 'Отказ от небезопасного рекурсивного удаления %s (вне %s)' "$target" "$base")"
+		return 1
+	fi
+	if [ -e "$target" ]; then
+		rm -rf -- "$target"
+	fi
+}
+
+expected_trafira_rb_dir() {
+	printf '%s' "$ROUTEX_ROOT/etc/routex/trafira-rollback"
+}
+
+validate_trafira_rb_dir() {
+	local raw="$1" expected target
+	[ -n "$raw" ] || return 1
+	path_has_unsafe_syntax "$raw" && return 1
+	target=$(strip_trailing_slashes "$raw")
+	expected=$(strip_trailing_slashes "$(expected_trafira_rb_dir)")
+	[ "$target" = "$expected" ] || return 1
+	validate_rm_target_under "$target" "$ROUTEX_ROOT/etc/routex"
+}
+
+safe_rm_rf_trafira_rb_dir() {
+	local target="$1"
+	if ! validate_trafira_rb_dir "$target"; then
+		warn "$(t 'Refusing unexpected Trafira rollback directory %s (expected %s)' 'Отказ от неожиданного каталога отката Trafira %s (ожидается %s)' "$target" "$(expected_trafira_rb_dir)")"
+		return 1
+	fi
+	safe_rm_rf_under "$target" "$ROUTEX_ROOT/etc/routex"
+}
+
+validate_owned_lock_dir() {
+	local target="$1" marker_name="$2"
+	local entry name
+
+	[ -e "$target" ] || [ -L "$target" ] || return 0
+	if [ -L "$target" ] || [ ! -d "$target" ]; then
+		warn "$(t 'Refusing to remove lock directory %s: not a regular directory' 'Отказ от удаления каталога блокировки %s: не является обычным каталогом' "$target")"
+		return 1
+	fi
+
+	for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		name="${entry##*/}"
+		if [ "$name" != "$marker_name" ] || [ -L "$entry" ] || [ ! -f "$entry" ]; then
+			warn "$(t 'Refusing to remove lock directory %s: contains unexpected entry %s' 'Отказ от удаления каталога блокировки %s: обнаружен посторонний объект %s' "$target" "$name")"
+			return 1
+		fi
+	done
+	return 0
+}
+
+safe_rm_owned_lock_dir() {
+	local target="$1" marker_name="$2"
+
+	[ -e "$target" ] || [ -L "$target" ] || return 0
+	validate_owned_lock_dir "$target" "$marker_name" || return 1
+	if [ -f "$target/$marker_name" ] && [ ! -L "$target/$marker_name" ]; then
+		rm -f -- "$target/$marker_name" || return 1
+	fi
+	rmdir -- "$target"
+}
+
+safe_rm_rf_lock_dir() {
+	local target="$1"
+	if [ -z "${ROUTEX_LOCK_DIR:-}" ]; then
+		if ! validate_rm_target_under "$target" "$ROUTEX_ROOT/var/lock" 1; then
+			warn "$(t 'Refusing unsafe removal of lock directory %s' 'Отказ от небезопасного удаления каталога блокировки %s' "$target")"
+			return 1
+		fi
+	else
+		if ! validate_rm_standalone "$target" 1; then
+			warn "$(t 'Refusing unsafe removal of lock directory %s' 'Отказ от небезопасного удаления каталога блокировки %s' "$target")"
+			return 1
+		fi
+	fi
+	safe_rm_owned_lock_dir "$target" "pid"
+}
+
+safe_rm_rf_op_lock() {
+	local lockdir="$1" sdir="$2"
+	if ! validate_rm_target_under "$lockdir" "$sdir"; then
+		warn "$(t 'Refusing unsafe removal of update-state lock %s' 'Отказ от небезопасного удаления блокировки update-state %s' "$lockdir")"
+		return 1
+	fi
+	safe_rm_owned_lock_dir "$lockdir" "owner"
+}
+
+is_valid_state_tmp_name() {
+	local name="$1" suffix
+	case "$name" in
+	state.json.tmp) return 0 ;;
+	state.tmp.*)
+		suffix="${name#state.tmp.}"
+		[ -n "$suffix" ] || return 1
+		case "$suffix" in
+		*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+is_known_rollback_entry() {
+	local name="$1"
+	case "$name" in
+	routex.config.backup | sing-box-variant | sing-box-version | release.json | SHA256SUMS | SHA256SUMS.sig | routex_*.ipk | routex_*.apk | luci-app-routex_*.ipk | luci-app-routex_*.apk | luci-i18n-routex-ru_*.ipk | luci-i18n-routex-ru_*.apk)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+validate_owned_rollback_dir() {
+	local rbdir="$1" sdir="$2"
+	local entry name
+
+	[ -e "$rbdir" ] || [ -L "$rbdir" ] || return 0
+	if ! validate_rm_target_under "$rbdir" "$sdir"; then
+		warn "$(t 'Refusing unsafe removal of rollback directory %s' 'Отказ от небезопасного удаления каталога отката %s' "$rbdir")"
+		return 1
+	fi
+	if [ -L "$rbdir" ] || [ ! -d "$rbdir" ]; then
+		warn "$(t 'Refusing to remove rollback directory %s: not a regular directory' 'Отказ от удаления каталога отката %s: не является обычным каталогом' "$rbdir")"
+		return 1
+	fi
+	for entry in "$rbdir"/* "$rbdir"/.[!.]* "$rbdir"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		name="${entry##*/}"
+		if [ -L "$entry" ] || [ ! -f "$entry" ] || ! is_known_rollback_entry "$name"; then
+			warn "$(t 'Refusing to remove rollback directory %s: contains unexpected entry %s' 'Отказ от удаления каталога отката %s: обнаружен посторонний объект %s' "$rbdir" "$name")"
+			return 1
+		fi
+	done
+	return 0
+}
+
+safe_rm_owned_rollback_dir() {
+	local rbdir="$1" sdir="$2"
+	local entry
+
+	[ -e "$rbdir" ] || [ -L "$rbdir" ] || return 0
+	validate_owned_rollback_dir "$rbdir" "$sdir" || return 1
+	for entry in "$rbdir"/* "$rbdir"/.[!.]* "$rbdir"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		rm -f -- "$entry" || return 1
+	done
+	rmdir -- "$rbdir"
+}
+
+validate_state_dir_path() {
+	local target="$1"
+	if [ -z "${ROUTEX_STATE_DIR:-}" ]; then
+		validate_rm_target_under "$target" "$ROUTEX_ROOT/etc/routex"
+		return $?
+	fi
+	validate_rm_standalone "$target"
+}
+
+validate_state_dir_for_cleanup() {
+	local target="$1"
+	local entry name
+
+	if ! validate_state_dir_path "$target"; then
+		warn "$(t 'Refusing unsafe removal of state directory %s' 'Отказ от небезопасного удаления каталога состояния %s' "$target")"
+		return 1
+	fi
+
+	[ -e "$target" ] || [ -L "$target" ] || return 0
+	if [ -L "$target" ] || [ ! -d "$target" ]; then
+		warn "$(t 'Refusing to remove state directory %s: not a regular directory' 'Отказ от удаления каталога состояния %s: не является обычным каталогом' "$target")"
+		return 1
+	fi
+
+	for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		name="${entry##*/}"
+		case "$name" in
+		state | state.json)
+			if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+				warn "$(t 'Refusing to remove state directory %s: contains unexpected entry %s' 'Отказ от удаления каталога состояния %s: обнаружен посторонний объект %s' "$target" "$name")"
+				return 1
+			fi
+			;;
+		op.lock)
+			validate_rm_target_under "$entry" "$target" || return 1
+			validate_owned_lock_dir "$entry" "owner" || return 1
+			;;
+		rollback)
+			validate_owned_rollback_dir "$entry" "$target" || return 1
+			;;
+		*)
+			if is_valid_state_tmp_name "$name" && [ ! -L "$entry" ] && [ -f "$entry" ]; then
+				continue
+			fi
+			warn "$(t 'Refusing to remove state directory %s: contains unexpected entry %s' 'Отказ от удаления каталога состояния %s: обнаружен посторонний объект %s' "$target" "$name")"
+			return 1
+			;;
+		esac
+	done
+	return 0
 }
 
 setup_output() {
@@ -245,13 +681,20 @@ EOF
 
 lock() {
 	local pid
+	if [ -z "${ROUTEX_LOCK_DIR:-}" ]; then
+		validate_rm_target_under "$LOCK_DIR" "$ROUTEX_ROOT/var/lock" 1 ||
+			fail 1 "$(t 'Refusing unsafe lock directory %s' 'Отказ от небезопасного каталога блокировки %s' "$LOCK_DIR")"
+	else
+		validate_rm_standalone "$LOCK_DIR" 1 ||
+			fail 1 "$(t 'Refusing unsafe lock directory %s' 'Отказ от небезопасного каталога блокировки %s' "$LOCK_DIR")"
+	fi
 	mkdir -p "${LOCK_DIR%/*}"
 	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 		pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
 		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
 			fail 1 "$(t 'Another installer is already running (PID %s)' 'Другой установщик уже запущен (PID %s)' "$pid")"
 		fi
-		rm -rf "$LOCK_DIR"
+		safe_rm_rf_lock_dir "$LOCK_DIR" || fail 1 "$(t 'Failed to clear stale lock %s' 'Не удалось очистить устаревшую блокировку %s' "$LOCK_DIR")"
 		mkdir "$LOCK_DIR" || fail 1 "$(t 'Failed to acquire lock %s' 'Не удалось занять блокировку %s' "$LOCK_DIR")"
 	fi
 	echo "$$" >"$LOCK_DIR/pid"
@@ -445,8 +888,8 @@ detect_trafira() {
 
 stage_trafira_offline_rollback() {
 	local rb pkg list_file tar_list p rel
-	rb="$ROUTEX_ROOT/etc/routex/trafira-rollback"
-	rm -rf "$rb"
+	rb=$(expected_trafira_rb_dir)
+	safe_rm_rf_trafira_rb_dir "$rb" || return 1
 	mkdir -p "$rb/opkg-info" "$rb/files" || return 1
 
 	backup_pkg_db "$rb" || return 1
@@ -608,7 +1051,7 @@ finalize_trafira_migration() {
 		fi
 	done
 	if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
-		rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+		safe_rm_rf_trafira_rb_dir "$TRAFIRA_RB_DIR" 2>/dev/null || true
 		TRAFIRA_RB_DIR=""
 	fi
 }
@@ -656,6 +1099,12 @@ rollback_trafira_migration() {
 	TRAFIRA_ROLLBACK_CONFIRMED=0
 	TRAFIRA_MISSING_PKGS=""
 	[ "$TRAFIRA_PRESENT" = 1 ] || return 0
+	if [ -n "$rb" ] && ! validate_trafira_rb_dir "$rb"; then
+		warn "$(t 'Refusing invalid Trafira rollback directory %s (expected %s)' 'Отказ от некорректного каталога отката Trafira %s (ожидается %s)' "$rb" "$(expected_trafira_rb_dir)")"
+		rb=""
+		TRAFIRA_RB_DIR=""
+		rb_ok=0
+	fi
 	if [ "$TRAFIRA_REMOVED_PKGS" = 1 ]; then
 		need_pkg_restore=1
 	fi
@@ -800,11 +1249,11 @@ rollback_trafira_migration() {
 				warn "$(t 'Trafira rollback restored, but update state could not be cleared; preserving rollback materials in %s' 'Trafira восстановлена, но журнал состояния не удалось очистить; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
 			else
 				if [ -n "$rb" ]; then
-					rm -rf "$rb" 2>/dev/null || true
+					safe_rm_rf_trafira_rb_dir "$rb" 2>/dev/null || true
 					TRAFIRA_RB_DIR=""
 				fi
 				if [ "$TRAFIRA_CREATED_ROUTEX_DIR" = 1 ]; then
-					rm -rf "$ROUTEX_ROOT/etc/routex" 2>/dev/null || true
+					safe_rm_rf_under "$ROUTEX_ROOT/etc/routex" "$ROUTEX_ROOT/etc" 2>/dev/null || true
 				fi
 			fi
 		fi
@@ -1009,6 +1458,8 @@ update_state_dir() {
 acquire_state_lock() {
 	local sdir lockdir pid
 	sdir=$(update_state_dir)
+	validate_state_dir_path "$sdir" ||
+		fail 1 "$(t 'Refusing unsafe update state directory %s' 'Отказ от небезопасного каталога состояния обновления %s' "$sdir")"
 	mkdir -p "$sdir"
 	lockdir="$sdir/op.lock"
 	if mkdir "$lockdir" 2>/dev/null; then
@@ -1026,7 +1477,7 @@ acquire_state_lock() {
 			fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$(cat "$lockdir/owner" 2>/dev/null)" "$lockdir")"
 		fi
 	fi
-	rm -rf "$lockdir" 2>/dev/null || true
+	safe_rm_rf_op_lock "$lockdir" "$sdir" || fail 1 "$(t 'Failed to clear stale update-state lock' 'Не удалось очистить устаревшую блокировку update-state')"
 	mkdir "$lockdir" 2>/dev/null || fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
 	printf 'cli:%s\n' "$$" >"$lockdir/owner"
 	STATE_LOCKED=1
@@ -1038,7 +1489,7 @@ release_state_lock() {
 	sdir=$(update_state_dir)
 	owner=$(cat "$sdir/op.lock/owner" 2>/dev/null || true)
 	if [ "$owner" = "cli:$$" ]; then
-		rm -rf "$sdir/op.lock" 2>/dev/null || true
+		safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
 	fi
 	STATE_LOCKED=0
 }
@@ -1088,15 +1539,47 @@ write_update_state() {
 }
 
 clear_update_state() {
-	local sdir
+	local sdir entry
 	sdir=$(update_state_dir)
-	rm -f "$sdir/state" "$sdir/state.json" 2>/dev/null || true
-	if [ ! -e "$sdir/state" ] && [ ! -e "$sdir/state.json" ]; then
-		rm -rf "$sdir" 2>/dev/null || true
+
+	if ! validate_state_dir_for_cleanup "$sdir"; then
+		warn "$(t 'Failed to remove update state directory %s' 'Не удалось удалить каталог состояния обновления %s' "$sdir")"
+		return 1
+	fi
+	if [ ! -e "$sdir" ]; then
+		STATE_LOCKED=0
+		return 0
+	fi
+
+	for entry in "$sdir/state" "$sdir/state.json"; do
+		if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+			continue
+		fi
+		rm -f -- "$entry" 2>/dev/null || true
+	done
+	if [ -e "$sdir/state" ] || [ -e "$sdir/state.json" ]; then
+		warn "$(t 'Failed to remove update state directory %s' 'Не удалось удалить каталог состояния обновления %s' "$sdir")"
+		return 1
+	fi
+
+	for entry in "$sdir/state.json.tmp" "$sdir"/state.tmp.*; do
+		if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+			continue
+		fi
+		is_valid_state_tmp_name "${entry##*/}" || continue
+		rm -f -- "$entry" 2>/dev/null || true
+	done
+	if [ -d "$sdir/op.lock" ] && [ ! -L "$sdir/op.lock" ]; then
+		safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
 	fi
 	if [ ! -d "$sdir/op.lock" ]; then
 		STATE_LOCKED=0
 	fi
+	if [ -d "$sdir/rollback" ] && [ ! -L "$sdir/rollback" ]; then
+		safe_rm_owned_rollback_dir "$sdir/rollback" "$sdir" 2>/dev/null || true
+	fi
+	rmdir -- "$sdir" 2>/dev/null || true
+
 	if [ -e "$sdir" ]; then
 		warn "$(t 'Failed to remove update state directory %s' 'Не удалось удалить каталог состояния обновления %s' "$sdir")"
 		return 1
@@ -1108,7 +1591,7 @@ cleanup_dual_rollback_state() {
 	if [ "${ROLLBACK_READY:-0}" = 1 ] && [ "${TRAFIRA_PRESENT:-0}" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" = 1 ]; then
 		if clear_update_state; then
 			if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
-				rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+				safe_rm_rf_trafira_rb_dir "$TRAFIRA_RB_DIR" 2>/dev/null || true
 				TRAFIRA_RB_DIR=""
 			fi
 		else
@@ -1215,7 +1698,17 @@ recover_interrupted_update() {
 		TRAFIRA_WAS_ENABLED="${STATE_TRAFIRA_WAS_ENABLED:-0}"
 		TRAFIRA_STOPPED="${STATE_TRAFIRA_STOPPED:-0}"
 		TRAFIRA_REMOVED_PKGS="${STATE_TRAFIRA_REMOVED_PKGS:-0}"
-		TRAFIRA_RB_DIR="$STATE_TRAFIRA_RB_DIR"
+		if [ -n "$STATE_TRAFIRA_RB_DIR" ]; then
+			if validate_trafira_rb_dir "$STATE_TRAFIRA_RB_DIR"; then
+				TRAFIRA_RB_DIR="$STATE_TRAFIRA_RB_DIR"
+			else
+				warn "$(t 'Ignoring invalid STATE_TRAFIRA_RB_DIR from update journal: %s (expected %s)' 'Игнорируется некорректный STATE_TRAFIRA_RB_DIR из журнала обновления: %s (ожидается %s)' "$STATE_TRAFIRA_RB_DIR" "$(expected_trafira_rb_dir)")"
+				TRAFIRA_RB_DIR=""
+				rec_state_ok=0
+			fi
+		else
+			TRAFIRA_RB_DIR=""
+		fi
 		TRAFIRA_CREATED_ROUTEX_CFG="${STATE_TRAFIRA_CREATED_ROUTEX_CFG:-0}"
 		TRAFIRA_PREV_ROUTEX_CFG="$STATE_TRAFIRA_PREV_ROUTEX_CFG"
 		TRAFIRA_PREV_ROUTEX_CFG_MODE="$STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE"
@@ -1244,7 +1737,7 @@ recover_interrupted_update() {
 				fail 4 "$(t 'Interrupted update restored, but failed to clear state directory %s' 'Прерванное обновление восстановлено, но не удалось очистить каталог состояния %s' "$sdir")"
 			fi
 			if [ -n "${TRAFIRA_RB_DIR:-}" ]; then
-				rm -rf "$TRAFIRA_RB_DIR" 2>/dev/null || true
+				safe_rm_rf_trafira_rb_dir "$TRAFIRA_RB_DIR" 2>/dev/null || true
 				TRAFIRA_RB_DIR=""
 			fi
 			info "$(t 'Interrupted update recovery completed; previous state (%s) is consistent' 'Восстановление после прерванного обновления завершено; прежнее состояние (%s) согласовано' "${STATE_OLD_VER:-trafira}")"
@@ -1280,7 +1773,8 @@ prepare_update_rollback_bundle() {
 
 	acquire_state_lock
 	step rollback-prep "$(t 'Preparing rollback bundle for RouteX %s' 'Подготовка комплекта восстановления RouteX %s' "$old_ver")"
-	rm -rf "$ROLLBACK_DIR" 2>/dev/null || true
+	safe_rm_owned_rollback_dir "$ROLLBACK_DIR" "$sdir" ||
+		fail 1 "$(t 'Cannot prepare rollback directory %s; aborting before modifying system' 'Невозможно подготовить каталог восстановления %s; обновление прервано до изменения системы' "$ROLLBACK_DIR")"
 	mkdir -p "$ROLLBACK_DIR" 2>/dev/null ||
 		fail 1 "$(t 'Cannot prepare rollback directory %s; aborting before modifying system' 'Невозможно подготовить каталог восстановления %s; обновление прервано до изменения системы' "$ROLLBACK_DIR")"
 
@@ -1455,7 +1949,7 @@ rollback_failed_update() {
 	fi
 
 	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
-	rm -rf "$ROUTEX_ROOT/tmp/luci-modulecache/"
+	safe_rm_rf_under "$ROUTEX_ROOT/tmp/luci-modulecache" "$ROUTEX_ROOT/tmp" 2>/dev/null || true
 	if [ -x "$ROUTEX_ROOT/etc/init.d/rpcd" ]; then
 		"$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || "$ROUTEX_ROOT/etc/init.d/rpcd" restart >>"$LOG" 2>&1 || true
 	fi
@@ -1568,11 +2062,47 @@ verify_service_health() {
 	return 0
 }
 
+purge_routex_state() {
+	local p
+	if [ -L "$ROUTEX_ROOT/etc/config/routex" ] || [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		rm -f -- "$ROUTEX_ROOT/etc/config/routex"
+	elif [ -d "$ROUTEX_ROOT/etc/config/routex" ]; then
+		safe_rm_rf_under "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/config" || true
+	fi
+
+	safe_rm_rf_under "$ROUTEX_ROOT/etc/routex" "$ROUTEX_ROOT/etc" || true
+	safe_rm_rf_under "$ROUTEX_ROOT/var/run/routex" "$ROUTEX_ROOT/var/run" 1 || true
+	safe_rm_rf_under "$ROUTEX_ROOT/tmp/run/routex" "$ROUTEX_ROOT/tmp/run" || true
+
+	# Remove only RouteX-owned runtime paths and strictly scoped temp patterns under /tmp
+	for p in \
+		"$ROUTEX_ROOT/tmp/routex" \
+		"$ROUTEX_ROOT/tmp/routex-bytecode" \
+		"$ROUTEX_ROOT/tmp/routex-backup" \
+		"$ROUTEX_ROOT/tmp/routex.latest-version.cache" \
+		"$ROUTEX_ROOT/tmp/routex-doctor-report.txt" \
+		"$ROUTEX_ROOT/tmp/routex-package-was-running" \
+		"$ROUTEX_ROOT/tmp/routex-rule-cache."* \
+		"$ROUTEX_ROOT/tmp/routex-updates."* \
+		"$ROUTEX_ROOT/tmp/routex-updates-"* \
+		"$ROUTEX_ROOT/tmp/routex-gaming-plan-"* \
+		"$ROUTEX_ROOT/tmp/routex-explain."* \
+		"$ROUTEX_ROOT/tmp/routex-route-dns."* \
+		"$ROUTEX_ROOT/tmp/routex-section-nft."* \
+		"$ROUTEX_ROOT/tmp/routex-ruleset-bootstrap."* \
+		"$ROUTEX_ROOT/tmp/routex-ruleset-check."* \
+		"$ROUTEX_ROOT/tmp/routex-ruleset-download."* \
+		"$ROUTEX_ROOT/tmp/routex-"*.tmp; do
+		[ -e "$p" ] || [ -L "$p" ] || continue
+		safe_rm_rf_under "$p" "$ROUTEX_ROOT/tmp" || true
+	done
+}
+
 do_uninstall() {
 	step uninstall "$(t 'Removing RouteX packages' 'Удаление пакетов RouteX')"
-	if [ -x /etc/init.d/routex ]; then
-		/etc/init.d/routex stop >>"$LOG" 2>&1 || true
-		/etc/init.d/routex disable >>"$LOG" 2>&1 || true
+	if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+		"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+		"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
 	fi
 
 	local pkg
@@ -1583,13 +2113,13 @@ do_uninstall() {
 	done
 
 	if [ "$PURGE" = 1 ]; then
-		rm -rf /etc/config/routex /etc/routex /var/run/routex /tmp/routex*
+		purge_routex_state
 		info "$(t 'RouteX configuration and state removed' 'Конфигурация и данные RouteX удалены')"
 	fi
 
-	rm -f /var/luci-indexcache* /tmp/luci-indexcache*
-	rm -rf /tmp/luci-modulecache/
-	[ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload >>"$LOG" 2>&1 || true
+	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
+	safe_rm_rf_under "$ROUTEX_ROOT/tmp/luci-modulecache" "$ROUTEX_ROOT/tmp" 2>/dev/null || true
+	[ ! -x "$ROUTEX_ROOT/etc/init.d/rpcd" ] || "$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || true
 
 	info "$(t 'RouteX has been uninstalled' 'RouteX удалён')"
 }
@@ -1972,7 +2502,7 @@ restore_pkg_db_exact() {
 install_tachyon_core_binary() {
 	local releases_json="$WORK/tachyon-core-releases.json"
 	local release_json="$WORK/tachyon-core-release.json"
-	local updater="/usr/lib/routex/components/updater.uc"
+	local updater="$ROUTEX_ROOT/usr/lib/routex/components/updater.uc"
 	local arch="" distrib_arch="" arch_suffix="" tag="" url="" file="" name=""
 	local current_ver="" new_ver="" tmp_extract="" bin_found=""
 
@@ -1984,15 +2514,15 @@ install_tachyon_core_binary() {
 	}
 
 	arch=$(uname -m)
-	distrib_arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1)
-	arch_suffix=$(ucode -L /usr/lib/routex "$updater" tachyon-core-arch-suffix "$arch" "$distrib_arch" 2>/dev/null || true)
+	distrib_arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" "$ROUTEX_ROOT/etc/openwrt_release" 2>/dev/null | head -n 1)
+	arch_suffix=$(ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$updater" tachyon-core-arch-suffix "$arch" "$distrib_arch" 2>/dev/null || true)
 	if [ -z "$arch_suffix" ]; then
 		warn "$(t 'Unsupported architecture for tachyon-core: %s (%s)' 'Неподдерживаемая архитектура для tachyon-core: %s (%s)' "$arch" "$distrib_arch")"
 		return 1
 	fi
 
 	if download_retry "$API_URL/repos/$TACHYON_CORE_REPO/releases?per_page=10" "$releases_json"; then
-		tag=$(ucode -L /usr/lib/routex "$updater" tachyon-core-release-tag <"$releases_json" 2>/dev/null || true)
+		tag=$(ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$updater" tachyon-core-release-tag <"$releases_json" 2>/dev/null || true)
 	fi
 	if [ -z "$tag" ] && command -v curl >/dev/null 2>&1; then
 		local eff_url=""
@@ -2014,8 +2544,8 @@ install_tachyon_core_binary() {
 		info "$(t 'Tachyon Core %s is already installed' 'Tachyon Core %s уже установлен' "$current_ver")"
 	else
 		if [ -s "$releases_json" ]; then
-			ucode -L /usr/lib/routex "$updater" release-by-tag "$tag" <"$releases_json" >"$release_json" 2>/dev/null || true
-			url=$(ucode -L /usr/lib/routex "$updater" tachyon-core-asset-url "$arch_suffix" "$EXT" <"$release_json" 2>/dev/null || true)
+			ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$updater" release-by-tag "$tag" <"$releases_json" >"$release_json" 2>/dev/null || true
+			url=$(ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$updater" tachyon-core-asset-url "$arch_suffix" "$EXT" <"$release_json" 2>/dev/null || true)
 		fi
 		if [ -z "$url" ]; then
 			local base_arch=${arch_suffix%-musl}
@@ -2032,31 +2562,40 @@ install_tachyon_core_binary() {
 		# Verify SHA256 digest BEFORE removing sing-box or extracting/installing (covers .tar.gz, .ipk, .apk)
 		local tc_digest="" tc_expected="" tc_actual="" tc_allow_untrusted=0
 		if [ -s "$release_json" ]; then
-			tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
+			tc_expected=$(ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$updater" release-asset-digest-by-url "$url" <"$release_json" 2>/dev/null || true)
+			if [ -z "$tc_expected" ] && command -v jsonfilter >/dev/null 2>&1; then
+				tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
+				case "$tc_digest" in
+				sha256:*)
+					tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f')
+					;;
+				esac
+			fi
 		fi
-		case "$tc_digest" in
-		sha256:*)
-			tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f')
+		if [ -n "$tc_expected" ] && ! printf '%s\n' "$tc_expected" | grep -Eq '^[0-9a-f]{64}$'; then
+			tc_expected=""
+		fi
+		if [ -n "$tc_expected" ]; then
 			tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
 			if [ -z "$tc_actual" ] || [ "$tc_actual" != "$tc_expected" ]; then
+				rm -f -- "$file" 2>/dev/null || true
 				warn "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
 				return 1
 			fi
 			tc_allow_untrusted=1
-			;;
-		*)
+		else
 			if [ "$ALLOW_UNVERIFIED" != 1 ]; then
+				rm -f -- "$file" 2>/dev/null || true
 				warn "$(t 'No SHA256 digest available for %s; refusing to install unverified package' 'Отсутствует SHA256-хеш для %s; установка непроверенного пакета отменена' "$name")"
 				return 1
 			fi
 			tc_allow_untrusted=1
-			;;
-		esac
+		fi
 
 		# Pre-extract .tar.gz and verify binary exists and executes BEFORE removing sing-box
 		if [ "${name%.tar.gz}" != "$name" ]; then
 			tmp_extract="$WORK/tachyon-extract"
-			rm -rf "$tmp_extract"
+			safe_rm_rf_under "$tmp_extract" "$WORK" || return 1
 			mkdir -p "$tmp_extract"
 			tar -xzf "$file" -C "$tmp_extract" >>"$LOG" 2>&1 || {
 				warn "$(t 'Failed to extract %s' 'Не удалось распаковать %s' "$name")"
@@ -2079,7 +2618,7 @@ install_tachyon_core_binary() {
 
 		local core_bak="$WORK/core-backup"
 		local had_sb_bin=0 had_sb_init=0 had_cronet=0 had_cfg=0 had_var=0 had_ver=0 prev_sb_pkg="" prev_sb_sha="" stopped_for_switch=0
-		rm -rf "$core_bak"
+		safe_rm_rf_under "$core_bak" "$WORK" || return 1
 		mkdir -p "$core_bak" "$ROUTEX_ROOT/etc/routex"
 		if ! backup_pkg_db "$core_bak"; then
 			warn "$(t 'Failed to back up package database before Tachyon Core switch' 'Не удалось сохранить базу пакетов перед переключением на Tachyon Core')"
@@ -2235,7 +2774,7 @@ install_sing_box_core_package() {
 	local core_bak="$WORK/core-sb-backup"
 	local had_tc_bin=0 had_tc_init=0 had_cfg=0 had_var=0 had_ver=0 stopped_for_switch=0 had_tc_pkg=0 prev_tc_sha=""
 	[ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ] && prev_marker=$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)
-	rm -rf "$core_bak"
+	safe_rm_rf_under "$core_bak" "$WORK" || return 1
 	mkdir -p "$core_bak"
 	if ! backup_pkg_db "$core_bak"; then
 		warn "$(t 'Failed to back up package database before sing-box switch' 'Не удалось сохранить базу пакетов перед переключением на sing-box')"
@@ -2278,7 +2817,7 @@ install_sing_box_core_package() {
 			pkg_remove tachyon-core >>"$LOG" 2>&1 || true
 		fi
 		rm -f "$ROUTEX_ROOT/usr/bin/tachyon-core" "$ROUTEX_ROOT/etc/init.d/tachyon-core" "$ROUTEX_ROOT/etc/config/tachyon-core"
-		rm -rf "$ROUTEX_ROOT/etc/tachyon-core"
+		safe_rm_rf_under "$ROUTEX_ROOT/etc/tachyon-core" "$ROUTEX_ROOT/etc" || true
 	fi
 
 	if [ ! -x "$ROUTEX_ROOT/usr/bin/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
@@ -2559,7 +3098,7 @@ do_install_or_update() {
 	fi
 
 	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
-	rm -rf "$ROUTEX_ROOT/tmp/luci-modulecache/"
+	safe_rm_rf_under "$ROUTEX_ROOT/tmp/luci-modulecache" "$ROUTEX_ROOT/tmp" 2>/dev/null || true
 	if [ -x "$ROUTEX_ROOT/etc/init.d/rpcd" ]; then
 		"$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || "$ROUTEX_ROOT/etc/init.d/rpcd" restart >>"$LOG" 2>&1 || true
 	fi
