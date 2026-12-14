@@ -95,7 +95,7 @@
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.12"
+VER="3.2.13"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -105,7 +105,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.12"
+VER="3.2.13"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -223,13 +223,13 @@ routex/
 Для сборки пакетов `.ipk` и `.apk` на Linux (используется OpenWrt SDK 24.10.6 / 25.12.3):
 
 ```sh
-./build.sh 3.2.12
+./build.sh 3.2.13
 ```
 
 Готовые артефакты появятся в `dist/release/`:
-- `routex_3.2.12.ipk` / `routex_3.2.12.apk`
-- `luci-app-routex_3.2.12.ipk` / `luci-app-routex_3.2.12.apk`
-- `luci-i18n-routex-ru_3.2.12.ipk` / `luci-i18n-routex-ru_3.2.12.apk`
+- `routex_3.2.13.ipk` / `routex_3.2.13.apk`
+- `luci-app-routex_3.2.13.ipk` / `luci-app-routex_3.2.13.apk`
+- `luci-i18n-routex-ru_3.2.13.ipk` / `luci-i18n-routex-ru_3.2.13.apk`
 - `install.sh`, `release.json`, `SHA256SUMS` (а при сборке с ключом подписи — также `SHA256SUMS.sig` и `release-signing.pub`)
 
 ---
