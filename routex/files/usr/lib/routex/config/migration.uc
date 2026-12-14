@@ -33,6 +33,9 @@ const ROUTEX_RUNTIME_CACHE_FORMAT = getenv("ROUTEX_RUNTIME_CACHE_FORMAT") || "8"
 const CONFIG_VERSION_OPTION = "config_version";
 const APPLIED_MIGRATIONS_OPTION = "applied_migrations";
 const CHILD_ITEM_TYPES = [
+	"catalog_subscription",
+	"subscription_filter",
+	"catalog_tunnel",
 	"subscription_url",
 	"section_interface",
 	"urltest"
@@ -220,6 +223,69 @@ function create_child_section(ctx, type_name) {
 	push(ctx.model[type_name], section);
 	record_operation(ctx, { op: "create", section: item_id, type: type_name, anonymous: true });
 	return section;
+}
+
+function create_named_section(ctx, type_name, item_id) {
+	item_id = as_string(item_id);
+	let section = {
+		".name": item_id,
+		".type": type_name
+	};
+	if (ctx.model[type_name] == null)
+		ctx.model[type_name] = [];
+	push(ctx.model[type_name], section);
+	record_operation(ctx, { op: "create", section: item_id, type: type_name, anonymous: false });
+	return section;
+}
+
+function delete_section(ctx, type_name, section) {
+	let name = section_name(section);
+	if (name == "")
+		return;
+	record_operation(ctx, { op: "delete_section", section: name, type: type_name });
+}
+
+function existing_section_names(ctx) {
+	let taken = {};
+	let settings_name = section_name(ctx.model.settings);
+	if (settings_name != "")
+		taken[settings_name] = true;
+	for (let s in ctx.model.sections || []) {
+		let n = section_name(s);
+		if (n != "")
+			taken[n] = true;
+	}
+	for (let type_name in CHILD_ITEM_TYPES) {
+		for (let s in ctx.model[type_name] || []) {
+			let n = section_name(s);
+			if (n != "")
+				taken[n] = true;
+		}
+	}
+	return taken;
+}
+
+function next_stable_id(ctx, prefix) {
+	let taken = existing_section_names(ctx);
+	for (let n = 1; n < 100000; n++) {
+		let candidate = prefix + n;
+		if (!taken[candidate])
+			return candidate;
+	}
+	return prefix + "overflow";
+}
+
+function copy_section_options(ctx, target, source, skip_keys) {
+	skip_keys = object_or_empty(skip_keys);
+	for (let key in keys(object_or_empty(source))) {
+		if (substr(key, 0, 1) == "." || skip_keys[key])
+			continue;
+		let value = source[key];
+		if (type(value) == "array")
+			set_list_option(ctx, target, key, value);
+		else if (value != null)
+			set_option(ctx, target, key, value);
+	}
 }
 
 function create_child_for_section(ctx, parent, type_name) {
@@ -426,10 +492,138 @@ function migrate_http_connection_urls(ctx) {
 	}
 }
 
+function migrate_catalog_subscriptions_and_tunnels(ctx) {
+	let deleted_subs = {};
+	let deleted_tuns = {};
+
+	for (let section in ctx.model.sections || []) {
+		let owner = section_name(section);
+		if (owner == "")
+			continue;
+
+		let owner_label = option(section, "label", "") || owner;
+
+		// 1. Migrate legacy subscription_url items (preserving every entry separately, even with identical URLs)
+		let owned_subs = [];
+		for (let child in ctx.model.subscription_url || []) {
+			if (option(child, "section", "") == owner)
+				push(owned_subs, child);
+		}
+
+		let sub_refs = option_list_values(section, "subscription_refs");
+		let sub_idx = 0;
+		for (let child in owned_subs) {
+			let url = option(child, "url", "");
+			let child_name = section_name(child);
+			if (url == "") {
+				if (child_name != "") {
+					delete_section(ctx, "subscription_url", child);
+					deleted_subs[child_name] = true;
+				}
+				continue;
+			}
+			sub_idx++;
+			let sub_id = next_stable_id(ctx, "sub_");
+			let catalog_sub = create_named_section(ctx, "catalog_subscription", sub_id);
+			let label = option(child, "label", "") || option(child, "node_prefix", "") ||
+				(length(owned_subs) > 1 ? (owner_label + " #" + sub_idx) : owner_label);
+			set_option(ctx, catalog_sub, "label", label);
+			copy_section_options(ctx, catalog_sub, child, { section: true, label: true });
+			set_option(ctx, catalog_sub, "legacy_cache_key", owner + "-subscription-" + sub_idx);
+			push(sub_refs, sub_id + ":all");
+
+			if (child_name != "") {
+				delete_section(ctx, "subscription_url", child);
+				deleted_subs[child_name] = true;
+			}
+		}
+
+		// Handle very old list subscription_urls if no subscription_url child sections existed
+		if (length(owned_subs) == 0) {
+			let legacy_urls = option_list_values(section, "subscription_urls");
+			for (let url in legacy_urls) {
+				url = as_string(url);
+				if (url == "")
+					continue;
+				sub_idx++;
+				let sub_id = next_stable_id(ctx, "sub_");
+				let catalog_sub = create_named_section(ctx, "catalog_subscription", sub_id);
+				let label = length(legacy_urls) > 1 ? (owner_label + " #" + sub_idx) : owner_label;
+				set_option(ctx, catalog_sub, "label", label);
+				set_option(ctx, catalog_sub, "url", url);
+				set_option(ctx, catalog_sub, "legacy_cache_key", owner + "-subscription-" + sub_idx);
+				push(sub_refs, sub_id + ":all");
+			}
+		}
+
+		if (sub_idx > 0) {
+			set_list_option(ctx, section, "subscription_refs", sub_refs);
+			delete_option(ctx, section, "subscription_urls");
+			delete_option(ctx, section, "subscription_url_settings");
+		}
+
+		// 2. Migrate legacy section_interface items into catalog_tunnel
+		let owned_tuns = [];
+		for (let child in ctx.model.section_interface || []) {
+			if (option(child, "section", "") == owner)
+				push(owned_tuns, child);
+		}
+
+		let tun_refs = option_list_values(section, "tunnel_refs");
+		let tun_idx = 0;
+		for (let child in owned_tuns) {
+			let iface = option(child, "name", "");
+			let child_name = section_name(child);
+			if (iface == "") {
+				if (child_name != "") {
+					delete_section(ctx, "section_interface", child);
+					deleted_tuns[child_name] = true;
+				}
+				continue;
+			}
+			tun_idx++;
+			let tun_id = next_stable_id(ctx, "tun_");
+			let catalog_tun = create_named_section(ctx, "catalog_tunnel", tun_id);
+			let label = option(child, "label", "") || iface;
+			set_option(ctx, catalog_tun, "label", label);
+			copy_section_options(ctx, catalog_tun, child, { section: true, label: true });
+			push(tun_refs, tun_id);
+
+			if (child_name != "") {
+				delete_section(ctx, "section_interface", child);
+				deleted_tuns[child_name] = true;
+			}
+		}
+
+		if (tun_idx > 0) {
+			set_list_option(ctx, section, "tunnel_refs", tun_refs);
+		}
+	}
+
+	if (length(keys(deleted_subs)) > 0) {
+		let kept = [];
+		for (let child in ctx.model.subscription_url || []) {
+			if (!deleted_subs[section_name(child)])
+				push(kept, child);
+		}
+		ctx.model.subscription_url = kept;
+	}
+
+	if (length(keys(deleted_tuns)) > 0) {
+		let kept = [];
+		for (let child in ctx.model.section_interface || []) {
+			if (!deleted_tuns[section_name(child)])
+				push(kept, child);
+		}
+		ctx.model.section_interface = kept;
+	}
+}
+
 const MIGRATIONS = [
 	{ id: "interface_sections", run: migrate_interface_sections },
 	{ id: "enable_component_checks", run: migrate_enable_component_checks },
-	{ id: "http_connection_urls", run: migrate_http_connection_urls }
+	{ id: "http_connection_urls", run: migrate_http_connection_urls },
+	{ id: "catalog_subscriptions_and_tunnels", run: migrate_catalog_subscriptions_and_tunnels }
 ];
 
 function apply_migrations(ctx) {
@@ -459,8 +653,8 @@ function apply_migrations(ctx) {
 	if (added)
 		set_list_option(ctx, ctx.model.settings, APPLIED_MIGRATIONS_OPTION, applied);
 
-	if (release_at_most(ctx, "1.0.4"))
-		set_option(ctx, ctx.model.settings, CONFIG_VERSION_OPTION, "1.0.5");
+	if (release_at_most(ctx, "1.0.5"))
+		set_option(ctx, ctx.model.settings, CONFIG_VERSION_OPTION, "1.0.6");
 }
 
 function migrate_routex_model(model) {
@@ -541,6 +735,8 @@ function apply_operations(cursor, operations) {
 			cursor.set(CONFIG_NAME, section_ref(op.section), op.option, op.value);
 		else if (op.op == "delete")
 			cursor.delete(CONFIG_NAME, section_ref(op.section), op.option);
+		else if (op.op == "delete_section")
+			cursor.delete_section(CONFIG_NAME, section_ref(op.section));
 		else if (op.op == "set_list")
 			cursor.set(CONFIG_NAME, section_ref(op.section), op.option, op.values);
 	}
@@ -569,10 +765,41 @@ function runtime_cursor() {
 		delete: function(package_name, section_name, option_name) {
 			return uci_core.delete(package_name + "." + section_name + "." + option_name);
 		},
+		delete_section: function(package_name, section_name) {
+			return uci_core.delete(package_name + "." + section_name);
+		},
 		commit: function(package_name) {
 			return uci_core.commit(package_name);
 		}
 	};
+}
+
+function migrate_subscription_cache_files(model) {
+	for (let sub in model.catalog_subscription || []) {
+		let sub_id = section_name(sub);
+		let legacy_key = option(sub, "legacy_cache_key", "");
+		if (sub_id == "" || legacy_key == "")
+			continue;
+
+		let catalog_key = "catalog-" + sub_id;
+		let src_persist = ROUTEX_PERSISTENT_SUBSCRIPTION_CACHE_DIR + "/" + legacy_key + ".json";
+		let dst_persist = ROUTEX_PERSISTENT_SUBSCRIPTION_CACHE_DIR + "/" + catalog_key + ".json";
+		if (fs.stat(src_persist) != null && fs.stat(dst_persist) == null) {
+			let data = fs.readfile(src_persist);
+			if (data != null) {
+				fs.writefile(dst_persist, data);
+				run("chmod 600 " + shell_quote(dst_persist) + " >/dev/null 2>&1");
+			}
+		}
+
+		let src_tmp = TMP_SUBSCRIPTION_FOLDER + "/" + legacy_key + ".json";
+		let dst_tmp = TMP_SUBSCRIPTION_FOLDER + "/" + catalog_key + ".json";
+		if (fs.stat(src_tmp) != null && fs.stat(dst_tmp) == null) {
+			let data = fs.readfile(src_tmp);
+			if (data != null)
+				fs.writefile(dst_tmp, data);
+		}
+	}
 }
 
 function current_config_hash() {
@@ -622,7 +849,11 @@ function migrate_runtime() {
 
 	apply_operations(cursor, ctx.operations);
 
-	return commit_cursor(cursor);
+	if (!commit_cursor(cursor))
+		return false;
+
+	migrate_subscription_cache_files(ctx.model);
+	return true;
 }
 
 function commit_runtime() {

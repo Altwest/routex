@@ -130,7 +130,7 @@ function fixture_get_section(section_name) {
 	if (section_name == "settings" && type(fixture.settings) == "object")
 		return fixture.settings;
 
-	for (let type_name in [ "settings", "server", "section", "subscription_url", "section_interface", "urltest", "priority_group", "priority_level" ]) {
+	for (let type_name in [ "settings", "server", "section", "catalog_subscription", "subscription_filter", "catalog_tunnel", "subscription_url", "section_interface", "urltest", "priority_group", "priority_level" ]) {
 		for (let section in fixture_section_list(type_name)) {
 			if (as_string(section[".name"]) == section_name)
 				return section;
@@ -835,19 +835,84 @@ function assert_unique_outbound_tags(config) {
 	}
 }
 
-function add_subscription_source_with_state(config, section, source_index, source_entry, taken, selector_tags, urltest_candidate_tags, state, show_metadata, include_urltest_groups, hide_urltest_group_outbounds, hide_detour_outbounds, node_prefix) {
+function apply_catalog_subscription_filter(outbounds, filter_section, node_prefix) {
+	if (type(filter_section) != "object")
+		return outbounds;
+	let mode = connections.subscription_filter_mode(filter_section);
+	if (mode == "disabled" || mode == "")
+		return outbounds;
+
+	let keys_list = [];
+	let names = {};
+	let by_key = {};
+	let prefix = trim(as_string(node_prefix));
+	for (let i = 0; i < length(outbounds); i++) {
+		let ob = outbounds[i];
+		let key = "n" + i;
+		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
+		let disp_name = prefix != "" ? (prefix + " " + raw_name) : raw_name;
+		push(keys_list, key);
+		names[key] = disp_name;
+		by_key[key] = ob;
+	}
+
+	let countries = {};
+	if (connections.subscription_filter_detect_server_country(filter_section) != "disabled")
+		countries = runtime_urltest.countries_from_flag_names(names);
+
+	let kept_keys = runtime_urltest.filter_mode(
+		mode,
+		keys_list,
+		names,
+		countries,
+		connections.subscription_filter_include_outbounds(filter_section),
+		connections.subscription_filter_include_regex(filter_section),
+		connections.subscription_filter_include_countries(filter_section),
+		connections.subscription_filter_exclude_outbounds(filter_section),
+		connections.subscription_filter_exclude_regex(filter_section),
+		connections.subscription_filter_exclude_countries(filter_section)
+	);
+
+	let result = [];
+	for (let key in kept_keys) {
+		if (by_key[key] != null)
+			push(result, by_key[key]);
+	}
+	return result;
+}
+
+function add_subscription_source_with_state(config, section, source_index, source_entry, taken, selector_tags, urltest_candidate_tags, state, show_metadata, include_urltest_groups, hide_urltest_group_outbounds, hide_detour_outbounds, node_prefix, binding) {
 	let section_name = section[".name"];
-	let source_section = runtime_subscription.source_id(section_name, source_index);
+	let lookup_target = binding != null ? binding : source_entry;
+	let expected_ua = connections.subscription_user_agent(section, lookup_target);
+	let expected_hwid = connections.subscription_hwid(section, lookup_target);
+	let expected_dh = connections.subscription_device_headers_signature(section, lookup_target);
+	let source_section = connections.subscription_cache_id(section_name, source_index, binding);
 	let source_snapshot = runtime_subscription.read_source_snapshot(source_section);
 	if (!runtime_subscription.source_cache_is_current(
 		source_section,
 		source_entry,
-		connections.subscription_user_agent(section, source_entry),
-		connections.subscription_hwid(section, source_entry),
-		connections.subscription_device_headers_signature(section, source_entry),
+		expected_ua,
+		expected_hwid,
+		expected_dh,
 		source_snapshot
-	))
-		return 0;
+	)) {
+		let fallback_section = connections.subscription_legacy_cache_key(section_name, source_index, binding);
+		if (fallback_section == "" || fallback_section == source_section)
+			return 0;
+		let fallback_snapshot = runtime_subscription.read_source_snapshot(fallback_section);
+		if (!runtime_subscription.source_cache_is_current(
+			fallback_section,
+			source_entry,
+			expected_ua,
+			expected_hwid,
+			expected_dh,
+			fallback_snapshot
+		))
+			return 0;
+		source_section = fallback_section;
+		source_snapshot = fallback_snapshot;
+	}
 
 	let source_outbounds = runtime_subscription.read_source_outbounds(source_section, source_snapshot);
 	if (length(source_outbounds) == 0)
@@ -862,6 +927,8 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 			skipped[t] = (skipped[t] || 0) + 1;
 	}
 	let outbounds = compatible_subscription_outbounds(source_outbounds, section_name);
+	if (type(binding) == "object" && type(binding.filter) == "object")
+		outbounds = apply_catalog_subscription_filter(outbounds, binding.filter, node_prefix);
 
 	runtime_subscription.remember_source_title(state, source_index, source_section, source_entry, source_snapshot, node_prefix);
 	if (show_metadata !== false)
@@ -2091,40 +2158,45 @@ function add_connection_manual_links(config, state, section, taken, selector_tag
 }
 
 function add_connection_subscriptions(config, state, section, taken, selector_tags, urltest_candidate_tags) {
-	let subscription_urls = connections.subscription_urls(section);
+	let bindings = connections.subscription_bindings(section);
 
-	for (let i = 0; i < length(subscription_urls); i++)
+	for (let i = 0; i < length(bindings); i++) {
+		let binding = bindings[i];
 		add_subscription_source_with_state(
 			config,
 			section,
 			i + 1,
-			subscription_urls[i],
+			binding.url,
 			taken,
 			selector_tags,
 			urltest_candidate_tags,
 			state,
-			connections.subscription_dashboard_metadata_enabled(section, subscription_urls[i]),
-			connections.subscription_include_urltest_groups(section, subscription_urls[i]),
-			connections.subscription_hide_urltest_group_outbounds(section, subscription_urls[i]),
-			connections.subscription_hide_detour_outbounds(section, subscription_urls[i]),
-			connections.subscription_node_prefix(section, subscription_urls[i])
+			connections.subscription_dashboard_metadata_enabled(section, binding),
+			connections.subscription_include_urltest_groups(section, binding),
+			connections.subscription_hide_urltest_group_outbounds(section, binding),
+			connections.subscription_hide_detour_outbounds(section, binding),
+			connections.subscription_node_prefix(section, binding),
+			binding
 		);
+	}
 }
 
-function add_interface_connection_outbound(config, state, section, interface_index, interface_name, taken, selector_tags, urltest_candidate_tags) {
+function add_interface_connection_outbound(config, state, section, interface_index, interface_target, taken, selector_tags, urltest_candidate_tags) {
 	let section_name = section[".name"];
+	let interface_name = type(interface_target) == "object" ? as_string(interface_target.name || "") : as_string(interface_target);
+	let display_name = type(interface_target) == "object" ? as_string(interface_target.label || interface_name) : interface_name;
 	let tag_name = connection_item_tag(section_name, "interface", interface_index);
 	if (taken[tag_name])
 		tag_name = unique_tag(tag_name, taken);
 	taken[tag_name] = true;
 
 	let domain_resolver = "";
-	if (connections.interface_domain_resolver_enabled(section, interface_name)) {
+	if (connections.interface_domain_resolver_enabled(section, interface_target)) {
 		domain_resolver = runtime_constants.domain_resolver_tag(section_name + "-interface-" + interface_index);
 		let dns_server = runtime_dns.server_from_options(
 			domain_resolver,
-			connections.interface_domain_resolver_dns_type(section, interface_name),
-			connections.interface_domain_resolver_dns_server(section, interface_name),
+			connections.interface_domain_resolver_dns_type(section, interface_target),
+			connections.interface_domain_resolver_dns_server(section, interface_target),
 			tag_name
 		);
 		if (dns_server.unsupported)
@@ -2145,11 +2217,11 @@ function add_interface_connection_outbound(config, state, section, interface_ind
 	push(config.outbounds, outbound);
 	push(selector_tags, tag_name);
 	push(urltest_candidate_tags, tag_name);
-	runtime_subscription.remember_outbound_metadata(state, tag_name, interface_name, outbound);
+	runtime_subscription.remember_outbound_metadata(state, tag_name, display_name, outbound);
 }
 
 function add_connection_interfaces(config, state, section, taken, selector_tags, urltest_candidate_tags) {
-	let items = connections.interfaces(section);
+	let items = connections.tunnel_bindings(section);
 	for (let i = 0; i < length(items); i++)
 		add_interface_connection_outbound(config, state, section, i + 1, items[i], taken, selector_tags, urltest_candidate_tags);
 }

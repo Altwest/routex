@@ -9,12 +9,16 @@ let object_or_empty = common.object_or_empty;
 
 const CONFIG_NAME = getenv("ROUTEX_CONFIG_NAME") || "routex";
 const ITEM_TYPES = [
+	"catalog_subscription",
+	"subscription_filter",
+	"catalog_tunnel",
 	"subscription_url",
 	"section_interface",
 	"urltest",
 	"priority_group",
 	"priority_level"
 ];
+const BUILT_IN_ALL_FILTER_ID = "all";
 
 let item_sections = null;
 
@@ -318,21 +322,235 @@ function connection_urls(section) {
 	return whitespace_list_value(section, "selector_proxy_links");
 }
 
+function catalog_subscriptions() {
+	return object_or_empty(object_or_empty(get_item_sections()).catalog_subscription).list || [];
+}
+
+function catalog_subscription(sub_id) {
+	return child_section("catalog_subscription", sub_id);
+}
+
+function subscription_filters() {
+	return object_or_empty(object_or_empty(get_item_sections()).subscription_filter).list || [];
+}
+
+function subscription_filter(filter_id) {
+	filter_id = as_string(filter_id);
+	if (filter_id == "" || filter_id == BUILT_IN_ALL_FILTER_ID)
+		return null;
+	return child_section("subscription_filter", filter_id);
+}
+
+function catalog_tunnels() {
+	return object_or_empty(object_or_empty(get_item_sections()).catalog_tunnel).list || [];
+}
+
+function catalog_tunnel(tun_id) {
+	return child_section("catalog_tunnel", tun_id);
+}
+
+function parse_subscription_ref(raw_ref) {
+	raw_ref = trim(as_string(raw_ref));
+	if (raw_ref == "")
+		return { ref: "", sub_id: "", filter_id: BUILT_IN_ALL_FILTER_ID };
+	let colon = index(raw_ref, ":");
+	if (colon < 0)
+		return { ref: raw_ref, sub_id: raw_ref, filter_id: BUILT_IN_ALL_FILTER_ID };
+	let sub_id = trim(substr(raw_ref, 0, colon));
+	let filter_id = trim(substr(raw_ref, colon + 1));
+	if (filter_id == "")
+		filter_id = BUILT_IN_ALL_FILTER_ID;
+	return { ref: raw_ref, sub_id, filter_id };
+}
+
+function subscription_refs(section) {
+	return whitespace_list_value(section, "subscription_refs");
+}
+
+function tunnel_refs(section) {
+	return whitespace_list_value(section, "tunnel_refs");
+}
+
+function subscription_cache_id(section_or_name, source_index, binding) {
+	if (type(binding) == "object" && as_string(binding.sub_id) != "")
+		return "catalog-" + as_string(binding.sub_id);
+	let sec_name = type(section_or_name) == "object" ? section_name(section_or_name) : as_string(section_or_name);
+	return sec_name + "-subscription-" + as_string(source_index);
+}
+
+function subscription_legacy_cache_key(section_or_name, source_index, binding) {
+	if (type(binding) == "object") {
+		let explicit = as_string(binding.legacy_cache_key || "");
+		if (explicit != "")
+			return explicit;
+	}
+	let sec_name = type(section_or_name) == "object" ? section_name(section_or_name) : as_string(section_or_name);
+	return sec_name + "-subscription-" + as_string(source_index);
+}
+
+function subscription_bindings(section) {
+	let refs = subscription_refs(section);
+	let sec_name = section_name(section);
+	if (length(refs) > 0) {
+		let result = [];
+		let idx = 0;
+		for (let raw_ref in refs) {
+			let parsed = parse_subscription_ref(raw_ref);
+			if (parsed.sub_id == "")
+				continue;
+			let sub = catalog_subscription(parsed.sub_id);
+			if (type(sub) != "object")
+				continue;
+			let url = option(sub, "url", "");
+			if (url == "")
+				continue;
+			idx++;
+			let flt = parsed.filter_id == BUILT_IN_ALL_FILTER_ID ? null : subscription_filter(parsed.filter_id);
+			push(result, {
+				ref: parsed.ref,
+				sub_id: parsed.sub_id,
+				filter_id: parsed.filter_id,
+				subscription: sub,
+				filter: flt,
+				url,
+				cache_id: "catalog-" + parsed.sub_id,
+				legacy_cache_key: option(sub, "legacy_cache_key", "") || (sec_name + "-subscription-" + idx),
+				index: idx
+			});
+		}
+		return result;
+	}
+
+	let legacy_items = child_items(section, "subscription_url");
+	if (length(legacy_items) > 0) {
+		let result = [];
+		let idx = 0;
+		for (let child in legacy_items) {
+			let url = option(child, "url", "");
+			if (url == "")
+				continue;
+			idx++;
+			let cid = sec_name + "-subscription-" + idx;
+			push(result, {
+				ref: "",
+				sub_id: "",
+				filter_id: BUILT_IN_ALL_FILTER_ID,
+				subscription: child,
+				filter: null,
+				url,
+				cache_id: cid,
+				legacy_cache_key: cid,
+				index: idx
+			});
+		}
+		return result;
+	}
+
+	let legacy_urls = whitespace_list_value(section, "subscription_urls");
+	let result = [];
+	let idx = 0;
+	for (let url in legacy_urls) {
+		idx++;
+		let cid = sec_name + "-subscription-" + idx;
+		push(result, {
+			ref: "",
+			sub_id: "",
+			filter_id: BUILT_IN_ALL_FILTER_ID,
+			subscription: null,
+			filter: null,
+			url,
+			cache_id: cid,
+			legacy_cache_key: cid,
+			index: idx
+		});
+	}
+	return result;
+}
+
+function tunnel_bindings(section) {
+	let refs = tunnel_refs(section);
+	if (length(refs) > 0) {
+		let result = [];
+		for (let tun_id in refs) {
+			let tun = catalog_tunnel(tun_id);
+			if (type(tun) != "object")
+				continue;
+			let iface = option(tun, "name", "");
+			if (iface == "")
+				continue;
+			push(result, {
+				ref: tun_id,
+				tun_id,
+				tunnel: tun,
+				name: iface,
+				label: option(tun, "label", "") || iface,
+				domain_resolver_enabled: child_bool(tun, "domain_resolver_enabled", false),
+				domain_resolver_dns_type: child_option(tun, "domain_resolver_dns_type", "udp") || "udp",
+				domain_resolver_dns_server: child_option(tun, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8"
+			});
+		}
+		return result;
+	}
+
+	let legacy_items = child_items(section, "section_interface");
+	if (length(legacy_items) > 0) {
+		let result = [];
+		for (let child in legacy_items) {
+			let iface = option(child, "name", "");
+			if (iface == "")
+				continue;
+			push(result, {
+				ref: "",
+				tun_id: "",
+				tunnel: child,
+				name: iface,
+				label: iface,
+				domain_resolver_enabled: child_bool(child, "domain_resolver_enabled", false),
+				domain_resolver_dns_type: child_option(child, "domain_resolver_dns_type", "udp") || "udp",
+				domain_resolver_dns_server: child_option(child, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8"
+			});
+		}
+		return result;
+	}
+
+	let legacy_names = list_value(section, "interfaces");
+	if (length(legacy_names) == 0) {
+		let value = option(section, "interface", "");
+		if (value != "")
+			push(legacy_names, value);
+	}
+	let result = [];
+	for (let iface in legacy_names) {
+		if (iface == "")
+			continue;
+		push(result, {
+			ref: "",
+			tun_id: "",
+			tunnel: null,
+			name: iface,
+			label: iface,
+			domain_resolver_enabled: item_bool(section, "interface_settings", iface, "domain_resolver_enabled",
+				bool_option(section, "domain_resolver_enabled", false)),
+			domain_resolver_dns_type: item_option(section, "interface_settings", iface, "domain_resolver_dns_type",
+				option(section, "domain_resolver_dns_type", "udp") || "udp"),
+			domain_resolver_dns_server: item_option(section, "interface_settings", iface, "domain_resolver_dns_server",
+				option(section, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8")
+		});
+	}
+	return result;
+}
+
 function subscription_urls(section) {
-	return child_values(section, "subscription_url", "url", "subscription_urls");
+	let result = [];
+	for (let binding in subscription_bindings(section))
+		push(result, binding.url);
+	return result;
 }
 
 function interfaces(section) {
-	let items = child_values(section, "section_interface", "name", "");
-	if (length(items) > 0)
-		return items;
-
-	let result = list_value(section, "interfaces");
-	if (length(result) == 0) {
-		let value = option(section, "interface", "");
-		if (value != "")
-			push(result, value);
-	}
+	let result = [];
+	for (let binding in tunnel_bindings(section))
+		push(result, binding.name);
 	return result;
 }
 
@@ -553,37 +771,79 @@ function has_connection_sources(section) {
 		length(outbound_jsons(section)) > 0;
 }
 
+function resolve_subscription_child(section, value) {
+	if (type(value) == "object") {
+		if (type(value.subscription) == "object")
+			return value.subscription;
+		if (value[".type"] == "catalog_subscription" || value[".type"] == "subscription_url")
+			return value;
+		value = as_string(value.url || "");
+	}
+	value = as_string(value);
+	for (let binding in subscription_bindings(section)) {
+		if (binding.subscription != null && (binding.url == value || binding.ref == value || binding.sub_id == value))
+			return binding.subscription;
+	}
+	return child_item_by_value(section, "subscription_url", "url", value);
+}
+
+function subscription_entry_key(value) {
+	if (type(value) == "object")
+		return as_string(value.url || "");
+	return as_string(value);
+}
+
+function resolve_tunnel_child(section, value) {
+	if (type(value) == "object") {
+		if (type(value.tunnel) == "object")
+			return value.tunnel;
+		if (value[".type"] == "catalog_tunnel" || value[".type"] == "section_interface")
+			return value;
+		value = as_string(value.name || "");
+	}
+	value = as_string(value);
+	for (let binding in tunnel_bindings(section)) {
+		if (binding.tunnel != null && (binding.name == value || binding.tun_id == value))
+			return binding.tunnel;
+	}
+	return child_item_by_value(section, "section_interface", "name", value);
+}
+
 function subscription_url_settings(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
-	return child != null ? child : item_settings(section, "subscription_url_settings", value);
+	let child = resolve_subscription_child(section, value);
+	return child != null ? child : item_settings(section, "subscription_url_settings", subscription_entry_key(value));
 }
 
 function interface_settings(section, value) {
-	let child = child_item_by_value(section, "section_interface", "name", value);
-	return child != null ? child : item_settings(section, "interface_settings", value);
+	let child = resolve_tunnel_child(section, value);
+	let key = type(value) == "object" ? as_string(value.name || "") : as_string(value);
+	return child != null ? child : item_settings(section, "interface_settings", key);
 }
 
 function interface_domain_resolver_enabled(section, value) {
-	let child = child_item_by_value(section, "section_interface", "name", value);
+	let child = resolve_tunnel_child(section, value);
 	if (child != null)
 		return child_bool(child, "domain_resolver_enabled", false);
-	return item_bool(section, "interface_settings", value, "domain_resolver_enabled",
+	let key = type(value) == "object" ? as_string(value.name || "") : as_string(value);
+	return item_bool(section, "interface_settings", key, "domain_resolver_enabled",
 		bool_option(section, "domain_resolver_enabled", false));
 }
 
 function interface_domain_resolver_dns_type(section, value) {
-	let child = child_item_by_value(section, "section_interface", "name", value);
+	let child = resolve_tunnel_child(section, value);
 	if (child != null)
 		return child_option(child, "domain_resolver_dns_type", "udp");
-	return item_option(section, "interface_settings", value, "domain_resolver_dns_type",
+	let key = type(value) == "object" ? as_string(value.name || "") : as_string(value);
+	return item_option(section, "interface_settings", key, "domain_resolver_dns_type",
 		option(section, "domain_resolver_dns_type", "udp") || "udp");
 }
 
 function interface_domain_resolver_dns_server(section, value) {
-	let child = child_item_by_value(section, "section_interface", "name", value);
+	let child = resolve_tunnel_child(section, value);
 	if (child != null)
 		return child_option(child, "domain_resolver_dns_server", "8.8.8.8");
-	return item_option(section, "interface_settings", value, "domain_resolver_dns_server",
+	let key = type(value) == "object" ? as_string(value.name || "") : as_string(value);
+	return item_option(section, "interface_settings", key, "domain_resolver_dns_server",
 		option(section, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8");
 }
 
@@ -601,68 +861,70 @@ function urltest_settings(section, value) {
 }
 
 function subscription_update_enabled(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "subscription_update_enabled", true);
-	return item_bool(section, "subscription_url_settings", value, "subscription_update_enabled",
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "subscription_update_enabled",
 		bool_option(section, "subscription_update_enabled", true));
 }
 
 function subscription_update_interval(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_option(child, "subscription_update_interval", "1h");
-	return item_option(section, "subscription_url_settings", value, "subscription_update_interval",
+	return item_option(section, "subscription_url_settings", subscription_entry_key(value), "subscription_update_interval",
 		option(section, "subscription_update_interval", "1h") || "1h");
 }
 
 function subscription_dashboard_metadata_enabled(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "show_dashboard_metadata", true);
-	return item_bool(section, "subscription_url_settings", value, "show_dashboard_metadata", true);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "show_dashboard_metadata", true);
 }
 
 function subscription_auto_user_agent(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null) {
 		if (raw_option(child, "auto_user_agent") != null)
 			return child_bool(child, "auto_user_agent", true);
 		return child_option(child, "user_agent", "") == "";
 	}
 
-	let settings = item_settings(section, "subscription_url_settings", value);
+	let key = subscription_entry_key(value);
+	let settings = item_settings(section, "subscription_url_settings", key);
 	if (raw_option(settings, "auto_user_agent") != null)
-		return item_bool(section, "subscription_url_settings", value, "auto_user_agent", true);
-	return item_option(section, "subscription_url_settings", value, "user_agent", "") == "";
+		return item_bool(section, "subscription_url_settings", key, "auto_user_agent", true);
+	return item_option(section, "subscription_url_settings", key, "user_agent", "") == "";
 }
 
 function subscription_auto_hwid(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null) {
 		if (raw_option(child, "auto_hwid") != null)
 			return child_bool(child, "auto_hwid", true);
 		return child_option(child, "hwid", "") == "";
 	}
 
-	let settings = item_settings(section, "subscription_url_settings", value);
+	let key = subscription_entry_key(value);
+	let settings = item_settings(section, "subscription_url_settings", key);
 	if (raw_option(settings, "auto_hwid") != null)
-		return item_bool(section, "subscription_url_settings", value, "auto_hwid", true);
-	return item_option(section, "subscription_url_settings", value, "hwid", "") == "";
+		return item_bool(section, "subscription_url_settings", key, "auto_hwid", true);
+	return item_option(section, "subscription_url_settings", key, "hwid", "") == "";
 }
 
 function subscription_custom_device_headers(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "custom_device_headers", false);
-	return item_bool(section, "subscription_url_settings", value, "custom_device_headers", false);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "custom_device_headers", false);
 }
 
 function subscription_device_header(section, value, name) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_option(child, name, "");
-	return item_option(section, "subscription_url_settings", value, name, "");
+	return item_option(section, "subscription_url_settings", subscription_entry_key(value), name, "");
 }
 
 function subscription_device_os(section, value) {
@@ -722,41 +984,41 @@ function subscription_device_headers_signature(section, value) {
 }
 
 function subscription_include_urltest_groups(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "include_urltest_groups", true);
-	return item_bool(section, "subscription_url_settings", value, "include_urltest_groups", true);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "include_urltest_groups", true);
 }
 
 function subscription_hide_urltest_group_outbounds(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "hide_urltest_group_outbounds", true);
-	return item_bool(section, "subscription_url_settings", value, "hide_urltest_group_outbounds", true);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "hide_urltest_group_outbounds", true);
 }
 
 function subscription_hide_detour_outbounds(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "hide_detour_outbounds", true);
-	return item_bool(section, "subscription_url_settings", value, "hide_detour_outbounds", true);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "hide_detour_outbounds", true);
 }
 
 function subscription_prefix_nodes(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_bool(child, "prefix_nodes", false);
-	return item_bool(section, "subscription_url_settings", value, "prefix_nodes", false);
+	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "prefix_nodes", false);
 }
 
 function subscription_node_prefix(section, value) {
 	if (!subscription_prefix_nodes(section, value))
 		return "";
 
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	let prefix = child != null
 		? child_option(child, "node_prefix", "")
-		: item_option(section, "subscription_url_settings", value, "node_prefix", "");
+		: item_option(section, "subscription_url_settings", subscription_entry_key(value), "node_prefix", "");
 	return trim(as_string(prefix));
 }
 
@@ -764,10 +1026,10 @@ function subscription_user_agent(section, value) {
 	if (subscription_auto_user_agent(section, value))
 		return "";
 
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	let configured = child != null
 		? child_option(child, "user_agent", "")
-		: item_option(section, "subscription_url_settings", value, "user_agent", "");
+		: item_option(section, "subscription_url_settings", subscription_entry_key(value), "user_agent", "");
 	return configured != "" ? configured : "sing-box";
 }
 
@@ -775,24 +1037,93 @@ function subscription_hwid(section, value) {
 	if (subscription_auto_hwid(section, value))
 		return "";
 
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null)
 		return child_option(child, "hwid", "");
-	return item_option(section, "subscription_url_settings", value, "hwid", "");
+	return item_option(section, "subscription_url_settings", subscription_entry_key(value), "hwid", "");
 }
 
 function subscription_download_section(section, value) {
-	let child = child_item_by_value(section, "subscription_url", "url", value);
+	let child = resolve_subscription_child(section, value);
 	if (child != null) {
 		if (!child_bool(child, "download_via_proxy_enabled", false))
 			return "";
 		return child_option(child, "download_via_proxy_section", "");
 	}
 
-	if (!item_bool(section, "subscription_url_settings", value, "download_via_proxy_enabled", false))
+	let key = subscription_entry_key(value);
+	if (!item_bool(section, "subscription_url_settings", key, "download_via_proxy_enabled", false))
 		return "";
 
-	return item_option(section, "subscription_url_settings", value, "download_via_proxy_section", "");
+	return item_option(section, "subscription_url_settings", key, "download_via_proxy_section", "");
+}
+
+function subscription_filter_mode(filter) {
+	if (type(filter) != "object")
+		return "disabled";
+	return child_option(filter, "filter_mode", "disabled") || "disabled";
+}
+
+function subscription_filter_detect_server_country(filter) {
+	if (type(filter) != "object")
+		return "flag_emoji";
+	return child_option(filter, "detect_server_country", "flag_emoji") || "flag_emoji";
+}
+
+function subscription_filter_include_countries(filter) {
+	return child_list(filter, "include_countries", []);
+}
+
+function subscription_filter_include_outbounds(filter) {
+	return child_list(filter, "include_outbounds", []);
+}
+
+function subscription_filter_include_regex(filter) {
+	return child_list(filter, "include_regex", []);
+}
+
+function subscription_filter_include_proxy_parameters(filter) {
+	return child_bool(filter, "include_proxy_parameters", false);
+}
+
+function subscription_filter_include_protocols(filter) {
+	return child_list(filter, "include_protocols", []);
+}
+
+function subscription_filter_include_transports(filter) {
+	return child_list(filter, "include_transports", []);
+}
+
+function subscription_filter_include_securities(filter) {
+	return child_list(filter, "include_securities", []);
+}
+
+function subscription_filter_exclude_countries(filter) {
+	return child_list(filter, "exclude_countries", []);
+}
+
+function subscription_filter_exclude_outbounds(filter) {
+	return child_list(filter, "exclude_outbounds", []);
+}
+
+function subscription_filter_exclude_regex(filter) {
+	return child_list(filter, "exclude_regex", []);
+}
+
+function subscription_filter_exclude_proxy_parameters(filter) {
+	return child_bool(filter, "exclude_proxy_parameters", false);
+}
+
+function subscription_filter_exclude_protocols(filter) {
+	return child_list(filter, "exclude_protocols", []);
+}
+
+function subscription_filter_exclude_transports(filter) {
+	return child_list(filter, "exclude_transports", []);
+}
+
+function subscription_filter_exclude_securities(filter) {
+	return child_list(filter, "exclude_securities", []);
 }
 
 function urltest_check_interval(section, value) {
@@ -1137,11 +1468,17 @@ function subscription_download_targets(sections) {
 		section = object_or_empty(section);
 		let name = option(section, ".name", "");
 
-		for (let source in subscription_urls(section)) {
-			let target = subscription_download_section(section, source);
+		for (let binding in subscription_bindings(section)) {
+			let target = subscription_download_section(section, binding);
 			if (target != "" && target != name)
 				append_unique(result, seen, target);
 		}
+	}
+
+	for (let sub in catalog_subscriptions()) {
+		let target = subscription_download_section({}, sub);
+		if (target != "")
+			append_unique(result, seen, target);
 	}
 
 	return result;
@@ -1295,5 +1632,35 @@ return {
 	priority_level_regex,
 	priority_level_detect_server_country,
 	subscription_download_targets,
-	subscription_download_target_port
+	subscription_download_target_port,
+	BUILT_IN_ALL_FILTER_ID,
+	catalog_subscriptions,
+	catalog_subscription,
+	subscription_filters,
+	subscription_filter,
+	catalog_tunnels,
+	catalog_tunnel,
+	parse_subscription_ref,
+	subscription_refs,
+	tunnel_refs,
+	subscription_cache_id,
+	subscription_legacy_cache_key,
+	subscription_bindings,
+	tunnel_bindings,
+	subscription_filter_mode,
+	subscription_filter_detect_server_country,
+	subscription_filter_include_countries,
+	subscription_filter_include_outbounds,
+	subscription_filter_include_regex,
+	subscription_filter_include_proxy_parameters,
+	subscription_filter_include_protocols,
+	subscription_filter_include_transports,
+	subscription_filter_include_securities,
+	subscription_filter_exclude_countries,
+	subscription_filter_exclude_outbounds,
+	subscription_filter_exclude_regex,
+	subscription_filter_exclude_proxy_parameters,
+	subscription_filter_exclude_protocols,
+	subscription_filter_exclude_transports,
+	subscription_filter_exclude_securities
 };

@@ -901,11 +901,11 @@ function section_subscription_update_interval(section) {
 	let result = "";
 	let result_seconds = 0;
 
-	for (let entry in connections.subscription_urls(section)) {
-		if (!connections.subscription_update_enabled(section, entry))
+	for (let binding in connections.subscription_bindings(section)) {
+		if (!connections.subscription_update_enabled(section, binding))
 			continue;
 
-		let value = connections.subscription_update_interval(section, entry);
+		let value = connections.subscription_update_interval(section, binding);
 		if (value == "")
 			value = "1h";
 		let seconds = duration_to_seconds_value(value);
@@ -922,31 +922,57 @@ function connection_urls_signature(section) {
 	return sprintf("%J", connections.connection_urls(section));
 }
 
+function subscription_filter_signature(filter) {
+	if (type(filter) != "object")
+		return null;
+	return {
+		filter_mode: connections.subscription_filter_mode(filter),
+		detect_server_country: connections.subscription_filter_detect_server_country(filter),
+		include_countries: connections.subscription_filter_include_countries(filter),
+		include_outbounds: connections.subscription_filter_include_outbounds(filter),
+		include_regex: connections.subscription_filter_include_regex(filter),
+		include_proxy_parameters: connections.subscription_filter_include_proxy_parameters(filter) ? "1" : "0",
+		include_protocols: connections.subscription_filter_include_protocols(filter),
+		include_transports: connections.subscription_filter_include_transports(filter),
+		include_securities: connections.subscription_filter_include_securities(filter),
+		exclude_countries: connections.subscription_filter_exclude_countries(filter),
+		exclude_outbounds: connections.subscription_filter_exclude_outbounds(filter),
+		exclude_regex: connections.subscription_filter_exclude_regex(filter),
+		exclude_proxy_parameters: connections.subscription_filter_exclude_proxy_parameters(filter) ? "1" : "0",
+		exclude_protocols: connections.subscription_filter_exclude_protocols(filter),
+		exclude_transports: connections.subscription_filter_exclude_transports(filter),
+		exclude_securities: connections.subscription_filter_exclude_securities(filter)
+	};
+}
+
 function subscription_urls_signature(section) {
 	let result = [];
-	for (let entry in connections.subscription_urls(section)) {
+	for (let binding in connections.subscription_bindings(section)) {
 		push(result, {
-			url: entry,
-			subscription_update_enabled: connections.subscription_update_enabled(section, entry) ? "1" : "0",
-			subscription_update_interval: connections.subscription_update_interval(section, entry),
-			download_via_proxy_section: connections.subscription_download_section(section, entry),
-			auto_user_agent: connections.subscription_auto_user_agent(section, entry) ? "1" : "0",
-			user_agent: connections.subscription_user_agent(section, entry),
-			auto_hwid: connections.subscription_auto_hwid(section, entry) ? "1" : "0",
-			hwid: connections.subscription_hwid(section, entry),
-			custom_device_headers: connections.subscription_custom_device_headers(section, entry) ? "1" : "0",
-			device_os: connections.subscription_device_os(section, entry),
-			ver_os: connections.subscription_ver_os(section, entry),
-			device_model: connections.subscription_device_model(section, entry),
-			device_locale: connections.subscription_device_locale(section, entry),
-			app_version: connections.subscription_app_version(section, entry),
-			accept_language: connections.subscription_accept_language(section, entry),
-			show_dashboard_metadata: connections.subscription_dashboard_metadata_enabled(section, entry) ? "1" : "0",
-			prefix_nodes: connections.subscription_prefix_nodes(section, entry) ? "1" : "0",
-			node_prefix: connections.subscription_node_prefix(section, entry),
-			include_urltest_groups: connections.subscription_include_urltest_groups(section, entry) ? "1" : "0",
-			hide_urltest_group_outbounds: connections.subscription_hide_urltest_group_outbounds(section, entry) ? "1" : "0",
-			hide_detour_outbounds: connections.subscription_hide_detour_outbounds(section, entry) ? "1" : "0"
+			sub_id: binding.sub_id,
+			filter_id: binding.filter_id,
+			filter: subscription_filter_signature(binding.filter),
+			url: binding.url,
+			subscription_update_enabled: connections.subscription_update_enabled(section, binding) ? "1" : "0",
+			subscription_update_interval: connections.subscription_update_interval(section, binding),
+			download_via_proxy_section: connections.subscription_download_section(section, binding),
+			auto_user_agent: connections.subscription_auto_user_agent(section, binding) ? "1" : "0",
+			user_agent: connections.subscription_user_agent(section, binding),
+			auto_hwid: connections.subscription_auto_hwid(section, binding) ? "1" : "0",
+			hwid: connections.subscription_hwid(section, binding),
+			custom_device_headers: connections.subscription_custom_device_headers(section, binding) ? "1" : "0",
+			device_os: connections.subscription_device_os(section, binding),
+			ver_os: connections.subscription_ver_os(section, binding),
+			device_model: connections.subscription_device_model(section, binding),
+			device_locale: connections.subscription_device_locale(section, binding),
+			app_version: connections.subscription_app_version(section, binding),
+			accept_language: connections.subscription_accept_language(section, binding),
+			show_dashboard_metadata: connections.subscription_dashboard_metadata_enabled(section, binding) ? "1" : "0",
+			prefix_nodes: connections.subscription_prefix_nodes(section, binding) ? "1" : "0",
+			node_prefix: connections.subscription_node_prefix(section, binding),
+			include_urltest_groups: connections.subscription_include_urltest_groups(section, binding) ? "1" : "0",
+			hide_urltest_group_outbounds: connections.subscription_hide_urltest_group_outbounds(section, binding) ? "1" : "0",
+			hide_detour_outbounds: connections.subscription_hide_detour_outbounds(section, binding) ? "1" : "0"
 		});
 	}
 	return sprintf("%J", result);
@@ -954,12 +980,13 @@ function subscription_urls_signature(section) {
 
 function interfaces_signature(section) {
 	let result = [];
-	for (let entry in connections.interfaces(section)) {
+	for (let binding in connections.tunnel_bindings(section)) {
 		push(result, {
-			name: entry,
-			domain_resolver_enabled: connections.interface_domain_resolver_enabled(section, entry) ? "1" : "0",
-			domain_resolver_dns_type: connections.interface_domain_resolver_dns_type(section, entry),
-			domain_resolver_dns_server: connections.interface_domain_resolver_dns_server(section, entry)
+			tun_id: binding.tun_id,
+			name: binding.name,
+			domain_resolver_enabled: connections.interface_domain_resolver_enabled(section, binding) ? "1" : "0",
+			domain_resolver_dns_type: connections.interface_domain_resolver_dns_type(section, binding),
+			domain_resolver_dns_server: connections.interface_domain_resolver_dns_server(section, binding)
 		});
 	}
 	return sprintf("%J", result);

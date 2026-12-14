@@ -274,11 +274,11 @@ function section_subscription_update_interval(section) {
 	let result = "";
 	let result_seconds = 0;
 
-	for (let entry in connections.subscription_urls(section)) {
-		if (!connections.subscription_update_enabled(section, entry))
+	for (let binding in connections.subscription_bindings(section)) {
+		if (!connections.subscription_update_enabled(section, binding))
 			continue;
 
-		let value = connections.subscription_update_interval(section, entry);
+		let value = connections.subscription_update_interval(section, binding);
 		if (value == "")
 			value = "1h";
 		let seconds = duration_to_seconds_value(value);
@@ -292,7 +292,7 @@ function section_subscription_update_interval(section) {
 }
 
 function subscription_source_count(section) {
-	return length(connections.subscription_urls(section));
+	return length(connections.subscription_bindings(section));
 }
 
 function cache_keep_sets(sections) {
@@ -311,12 +311,26 @@ function cache_keep_sets(sections) {
 		keep.sections = append_word_once(keep.sections, name);
 		keep.all = append_word_once(keep.all, name);
 
-		let count = subscription_source_count(section);
-		for (let i = 1; i <= count; i++) {
-			let source = source_id(name, i);
-			if (!cache_section_is_safe(source))
-				continue;
+		let bindings = connections.subscription_bindings(section);
+		for (let i = 1; i <= length(bindings); i++) {
+			let binding = bindings[i - 1];
+			let source = connections.subscription_cache_id(name, i, binding);
+			if (cache_section_is_safe(source)) {
+				keep.sources = append_word_once(keep.sources, source);
+				keep.all = append_word_once(keep.all, source);
+			}
+			let legacy = connections.subscription_legacy_cache_key(name, i, binding);
+			if (legacy != "" && legacy != source && cache_section_is_safe(legacy)) {
+				keep.sources = append_word_once(keep.sources, legacy);
+				keep.all = append_word_once(keep.all, legacy);
+			}
+		}
+	}
 
+	for (let sub in connections.catalog_subscriptions()) {
+		let sub_id = section_name(sub);
+		let source = sub_id != "" ? ("catalog-" + sub_id) : "";
+		if (source != "" && cache_section_is_safe(source)) {
 			keep.sources = append_word_once(keep.sources, source);
 			keep.all = append_word_once(keep.all, source);
 		}
@@ -760,7 +774,7 @@ function device_request_headers(headers) {
 	return result;
 }
 
-function restore_persistent_subscription_cache(source_section, tmp_dir, persistent_dir, expected_url, expected_user_agent, expected_hwid, default_user_agent, expected_device_headers_signature) {
+function restore_persistent_subscription_cache(source_section, tmp_dir, persistent_dir, expected_url, expected_user_agent, expected_hwid, default_user_agent, expected_device_headers_signature, legacy_source_section) {
 	if (!cache_section_is_safe(source_section))
 		return false;
 
@@ -768,29 +782,41 @@ function restore_persistent_subscription_cache(source_section, tmp_dir, persiste
 	if (subscription_cache_is_usable(runtime_json))
 		return true;
 
-	let persistent_json = source_json_path(persistent_dir, source_section);
-	if (!subscription_cache_is_usable(persistent_json))
-		return false;
+	let candidates = [ { dir: persistent_dir, key: source_section } ];
+	legacy_source_section = as_string(legacy_source_section || "");
+	if (legacy_source_section != "" && legacy_source_section != source_section && cache_section_is_safe(legacy_source_section)) {
+		push(candidates, { dir: tmp_dir, key: legacy_source_section });
+		push(candidates, { dir: persistent_dir, key: legacy_source_section });
+	}
 
-	let identity = source_identity(persistent_dir, source_section);
-	if (!identity)
-		return false;
-	let cached_url = identity.url, cached_user_agent = identity.user_agent;
-	let cached_hwid = identity.hwid, cached_device_headers = identity.device_headers;
-	if (cached_url != as_string(expected_url))
-		return false;
-	if (!user_agent_matches_config(expected_user_agent, cached_user_agent, default_user_agent))
-		return false;
-	if (!hwid_matches_config(expected_hwid, cached_hwid))
-		return false;
-	if (cached_device_headers != as_string(expected_device_headers_signature))
-		return false;
+	for (let cand in candidates) {
+		let cand_json = source_json_path(cand.dir, cand.key);
+		if (!subscription_cache_is_usable(cand_json))
+			continue;
 
-	return publish_source(tmp_dir, source_section, persistent_json, identity);
+		let identity = source_identity(cand.dir, cand.key);
+		if (!identity)
+			continue;
+		let cached_url = identity.url, cached_user_agent = identity.user_agent;
+		let cached_hwid = identity.hwid, cached_device_headers = identity.device_headers;
+		if (cached_url != as_string(expected_url))
+			continue;
+		if (!user_agent_matches_config(expected_user_agent, cached_user_agent, default_user_agent))
+			continue;
+		if (!hwid_matches_config(expected_hwid, cached_hwid))
+			continue;
+		if (cached_device_headers != as_string(expected_device_headers_signature))
+			continue;
+
+		return publish_source(tmp_dir, source_section, cand_json, identity);
+	}
+
+	return false;
 }
 
 function subscription_source_profile(section, entry) {
-	let parsed = subscription_parser().parse_subscription_source_entry(entry);
+	let url_str = type(entry) == "object" ? as_string(entry.url || "") : as_string(entry);
+	let parsed = subscription_parser().parse_subscription_source_entry(url_str);
 	if (type(parsed) != "object" || parsed.valid !== true)
 		return parsed;
 
@@ -822,13 +848,14 @@ function section_current_usable_cache(section, tmp_dir, persistent_dir, default_
 		return false;
 
 	let index = 0;
-	for (let entry in connections.subscription_urls(section)) {
+	for (let binding in connections.subscription_bindings(section)) {
 		index++;
-		let parsed = subscription_source_profile(section, entry);
+		let parsed = subscription_source_profile(section, binding);
 		if (type(parsed) != "object" || parsed.valid !== true)
 			continue;
 
-		let source_section = source_id(name, index);
+		let source_section = connections.subscription_cache_id(name, index, binding);
+		let legacy_key = connections.subscription_legacy_cache_key(name, index, binding);
 		if (!restore_persistent_subscription_cache(
 			source_section,
 			tmp_dir,
@@ -837,7 +864,8 @@ function section_current_usable_cache(section, tmp_dir, persistent_dir, default_
 			parsed.user_agent,
 			parsed.hwid,
 			default_user_agent,
-			parsed.device_headers_signature
+			parsed.device_headers_signature,
+			legacy_key
 		))
 			continue;
 
@@ -935,8 +963,8 @@ function subscription_bootstrap_download_section_is_ready(sections, startup_bloc
 		let section = find_section(sections, section_name_value);
 		let source_can_retry = false;
 
-		for (let entry in connections.subscription_urls(section)) {
-			let parsed = subscription_source_profile(section, entry);
+		for (let binding in connections.subscription_bindings(section)) {
+			let parsed = subscription_source_profile(section, binding);
 			let download_section = as_string(object_or_empty(parsed).download_section);
 			if (download_section == "" || download_section == section_name_value)
 				continue;
@@ -1767,9 +1795,25 @@ function copy_persistent_metadata_output(source_section, metadata_output_path) {
 }
 
 function subscription_config_is_current(section_name_value, subscription_url, subscription_user_agent, subscription_hwid, sections, subscription_device_headers_signature) {
+	section_name_value = as_string(section_name_value);
+	if (substr(section_name_value, 0, 8) == "catalog-") {
+		let sub_id = substr(section_name_value, 8);
+		let sub = connections.catalog_subscription(sub_id);
+		if (type(sub) == "object") {
+			let parsed = subscription_source_profile({}, { sub_id, subscription: sub, url: option(sub, "url", "") });
+			if (type(parsed) == "object" && parsed.valid === true &&
+				as_string(parsed.url) == as_string(subscription_url) &&
+				as_string(parsed.user_agent) == as_string(subscription_user_agent) &&
+				as_string(parsed.hwid) == as_string(subscription_hwid) &&
+				as_string(parsed.device_headers_signature) == as_string(subscription_device_headers_signature))
+				return true;
+		}
+		return false;
+	}
+
 	let section = find_section(sections, section_name_value);
-	for (let entry in connections.subscription_urls(section)) {
-		let parsed = subscription_source_profile(section, entry);
+	for (let binding in connections.subscription_bindings(section)) {
+		let parsed = subscription_source_profile(section, binding);
 		if (type(parsed) == "object" && parsed.valid === true &&
 			as_string(parsed.url) == as_string(subscription_url) &&
 			as_string(parsed.user_agent) == as_string(subscription_user_agent) &&
@@ -1940,7 +1984,7 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 	return 1;
 }
 
-function cached_source_status(source_section, parsed) {
+function cached_source_status(source_section, parsed, legacy_source_section) {
 	restore_persistent_subscription_cache(
 		source_section,
 		TMP_SUBSCRIPTION_FOLDER,
@@ -1949,7 +1993,8 @@ function cached_source_status(source_section, parsed) {
 		parsed.user_agent,
 		parsed.hwid,
 		get_subscription_user_agent(""),
-		parsed.device_headers_signature
+		parsed.device_headers_signature,
+		legacy_source_section
 	);
 
 	let json_path = source_json_path(TMP_SUBSCRIPTION_FOLDER, source_section);
@@ -1999,8 +2044,9 @@ function update_subscription_source(section_name_value, index_value, entry, phas
 		return 1;
 	}
 
-	let source_section = source_id(section_name_value, index);
-	let status = cached_source_status(source_section, parsed);
+	let source_section = connections.subscription_cache_id(section_name_value, index, type(entry) == "object" ? entry : null);
+	let legacy_key = connections.subscription_legacy_cache_key(section_name_value, index, type(entry) == "object" ? entry : null);
+	let status = cached_source_status(source_section, parsed, legacy_key);
 	if (status.usable && !status.current) {
 		log_message("Discarding stale subscription cache for rule '" + section_name_value + "' source '" + index + "' because source settings changed", "info");
 		remove_subscription_source_runtime_cache(source_section);
@@ -2107,13 +2153,13 @@ function subscription_update_section(section, force) {
 	let superseded = 0;
 	let total = 0;
 
-	for (let entry in connections.subscription_urls(section)) {
+	for (let binding in connections.subscription_bindings(section)) {
 		total++;
-		if (!force && !connections.subscription_update_enabled(section, entry))
+		if (!force && !connections.subscription_update_enabled(section, binding))
 			continue;
-		let source_section = source_id(section_name_value, total);
+		let source_section = connections.subscription_cache_id(section_name_value, total, binding);
 		let metadata_output_path = temp_path(TMP_SUBSCRIPTION_FOLDER, source_section, "metadata-output");
-		let update_result = update_subscription_source(section_name_value, total, entry, "runtime", metadata_output_path);
+		let update_result = update_subscription_source(section_name_value, total, binding, "runtime", metadata_output_path);
 
 		if (update_result == 0) {
 			append_metadata_file(metadata_tmpfile, metadata_output_path, total, source_section);
@@ -2208,10 +2254,10 @@ function subscription_update_selected_source(sections, section_name_value, sourc
 
 	let current_index = 0;
 	let selected_entry = null;
-	for (let entry in connections.subscription_urls(section)) {
+	for (let binding in connections.subscription_bindings(section)) {
 		current_index++;
 		if (current_index == source_index) {
-			selected_entry = entry;
+			selected_entry = binding;
 			break;
 		}
 	}
@@ -2221,7 +2267,7 @@ function subscription_update_selected_source(sections, section_name_value, sourc
 		return 1;
 	}
 
-	let source_section = source_id(section_name_value, source_index);
+	let source_section = connections.subscription_cache_id(section_name_value, source_index, selected_entry);
 	let metadata_output_path = temp_path(TMP_SUBSCRIPTION_FOLDER, source_section, "metadata-output");
 	let update_result = update_subscription_source(section_name_value, source_index, selected_entry, "runtime", metadata_output_path);
 
@@ -2278,6 +2324,434 @@ function print_subscription_update_summary(summary) {
 	print(summary.updated, "\t", summary.failed, "\t", summary.unchanged, "\t", summary.superseded, "\n");
 }
 
+function catalog_status_path(sub_id) {
+	return ROUTEX_SUBSCRIPTION_UPDATE_STATE_DIR + "/catalog-" + as_string(sub_id) + ".status.json";
+}
+
+function write_catalog_subscription_status(sub_id, status_value, reason, detail) {
+	sub_id = as_string(sub_id);
+	if (sub_id == "" || !cache_section_is_safe("catalog-" + sub_id))
+		return;
+	ensure_dir(ROUTEX_SUBSCRIPTION_UPDATE_STATE_DIR);
+	write_json(catalog_status_path(sub_id), {
+		sub_id,
+		status: as_string(status_value),
+		reason: as_string(reason || ""),
+		detail: as_string(detail || ""),
+		updated_at: current_timestamp_value()
+	});
+}
+
+function read_catalog_cached_outbounds(sub_id, sub_section) {
+	let source_section = "catalog-" + as_string(sub_id);
+	let candidates = [
+		source_json_path(TMP_SUBSCRIPTION_FOLDER, source_section),
+		source_json_path(ROUTEX_PERSISTENT_SUBSCRIPTION_CACHE_DIR, source_section)
+	];
+	let legacy_key = option(sub_section, "legacy_cache_key", "");
+	if (legacy_key != "" && legacy_key != source_section && cache_section_is_safe(legacy_key)) {
+		push(candidates, source_json_path(TMP_SUBSCRIPTION_FOLDER, legacy_key));
+		push(candidates, source_json_path(ROUTEX_PERSISTENT_SUBSCRIPTION_CACHE_DIR, legacy_key));
+	}
+	for (let p in candidates) {
+		let data = read_json(p);
+		if (type(data) == "object" && type(data.outbounds) == "array")
+			return data.outbounds;
+	}
+	return [];
+}
+
+function fnv1a_32(str, seed) {
+	let h = seed != null ? seed : 2166136261;
+	str = as_string(str);
+	for (let i = 0; i < length(str); i++) {
+		h = ((h ^ ord(str, i)) * 16777619) & 0xffffffff;
+	}
+	return sprintf("%08x", h);
+}
+
+function catalog_outbounds_snapshot_id(outbounds) {
+	if (type(outbounds) != "array" || length(outbounds) == 0)
+		return "empty";
+	let parts = [ "" + length(outbounds) ];
+	for (let i = 0; i < length(outbounds); i++) {
+		let ob = outbounds[i];
+		if (type(ob) != "object")
+			continue;
+		push(parts, join("|", [
+			"n" + i,
+			as_string(ob.remark || ob.tag || ""),
+			lc(as_string(ob.type || "")),
+			as_string(ob.server || ""),
+			as_string(ob.server_port || ""),
+			as_string(ob.detour || "")
+		]));
+	}
+	let raw = join("\n", parts);
+	return fnv1a_32(raw, 2166136261) + fnv1a_32(raw, 2166136261 ^ 0x5bd1e995);
+}
+
+function catalog_filter_preview_eval(outbounds, filter_obj, node_prefix) {
+	let urltest_mod = require("singbox.urltest");
+	let prefix = trim(as_string(node_prefix));
+	let keys_list = [];
+	let names = {};
+	let nodes = [];
+	for (let i = 0; i < length(outbounds); i++) {
+		let ob = outbounds[i];
+		if (type(ob) != "object")
+			continue;
+		let key = "n" + i;
+		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
+		let disp_name = prefix != "" ? (prefix + " " + raw_name) : raw_name;
+		push(keys_list, key);
+		names[key] = disp_name;
+		push(nodes, {
+			key,
+			tag: as_string(ob.tag || raw_name),
+			display_name: disp_name,
+			protocol: lc(as_string(ob.type || ""))
+		});
+	}
+	let countries = urltest_mod.countries_from_flag_names(names);
+	for (let n in nodes)
+		n.country = as_string(countries[n.key] || "");
+
+	if (type(filter_obj) != "object") {
+		let all_names = map(nodes, n => n.display_name);
+		return { total: length(nodes), matched_count: length(all_names), matched: all_names, nodes };
+	}
+
+	let mode = as_string(filter_obj.filter_mode || "disabled");
+	if (mode == "" || mode == "disabled") {
+		let all_names = map(nodes, n => n.display_name);
+		return { total: length(nodes), matched_count: length(all_names), matched: all_names, nodes };
+	}
+
+	let detect = as_string(filter_obj.detect_server_country || "flag_emoji");
+	let eff_countries = detect != "disabled" ? countries : {};
+	let list_or_arr = function(v) {
+		if (type(v) == "array") return v;
+		if (v == null || as_string(v) == "") return [];
+		return [ as_string(v) ];
+	};
+	let kept_keys = urltest_mod.filter_mode(
+		mode,
+		keys_list,
+		names,
+		eff_countries,
+		list_or_arr(filter_obj.include_outbounds),
+		list_or_arr(filter_obj.include_regex),
+		list_or_arr(filter_obj.include_countries),
+		list_or_arr(filter_obj.exclude_outbounds),
+		list_or_arr(filter_obj.exclude_regex),
+		list_or_arr(filter_obj.exclude_countries)
+	);
+	let matched = map(kept_keys, k => as_string(names[k] || k));
+	return { total: length(nodes), matched_count: length(matched), matched, nodes };
+}
+
+function inspect_catalog_subscriptions(req_arg) {
+	req_arg = trim(as_string(req_arg || ""));
+	if (req_arg != "" && substr(req_arg, 0, 1) == "{") {
+		let req = null;
+		try { req = json(req_arg); } catch (e) { req = null; }
+		if (type(req) != "object" || as_string(req.sub_id) == "") {
+			write_stdout_json({ success: false, error: "invalid_request" });
+			return;
+		}
+		let sub_id = as_string(req.sub_id);
+		let sub = connections.catalog_subscription(sub_id);
+		if (type(sub) != "object") {
+			write_stdout_json({ success: false, error: "not_found" });
+			return;
+		}
+		let outbounds = read_catalog_cached_outbounds(sub_id, sub);
+		let prefix = connections.subscription_node_prefix({}, sub);
+		let preview = catalog_filter_preview_eval(outbounds, req.filter, prefix);
+		write_stdout_json({
+			success: true,
+			sub_id,
+			total: preview.total,
+			matched_count: preview.matched_count,
+			matched: preview.matched,
+			nodes: preview.nodes
+		});
+		return;
+	}
+
+	let subs_out = {};
+	let all_filters = connections.subscription_filters();
+	for (let sub in connections.catalog_subscriptions()) {
+		let sub_id = section_name(sub);
+		if (sub_id == "" || (req_arg != "" && req_arg != sub_id))
+			continue;
+		let outbounds = read_catalog_cached_outbounds(sub_id, sub);
+		let prefix = connections.subscription_node_prefix({}, sub);
+		let all_eval = catalog_filter_preview_eval(outbounds, null, prefix);
+		let st = read_json(catalog_status_path(sub_id));
+		if (type(st) != "object")
+			st = { sub_id, status: length(all_eval.nodes) > 0 ? "cached" : "never", reason: "", detail: "", updated_at: "" };
+
+		let flt_previews = {
+			all: { count: all_eval.matched_count, matched: all_eval.matched }
+		};
+		for (let flt in all_filters) {
+			let fid = section_name(flt);
+			let fsub = option(flt, "subscription", "");
+			if (fid == "" || (fsub != "" && fsub != sub_id))
+				continue;
+			let ev = catalog_filter_preview_eval(outbounds, flt, prefix);
+			flt_previews[fid] = { count: ev.matched_count, matched: ev.matched };
+		}
+
+		subs_out[sub_id] = {
+			sub_id,
+			snapshot_id: catalog_outbounds_snapshot_id(outbounds),
+			status: st,
+			node_count: all_eval.total,
+			nodes: all_eval.nodes,
+			filters: flt_previews
+		};
+	}
+
+	write_stdout_json({ success: true, subscriptions: subs_out });
+}
+
+function read_catalog_subscription_status(target_sub_id) {
+	target_sub_id = as_string(target_sub_id);
+	if (target_sub_id != "") {
+		let data = read_json(catalog_status_path(target_sub_id));
+		if (type(data) != "object")
+			data = { sub_id: target_sub_id, status: "unknown", reason: "", detail: "", updated_at: "" };
+		write_stdout_json(data);
+		return;
+	}
+	let result = {};
+	for (let sub in connections.catalog_subscriptions()) {
+		let id = section_name(sub);
+		if (id == "")
+			continue;
+		let data = read_json(catalog_status_path(id));
+		result[id] = type(data) == "object" ? data : { sub_id: id, status: "unknown", reason: "", detail: "", updated_at: "" };
+	}
+	write_stdout_json(result);
+}
+
+function diagnose_subscription_download_dependency(sections, owner_section_name, download_section, default_user_agent) {
+	owner_section_name = as_string(owner_section_name);
+	download_section = as_string(download_section);
+	if (download_section == "")
+		return { ok: true, reason: "", detail: "" };
+	if (download_section == owner_section_name)
+		return { ok: false, reason: "self_dependency", detail: "Section '" + owner_section_name + "' cannot download subscriptions through itself" };
+
+	let target = find_section(sections, download_section);
+	if (section_name(target) == "" || !bool_option(target, "enabled", true))
+		return { ok: false, reason: "target_missing_or_disabled", detail: "Download section '" + download_section + "' does not exist or is disabled" };
+
+	let visited = {};
+	if (owner_section_name != "")
+		visited[owner_section_name] = true;
+	let path = owner_section_name != "" ? [ owner_section_name ] : [];
+
+	function walk(sec_name) {
+		let sec = find_section(sections, sec_name);
+		if (section_name(sec) == "" || !bool_option(sec, "enabled", true))
+			return { ok: false, reason: "target_missing_or_disabled", detail: "Download section '" + sec_name + "' does not exist or is disabled" };
+
+		let action = option(sec, "action", "");
+		if (!connections.is_connections_action(action)) {
+			if (provider_action_is_available(action))
+				return { ok: true, reason: "", detail: "" };
+			return { ok: false, reason: "dependency_provider_unavailable", detail: "Download section '" + sec_name + "' provider '" + action + "' is unavailable" };
+		}
+
+		if (section_has_non_subscription_connection_sources(sec))
+			return { ok: true, reason: "", detail: "" };
+		if (section_current_usable_cache_by_name(sections, sec_name, default_user_agent))
+			return { ok: true, reason: "", detail: "" };
+
+		if (visited[sec_name])
+			return { ok: false, reason: "dependency_cycle", detail: "Dependency cycle detected: " + join(" -> ", path) + " -> " + sec_name };
+
+		visited[sec_name] = true;
+		push(path, sec_name);
+
+		let found_dep = false;
+		let last_err = null;
+		for (let b in connections.subscription_bindings(sec)) {
+			let next_sec = connections.subscription_download_section(sec, b);
+			if (next_sec == "")
+				continue;
+			found_dep = true;
+			if (visited[next_sec])
+				return { ok: false, reason: "dependency_cycle", detail: "Dependency cycle detected: " + join(" -> ", path) + " -> " + next_sec };
+			let sub_res = walk(next_sec);
+			if (sub_res.ok)
+				return sub_res;
+			last_err = sub_res;
+		}
+
+		if (last_err != null)
+			return last_err;
+		if (!found_dep)
+			return { ok: false, reason: "dependency_no_cache", detail: "Download section '" + sec_name + "' has no usable subscription cache or direct source" };
+		return { ok: false, reason: "dependency_no_cache", detail: "Download section '" + sec_name + "' is not ready" };
+	}
+
+	return walk(download_section);
+}
+
+function catalog_referencing_sections(sections, sub_id) {
+	sub_id = as_string(sub_id);
+	let refs = [];
+	for (let section in sections) {
+		section = object_or_empty(section);
+		if (!section_is_subscription_proxy(section))
+			continue;
+		let sec_name = section_name(section);
+		let idx = 0;
+		for (let binding in connections.subscription_bindings(section)) {
+			idx++;
+			if (binding.sub_id == sub_id)
+				push(refs, { section, name: sec_name, index: idx, binding });
+		}
+	}
+	return refs;
+}
+
+function catalog_subscription_due_result(sub_id, sub_section) {
+	if (!bool_option(sub_section, "subscription_update_enabled", true))
+		return 1;
+	let interval = option(sub_section, "subscription_update_interval", "1h") || "1h";
+	let seconds = duration_to_seconds_value(interval);
+	if (seconds == null) {
+		log_message("Invalid subscription_update_interval for catalog subscription '" + sub_id + "': " + interval, "error");
+		return 2;
+	}
+	return update_due_status(current_timestamp_value(), file_first_line_value(subscription_update_timestamp_path("catalog-" + sub_id)), seconds);
+}
+
+function subscription_update_catalog_entry(sections, sub_id, force) {
+	sub_id = as_string(sub_id);
+	let sub = connections.catalog_subscription(sub_id);
+	if (type(sub) != "object") {
+		log_message("Catalog subscription '" + sub_id + "' was not found", "error");
+		return 1;
+	}
+
+	let refs = catalog_referencing_sections(sections, sub_id);
+	if (length(refs) == 0 && !force) {
+		log_message("Catalog subscription '" + sub_id + "' is not referenced by any enabled section", "info");
+		return 3;
+	}
+
+	if (!force) {
+		let due_result = catalog_subscription_due_result(sub_id, sub);
+		if (due_result == 1)
+			return 3;
+		if (due_result != 0)
+			return 1;
+	}
+
+	ensure_runtime_dirs();
+	let has_refs = length(refs) > 0;
+	let owner_section = has_refs ? refs[0].section : {};
+	let owner_name = has_refs ? refs[0].name : ("catalog-" + sub_id);
+	let owner_index = has_refs ? refs[0].index : 1;
+	let binding_obj = has_refs ? refs[0].binding : {
+		ref: sub_id + ":all",
+		sub_id,
+		filter_id: "all",
+		subscription: sub,
+		filter: null,
+		url: option(sub, "url", ""),
+		cache_id: "catalog-" + sub_id,
+		legacy_cache_key: option(sub, "legacy_cache_key", "")
+	};
+	let parsed = subscription_source_profile(owner_section, binding_obj);
+	if (type(parsed) != "object" || parsed.valid !== true) {
+		let msg = as_string(parsed.error || "Invalid subscription source entry");
+		log_message("Invalid URL for catalog subscription '" + sub_id + "': " + msg, "error");
+		write_catalog_subscription_status(sub_id, "error", "invalid_source", msg);
+		return 1;
+	}
+
+	let source_section = "catalog-" + sub_id;
+	let legacy_key = has_refs
+		? connections.subscription_legacy_cache_key(owner_name, owner_index, binding_obj)
+		: option(sub, "legacy_cache_key", "");
+	let status = cached_source_status(source_section, parsed, legacy_key);
+
+	if (parsed.download_section != "") {
+		let dep = diagnose_subscription_download_dependency(sections, has_refs ? owner_name : "", parsed.download_section, get_subscription_user_agent(""));
+		if (!dep.ok) {
+			log_message("Catalog subscription '" + sub_id + "' cannot download via section '" + parsed.download_section + "': " + dep.reason + " (" + dep.detail + ")", "error");
+			write_catalog_subscription_status(sub_id, "blocked", dep.reason, dep.detail);
+			return 1;
+		}
+	}
+
+	let proxy = get_subscription_download_proxy_address(has_refs ? owner_name : "", sections, parsed, "runtime");
+	if (parsed.download_section != "" && proxy == "") {
+		let detail = "Service proxy for download section '" + parsed.download_section + "' is not running";
+		log_message("Catalog subscription '" + sub_id + "' cannot download via section '" + parsed.download_section + "': " + detail, "error");
+		write_catalog_subscription_status(sub_id, "blocked", "dependency_proxy_not_running", detail);
+		return 1;
+	}
+
+	log_message("Updating catalog subscription '" + sub_id + "' (" + count_label(length(refs), "section", "sections") + ")", "info");
+	let metadata_output_path = temp_path(TMP_SUBSCRIPTION_FOLDER, source_section, "metadata-output");
+	let update_result = download_subscription_into_cache(
+		owner_name,
+		parsed.url,
+		source_json_path(TMP_SUBSCRIPTION_FOLDER, source_section),
+		source_url_path(TMP_SUBSCRIPTION_FOLDER, source_section),
+		proxy,
+		parsed.user_agent,
+		parsed.hwid,
+		owner_index,
+		source_section,
+		metadata_output_path,
+		sections,
+		parsed.device_headers
+	);
+
+	if (update_result == 0 || update_result == 2) {
+		write_subscription_update_timestamp("catalog-" + sub_id);
+		for (let ref in refs) {
+			write_subscription_update_timestamp(ref.name);
+			write_source_metadata(
+				ROUTEX_SECTION_CACHE_DIR,
+				ROUTEX_RUNTIME_CACHE_FORMAT,
+				ref.name,
+				ref.index,
+				source_section,
+				metadata_output_path,
+				ROUTEX_SUBSCRIPTION_METADATA_DIR + "/" + ref.name + ".json"
+			);
+		}
+		write_catalog_subscription_status(
+			sub_id,
+			update_result == 0 ? "ok" : "unchanged",
+			"",
+			update_result == 0 ? "Updated successfully" : "No changes"
+		);
+	}
+	else if (update_result != 4) {
+		let preserved = status.usable && status.current;
+		let detail = preserved
+			? "Download failed; keeping last successful cache"
+			: "Download failed and no usable cache is available";
+		log_message("Catalog subscription '" + sub_id + "': " + detail, "warn");
+		write_catalog_subscription_status(sub_id, "error", "download_failed", detail);
+	}
+
+	unlink_path(metadata_output_path);
+	return update_result;
+}
+
 function subscription_update_request(force_value, target_section_name, target_source_index) {
 	let force = as_string(force_value) == "1";
 	let sections = uci_sections();
@@ -2287,15 +2761,55 @@ function subscription_update_request(force_value, target_section_name, target_so
 	target_source_index = as_string(target_source_index);
 
 	if (target_section_name != "") {
+		if (target_source_index == "" && connections.catalog_subscription(target_section_name) != null) {
+			add_subscription_update_result(summary, subscription_update_catalog_entry(sections, target_section_name, force));
+			print_subscription_update_summary(summary);
+			return;
+		}
 		if (target_source_index != "")
 			add_subscription_update_result(summary, subscription_update_selected_source(sections, target_section_name, target_source_index, force));
-		else
-			add_subscription_update_result(summary, subscription_update_section(find_section(sections, target_section_name), force));
+		else {
+			let sec = find_section(sections, target_section_name);
+			let bindings = connections.subscription_bindings(sec);
+			let has_catalog = false;
+			let seen_subs = {};
+			for (let b in bindings) {
+				if (b.sub_id != "") {
+					has_catalog = true;
+					if (!seen_subs[b.sub_id]) {
+						seen_subs[b.sub_id] = true;
+						add_subscription_update_result(summary, subscription_update_catalog_entry(sections, b.sub_id, force));
+					}
+				}
+			}
+			if (!has_catalog)
+				add_subscription_update_result(summary, subscription_update_section(sec, force));
+		}
 		print_subscription_update_summary(summary);
 		return;
 	}
 
-	for (let section in sections)
+	let seen_catalog = {};
+	let legacy_sections = [];
+	for (let section in sections) {
+		section = object_or_empty(section);
+		if (!section_is_subscription_proxy(section))
+			continue;
+		let has_catalog = false;
+		for (let binding in connections.subscription_bindings(section)) {
+			if (binding.sub_id != "") {
+				has_catalog = true;
+				if (!seen_catalog[binding.sub_id]) {
+					seen_catalog[binding.sub_id] = true;
+					add_subscription_update_result(summary, subscription_update_catalog_entry(sections, binding.sub_id, force));
+				}
+			}
+		}
+		if (!has_catalog)
+			push(legacy_sections, section);
+	}
+
+	for (let section in legacy_sections)
 		add_subscription_update_result(summary, subscription_update_section(section, force));
 
 	print_subscription_update_summary(summary);
@@ -2310,11 +2824,36 @@ function ensure_subscription_source_for_prepare(state, section, source_index, en
 		return false;
 	}
 
-	let source_section = source_id(section_name_value, source_index);
-	let cached = cached_source_status(source_section, parsed);
+	let source_section = connections.subscription_cache_id(section_name_value, source_index, type(entry) == "object" ? entry : null);
+	let legacy_key = connections.subscription_legacy_cache_key(section_name_value, source_index, type(entry) == "object" ? entry : null);
+	let sub_id = type(entry) == "object" ? as_string(entry.sub_id || "") : "";
+	if (sub_id != "" && type(state.prepared_catalog) == "object" && state.prepared_catalog[sub_id] != null) {
+		if (state.prepared_catalog[sub_id] === true) {
+			append_available_cached_metadata(metadata_tmpfile, section_name_value, source_index, source_section);
+			return true;
+		}
+		return false;
+	}
+
+	let cached = cached_source_status(source_section, parsed, legacy_key);
 	if (cached.usable && cached.current) {
 		append_available_cached_metadata(metadata_tmpfile, section_name_value, source_index, source_section);
+		if (sub_id != "" && type(state.prepared_catalog) == "object")
+			state.prepared_catalog[sub_id] = true;
 		return true;
+	}
+
+	if (parsed.download_section != "") {
+		let dep = diagnose_subscription_download_dependency(state.sections, section_name_value, parsed.download_section, get_subscription_user_agent(""));
+		if (!dep.ok) {
+			log_message("Subscription source '" + (sub_id != "" ? sub_id : source_section) + "' in rule '" + section_name_value + "' blocked: " + dep.reason + " (" + dep.detail + ")", "warn");
+			if (sub_id != "") {
+				write_catalog_subscription_status(sub_id, "blocked", dep.reason, dep.detail);
+				if (type(state.prepared_catalog) == "object")
+					state.prepared_catalog[sub_id] = false;
+			}
+			return false;
+		}
 	}
 
 	if (state.no_refresh) {
@@ -2342,6 +2881,11 @@ function ensure_subscription_source_for_prepare(state, section, source_index, en
 	if (update_result == 0 || update_result == 2) {
 		append_metadata_file(metadata_tmpfile, metadata_output_path, source_index, source_section);
 		unlink_path(metadata_output_path);
+		if (sub_id != "") {
+			write_catalog_subscription_status(sub_id, update_result == 0 ? "ok" : "unchanged", "", "Prepared during startup");
+			if (type(state.prepared_catalog) == "object")
+				state.prepared_catalog[sub_id] = true;
+		}
 		return true;
 	}
 
@@ -2350,7 +2894,15 @@ function ensure_subscription_source_for_prepare(state, section, source_index, en
 	if (cached.usable && cached.current) {
 		log_message("Keeping cached subscription for rule '" + section_name_value + "' until a fresh download succeeds", "warn");
 		append_available_cached_metadata(metadata_tmpfile, section_name_value, source_index, source_section);
+		if (sub_id != "" && type(state.prepared_catalog) == "object")
+			state.prepared_catalog[sub_id] = true;
 		return true;
+	}
+
+	if (sub_id != "") {
+		write_catalog_subscription_status(sub_id, "error", "download_failed", "Download failed and no usable cache is available");
+		if (type(state.prepared_catalog) == "object")
+			state.prepared_catalog[sub_id] = false;
 	}
 
 	log_message("No usable subscription cache for rule '" + section_name_value + "'", "warn");
@@ -2369,13 +2921,13 @@ function prepare_subscription_cache_section(state, section) {
 	let total = 0;
 	let ready = 0;
 	let failed = 0;
-	for (let entry in connections.subscription_urls(section)) {
+	for (let binding in connections.subscription_bindings(section)) {
 		total++;
-		if (ensure_subscription_source_for_prepare(state, section, total, entry, metadata_tmpfile))
+		if (ensure_subscription_source_for_prepare(state, section, total, binding, metadata_tmpfile))
 			ready++;
 		else {
 			failed++;
-			state.unavailable_sources = append_word_once(state.unavailable_sources, source_id(section_name_value, total));
+			state.unavailable_sources = append_word_once(state.unavailable_sources, connections.subscription_cache_id(section_name_value, total, binding));
 		}
 	}
 
@@ -2426,6 +2978,7 @@ function prepare_subscription_caches(phase, already_prepared, no_refresh) {
 		startup_blocked: false,
 		startup_blocked_sections: "",
 		unavailable_sources: "",
+		prepared_catalog: {},
 		no_refresh: as_string(no_refresh) == "1"
 	};
 
@@ -2805,6 +3358,12 @@ else if (mode == "update-section") {
 }
 else if (mode == "update-request") {
 	subscription_update_request(ARGV[1] || "0", ARGV[2] || "", ARGV[3] || "");
+}
+else if (mode == "catalog-status") {
+	read_catalog_subscription_status(ARGV[1] || "");
+}
+else if (mode == "catalog-inspect") {
+	inspect_catalog_subscriptions(ARGV[1] || "");
 }
 else if (mode == "prepare-caches") {
 	exit(prepare_subscription_caches(ARGV[1] || "startup", ARGV[2] || "0", ARGV[3] || "0"));

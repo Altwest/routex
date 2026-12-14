@@ -4478,3 +4478,15 @@ msgstr "Домен"
 
 msgid "Status"
 msgstr "Статус"
+
+msgid "Linked from catalog (read-only)"
+msgstr "Привязано из каталога (только чтение)"
+
+msgid "Linked tunnels from catalog (read-only)"
+msgstr "Туннели из каталога (только чтение)"
+
+msgid "This subscription URL is already linked from the catalog"
+msgstr "Этот URL подписки уже привязан из каталога"
+
+msgid "This network interface is already linked from the catalog"
+msgstr "Этот сетевой интерфейс уже привязан из каталога"

@@ -1,5 +1,5 @@
 let common=require("core.common");
-const TYPES=["settings","section","server","subscription_url","section_interface","urltest","priority_group","priority_level"];
+const TYPES=["settings","section","server","catalog_subscription","subscription_filter","catalog_tunnel","subscription_url","section_interface","urltest","priority_group","priority_level"];
 function name_valid(name) {
 	if(type(name)!="string" || !length(trim(name)) || length(name)>256) return false;
 	let characters=0;

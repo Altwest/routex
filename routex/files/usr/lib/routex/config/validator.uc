@@ -763,7 +763,7 @@ function fixture_get_section(section_name) {
 	if (section_name == "settings" && type(fixture.settings) == "object")
 		return fixture.settings;
 
-	for (let type_name in [ "settings", "server", "section", "subscription_url", "section_interface", "urltest", "priority_group", "priority_level" ]) {
+	for (let type_name in [ "settings", "server", "section", "catalog_subscription", "subscription_filter", "catalog_tunnel", "subscription_url", "section_interface", "urltest", "priority_group", "priority_level" ]) {
 		for (let section in fixture_section_list(type_name)) {
 			if (as_string(section[".name"]) == section_name)
 				return section;
@@ -1523,11 +1523,24 @@ function validate_rule(section, sections, context) {
 		for (let group_id in connections.priority_groups(section))
 			validate_priority_group(section, group_id);
 
+		for (let raw_ref in connections.subscription_refs(section)) {
+			let parsed_ref = connections.parse_subscription_ref(raw_ref);
+			if (parsed_ref.sub_id == "" || connections.catalog_subscription(parsed_ref.sub_id) == null)
+				fail_validation("Rule '" + name + "' references unknown catalog subscription '" + parsed_ref.sub_id + "'. Aborted.");
+			if (parsed_ref.filter_id != connections.BUILT_IN_ALL_FILTER_ID && connections.subscription_filter(parsed_ref.filter_id) == null)
+				fail_validation("Rule '" + name + "' references unknown subscription filter '" + parsed_ref.filter_id + "'. Aborted.");
+		}
+
+		for (let tun_id in connections.tunnel_refs(section)) {
+			if (connections.catalog_tunnel(tun_id) == null)
+				fail_validation("Rule '" + name + "' references unknown catalog tunnel '" + tun_id + "'. Aborted.");
+		}
+
 		if (rule_has_subscription_urls(section)) {
-			for (let value in connections.subscription_urls(section)) {
-				validate_subscription_source_entry_value(value, name);
-				validate_subscription_request_profile(section, value);
-				let subscription_update_interval = subscription_update_interval_for_source(section, value);
+			for (let binding in connections.subscription_bindings(section)) {
+				validate_subscription_source_entry_value(binding.url, name);
+				validate_subscription_request_profile(section, binding);
+				let subscription_update_interval = subscription_update_interval_for_source(section, binding);
 				if (subscription_update_interval != "")
 					validate_required_duration_option(subscription_update_interval, "rule." + name + ".subscription_update_interval");
 			}
@@ -1617,8 +1630,8 @@ function validate_subscription_download_sections(sections, context) {
 			continue;
 
 		let name = section_name(section);
-		for (let entry in connections.subscription_urls(section)) {
-			let target = connections.subscription_download_section(section, entry);
+		for (let binding in connections.subscription_bindings(section)) {
+			let target = connections.subscription_download_section(section, binding);
 			if (target == "")
 				continue;
 

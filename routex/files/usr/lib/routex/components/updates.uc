@@ -633,11 +633,11 @@ function section_subscription_update_interval(section) {
 	let result = "";
 	let result_seconds = 0;
 
-	for (let entry in connections.subscription_urls(section)) {
-		if (!connections.subscription_update_enabled(section, entry))
+	for (let binding in connections.subscription_bindings(section)) {
+		if (!connections.subscription_update_enabled(section, binding))
 			continue;
 
-		let value = connections.subscription_update_interval(section, entry);
+		let value = connections.subscription_update_interval(section, binding);
 		if (value == "")
 			value = "1h";
 		let seconds = duration_to_seconds_value(value);
@@ -3218,6 +3218,38 @@ function subscription_update_common_locked(force, target_section, target_source_
 		return true;
 	}
 
+	let target_sub_id = as_string(target_section);
+	if (target_sub_id != "") {
+		let uci_mod = require("uci");
+		let cur = uci_mod ? uci_mod.cursor() : null;
+		let target_cfg = cur ? cur.get_all(CONFIG_NAME, target_sub_id) : null;
+		if (target_cfg && target_cfg[".type"] == "catalog_subscription") {
+			let has_active_consumer = false;
+			cur.foreach(CONFIG_NAME, "section", function(sec) {
+				if (has_active_consumer)
+					return;
+				if (as_string(sec.enabled) != "1" || as_string(sec.action) != "connection")
+					return;
+				let refs = sec.subscription_refs;
+				if (type(refs) == "string")
+					refs = [ refs ];
+				if (type(refs) != "array")
+					return;
+				for (let raw in refs) {
+					let parts = split(as_string(raw), ":");
+					if (length(parts) > 0 && trim(as_string(parts[0])) == target_sub_id) {
+						has_active_consumer = true;
+						break;
+					}
+				}
+			});
+			if (!has_active_consumer) {
+				log_message("Subscription cache updated (no active sections reference '" + target_sub_id + "'); skipping sing-box reload", "info");
+				return failed == 0;
+			}
+		}
+	}
+
 	log_message("Reloading sing-box to apply updated subscriptions", "info");
 	if (!module_success([ LIB_DIR + "/server/service.uc", "prepare-all-defaults" ]))
 		return false;
@@ -3271,24 +3303,24 @@ function subscription_update_common(force, target_section, target_source_index) 
 		exit(1);
 
 	force = !!force;
-	if (!acquire_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR, force)) {
-		log_message("Subscription update is already running", "info");
-		if (force)
-			mark_pending_reload("subscription_update_busy");
-		return force ? 1 : 0;
-	}
-
 	if (!acquire_runtime_lock(RELOAD_LOCK_DIR, force)) {
-		release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
 		log_message("RouteX reload is already running; skipping subscription update", "info");
 		if (force)
 			mark_pending_reload("reload_busy");
 		return force ? 1 : 0;
 	}
 
+	if (!acquire_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR, force)) {
+		release_runtime_lock(RELOAD_LOCK_DIR);
+		log_message("Subscription update is already running", "info");
+		if (force)
+			mark_pending_reload("subscription_update_busy");
+		return force ? 1 : 0;
+	}
+
 	let ok = subscription_update_common_locked(force, target_section, target_source_index);
-	release_runtime_lock(RELOAD_LOCK_DIR);
 	release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
+	release_runtime_lock(RELOAD_LOCK_DIR);
 	run_pending_reload_if_requested();
 	return ok ? 0 : 1;
 }
@@ -3299,11 +3331,25 @@ function subscription_update_if_due() {
 }
 
 function subscription_update(target_section, target_source_index) {
-	if (as_string(target_section) != "")
-		log_message("Starting subscription update for rule '" + as_string(target_section) + "'", "info");
+	if (as_string(target_section) != "") {
+		let is_cat = connections.catalog_subscription(target_section) != null;
+		log_message("Starting subscription update for " + (is_cat ? "catalog subscription" : "rule") + " '" + as_string(target_section) + "'", "info");
+	}
 	else
 		log_message("Starting subscription update", "info");
 	exit(subscription_update_common(true, target_section, target_source_index));
+}
+
+function subscription_catalog_status(target_sub_id) {
+	let res = subscription_cache_capture([ "catalog-status", as_string(target_sub_id || "") ]);
+	print(res.output || "{}\n");
+	exit(res.status);
+}
+
+function subscription_catalog_inspect(arg) {
+	let res = subscription_cache_capture([ "catalog-inspect", as_string(arg || "") ]);
+	print(res.output || "{}\n");
+	exit(res.status);
 }
 
 function fixture_section_list(data, type_name) {
@@ -3491,6 +3537,10 @@ else if (mode == "subscription-update-async")
 	subscription_update_async(ARGV[1], ARGV[2]);
 else if (mode == "subscription-update-status")
 	subscription_update_status(ARGV[1]);
+else if (mode == "subscription-catalog-status")
+	subscription_catalog_status(ARGV[1]);
+else if (mode == "subscription-catalog-inspect")
+	subscription_catalog_inspect(ARGV[1]);
 else if (mode == "component-version-async")
 	write_json(component_version_async(ARGV[1]));
 else if (mode == "component-version-status")

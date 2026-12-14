@@ -461,3 +461,94 @@ if (!pw || !pw.changed || index(pw.content, "sing-box-tiny") < 0 || index(pw.con
 print("[PASS] LuCI action.uc opkg/apk DB merge (all vs any & unrelated pkg preservation) verified\n");
 EOF
 TEST_DB_DIR="$DB_TEST_DIR" ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$DB_TEST_DIR/action_db_harness.uc"
+
+echo "[*] Checking catalog subscriptions/tunnels UCI migration, idempotency, filters, and rename resilience..."
+cat >"$TMP_SUB/check_catalog_migration.uc" <<'EOF'
+let migration = require("config.migration");
+let connections = require("config.connections");
+
+let legacy_model = {
+	settings: { ".name": "settings", ".type": "settings", config_version: "1.0.5", applied_migrations: [ "interface_sections", "enable_component_checks", "http_connection_urls" ] },
+	sections: [
+		{ ".name": "sec_alpha", ".type": "section", label: "Alpha", enabled: "1", action: "connection", dashboard_filter_mode: "exclude", dashboard_exclude_outbounds: [ "SubA FI-ToRemove-Old" ] },
+		{ ".name": "sec_beta", ".type": "section", label: "Beta", enabled: "1", action: "connection", dashboard_filter_mode: "include", dashboard_include_outbounds: [ "DE-Working-Alpha" ] }
+	],
+	subscription_url: [
+		{ ".name": "sub_a", ".type": "subscription_url", section: "sec_alpha", url: "http://10.0.2.2:18080/sub/main", auto_user_agent: "0", user_agent: "AgentA/1.0", auto_hwid: "1", subscription_update_enabled: "1", subscription_update_interval: "1h", prefix_nodes: "1", node_prefix: "SubA" },
+		{ ".name": "sub_b", ".type": "subscription_url", section: "sec_beta", url: "http://10.0.2.2:18080/sub/main", auto_user_agent: "0", user_agent: "AgentB/2.0", auto_hwid: "0", hwid: "HWID-B", subscription_update_enabled: "1", subscription_update_interval: "6h", download_via_proxy_enabled: "1", download_via_proxy_section: "sec_alpha", prefix_nodes: "0" }
+	],
+	section_interface: [
+		{ ".name": "if_a", ".type": "section_interface", section: "sec_alpha", name: "wg0", domain_resolver_enabled: "1", domain_resolver_dns_type: "udp", domain_resolver_dns_server: "1.1.1.1" }
+	],
+	urltest: [],
+	catalog_subscription: [],
+	subscription_filter: [],
+	catalog_tunnel: []
+};
+
+let ctx1 = migration.migrate_model(legacy_model);
+if (!ctx1.changed || ctx1.model.settings.config_version != "1.0.6") {
+	warn("Expected migration to run and bump config_version to 1.0.6\n");
+	exit(1);
+}
+if (length(ctx1.model.catalog_subscription) != 2 || length(ctx1.model.catalog_tunnel) != 1) {
+	warn("Expected 2 catalog_subscription (no URL dedup) and 1 catalog_tunnel\n");
+	exit(1);
+}
+if (length(ctx1.model.subscription_url) != 0 || length(ctx1.model.section_interface) != 0) {
+	warn("Expected legacy subscription_url and section_interface sections to be removed\n");
+	exit(1);
+}
+
+let s_alpha = ctx1.model.sections[0];
+let s_beta = ctx1.model.sections[1];
+if (sprintf("%J", s_alpha.subscription_refs) != '[ "sub_1:all" ]' || sprintf("%J", s_beta.subscription_refs) != '[ "sub_2:all" ]') {
+	warn("Unexpected subscription_refs: " + sprintf("%J / %J", s_alpha.subscription_refs, s_beta.subscription_refs) + "\n");
+	exit(1);
+}
+if (sprintf("%J", s_alpha.tunnel_refs) != '[ "tun_1" ]') {
+	warn("Unexpected tunnel_refs: " + sprintf("%J", s_alpha.tunnel_refs) + "\n");
+	exit(1);
+}
+if (ctx1.model.catalog_subscription[1].download_via_proxy_enabled != "1" || ctx1.model.catalog_subscription[1].download_via_proxy_section != "sec_alpha") {
+	warn("download_via_proxy settings were not preserved during migration\n");
+	exit(1);
+}
+if (ctx1.model.catalog_tunnel[0].domain_resolver_enabled != "1" || ctx1.model.catalog_tunnel[0].domain_resolver_dns_server != "1.1.1.1") {
+	warn("tunnel DNS resolver settings were not preserved during migration\n");
+	exit(1);
+}
+
+// Re-run migration: must be idempotent no-op
+let ctx2 = migration.migrate_model(ctx1.model);
+if (ctx2.changed || length(ctx2.operations) != 0) {
+	warn("Re-running migration was not a no-op\n");
+	exit(1);
+}
+
+// Rename labels: IDs, refs, cache_id, and OS iface must remain stable
+ctx2.model.catalog_subscription[0].label = "Renamed Alpha Sub";
+ctx2.model.catalog_tunnel[0].label = "Renamed WG Tunnel";
+connections.set_item_sections_from_data({
+	catalog_subscription: ctx2.model.catalog_subscription,
+	subscription_filter: [ { ".name": "flt_eu", ".type": "subscription_filter", label: "EU Only", filter_mode: "include", include_countries: [ "DE", "NL" ] } ],
+	catalog_tunnel: ctx2.model.catalog_tunnel
+});
+let ab = connections.subscription_bindings(s_alpha);
+let bb = connections.subscription_bindings(s_beta);
+let tb = connections.tunnel_bindings(s_alpha);
+if (length(ab) != 1 || ab[0].cache_id != "catalog-sub_1" || ab[0].legacy_cache_key != "sec_alpha-subscription-1" || ab[0].filter_id != "all") {
+	warn("Catalog subscription binding mismatch after rename\n");
+	exit(1);
+}
+if (length(bb) != 1 || connections.subscription_download_section(s_beta, bb[0]) != "sec_alpha") {
+	warn("Catalog download_via_proxy_section lookup failed\n");
+	exit(1);
+}
+if (length(tb) != 1 || tb[0].name != "wg0" || tb[0].label != "Renamed WG Tunnel" || !tb[0].domain_resolver_enabled) {
+	warn("Catalog tunnel binding mismatch after rename\n");
+	exit(1);
+}
+print("[PASS] Catalog UCI migration, idempotency, download-via-section, and rename resilience verified\n");
+EOF
+ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$TMP_SUB/check_catalog_migration.uc"
