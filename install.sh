@@ -8,6 +8,9 @@
 #   --sing-box              Use sing-box as the routing core engine
 #   --tachyon-core          Use tachyon-core (Dushnilin/tachyon-core) as the core engine
 #   --version <tag>         Install a specific release version instead of latest
+#   --source <mode>         Download source: auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline
+#   --mirror <url>          Official HTTPS mirror base URL
+#   --offline-dir <path>    Local directory with signed RouteX release artifacts
 #   --no-i18n               Skip installing Russian LuCI translation
 #   --lang <ru|en>          Output language (default: auto from LuCI or ru)
 #   --preview-forkop        Preview Forkop UCI 2.0.0 -> RouteX migration without modifying system
@@ -24,7 +27,11 @@
 # Environment:
 #   ROUTEX_REPO              GitHub repository (default: Altwest/routex)
 #   ROUTEX_CORE              Preselect core engine: sing-box or tachyon-core
-#   ROUTEX_DOWNLOAD_URL      Optional mirror base URL for GitHub releases
+#   ROUTEX_SOURCE            Download source mode (default: auto)
+#   ROUTEX_MIRROR_URL        Official HTTPS mirror base URL
+#   ROUTEX_OFFLINE_DIR       Local directory with signed RouteX artifacts
+#   ROUTEX_PROXY_MIRRORS     Extra proxy mirror base URLs (comma or space separated)
+#   ROUTEX_DOWNLOAD_URL      Legacy mirror base URL for GitHub releases layout
 #   ROUTEX_SIGNING_PUBKEY    Path to trusted usign/PEM public key for SHA256SUMS.sig
 #   ROUTEX_REQUIRE_SIGNATURE Force (1) or disable (0) signature check (default: auto when key present)
 #   TACHYON_CORE_REPO        GitHub repository for tachyon-core (default: Dushnilin/tachyon-core)
@@ -36,7 +43,21 @@ ROUTEX_ROOT="${ROUTEX_ROOT:-}"
 ROUTEX_REPO="${ROUTEX_REPO:-Altwest/routex}"
 TACHYON_CORE_REPO="${TACHYON_CORE_REPO:-Dushnilin/tachyon-core}"
 API_URL="${ROUTEX_API_URL:-https://api.github.com}"
+GITHUB_BASE_URL="${ROUTEX_GITHUB_BASE_URL:-https://github.com}"
+JSDELIVR_BASE_URL="${ROUTEX_JSDELIVR_BASE_URL:-https://cdn.jsdelivr.net/gh}"
+JSDELIVR_REF="${ROUTEX_JSDELIVR_REF:-releases}"
+GH_PROXY_BASE_URL="${ROUTEX_GH_PROXY_BASE_URL:-https://gh-proxy.com}"
+GHFAST_BASE_URL="${ROUTEX_GHFAST_BASE_URL:-https://ghfast.top}"
 MIRROR="${ROUTEX_DOWNLOAD_URL:-}"
+SOURCE_MODE="${ROUTEX_SOURCE:-auto}"
+SOURCE_EXPLICIT=0
+[ -z "${ROUTEX_SOURCE:-}" ] || SOURCE_EXPLICIT=1
+MIRROR_URL="${ROUTEX_MIRROR_URL:-}"
+OFFLINE_DIR="${ROUTEX_OFFLINE_DIR:-}"
+PROXY_MIRRORS="${ROUTEX_PROXY_MIRRORS:-}"
+ACTIVE_SOURCE=""
+RESOLVED_SOURCE=""
+LAST_FETCH_ERROR=""
 ROUTEX_DEFAULT_PUBKEY_PATH="${ROUTEX_DEFAULT_PUBKEY_PATH:-/etc/routex/release-signing.pub}"
 ROUTEX_PREV_PUBKEY_PATH="${ROUTEX_PREV_PUBKEY_PATH:-/etc/routex/release-signing.prev.pub}"
 ROUTEX_EMBEDDED_SIGNING_PUBKEY=""
@@ -104,8 +125,45 @@ RELEASE_JSON=""
 VERSION=""
 C_STEP="" C_OK="" C_WARN="" C_ERR="" C_BOLD="" C_OFF=""
 
+sanitize_text() {
+	local s="$1"
+	case "$s" in
+	*@* | *\?* | *token=* | *TOKEN=* | *secret=* | *SECRET=* | *password=* | *PASSWORD=* | *passwd=* | *pwd=* | *key=* | *KEY=* | *sig=* | *jwt=* | *auth=* | *Bearer* | *Basic* | *PRIVATE\ KEY* | *Authorization:*)
+		printf '%s' "$s" | sed \
+			-e 's|\([a-zA-Z][a-zA-Z0-9+.-]*://\)[^/@[:space:]]*@|\1***@|g' \
+			-e 's|\([?&][tT][oO][kK][eE][nN]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][aA][cC][cC][eE][sS][sS]_[tT][oO][kK][eE][nN]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][aA][uU][tT][hH]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][aA][pP][iI]_[kK][eE][yY]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][aA][pP][iI][kK][eE][yY]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][kK][eE][yY]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][sS][eE][cC][rR][eE][tT]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][pP][aA][sS][sS][wW][oO][rR][dD]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][pP][aA][sS][sS][wW][dD]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][pP][wW][dD]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][sS][iI][gG]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][sS][iI][gG][nN][aA][tT][uU][rR][eE]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([?&][jJ][wW][tT]=\)[^&#[:space:]"'\'']*|\1***|g' \
+			-e 's|\([Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]*\)[^[:space:]"'\'']*|\1***|g' \
+			-e 's|\([Aa]uthorization:[[:space:]]*[Bb]asic[[:space:]]*\)[^[:space:]"'\'']*|\1***|g' \
+			-e 's|\([tT][oO][kK][eE][nN][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|\([pP][aA][sS][sS][wW][oO][rR][dD][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|\([pP][aA][sS][sS][wW][dD][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|\([sS][eE][cC][rR][eE][tT][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|\([pP][rR][iI][vV][aA][tT][eE]_[kK][eE][yY][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|\([aA][pP][iI]_[kK][eE][yY][[:space:]]*[:=][[:space:]]*\)[^[:space:]&"'\'']*|\1***|g' \
+			-e 's|-----BEGIN[^-]*PRIVATE KEY-----.*|[REDACTED PRIVATE KEY]|g'
+		;;
+	*)
+		printf '%s' "$s"
+		;;
+	esac
+}
+
 log() {
-	printf '%s\n' "$*" >>"$LOG" 2>/dev/null || true
+	local safe
+	safe=$(sanitize_text "$*")
+	printf '%s\n' "$safe" >>"$LOG" 2>/dev/null || true
 }
 
 t() {
@@ -117,7 +175,16 @@ t() {
 }
 
 say() {
-	printf '%s%s%s %s\n' "$2" "$1" "$C_OFF" "$3" 2>/dev/null || true
+	local safe
+	safe=$(sanitize_text "$3")
+	printf '%s%s%s %s\n' "$2" "$1" "$C_OFF" "$safe" 2>/dev/null || true
+}
+
+diag() {
+	local src="$1" stage="$2" file="$3" kv="$4" safe
+	safe=$(sanitize_text "source=$src stage=$stage file=$file $kv")
+	printf '%s\n' "$safe" >>"$LOG" 2>/dev/null || true
+	printf '%s\n' "$safe" >&2
 }
 
 step() {
@@ -675,6 +742,22 @@ parse_args() {
 			TARGET_VERSION="$2"
 			shift 2
 			;;
+		--source)
+			[ $# -ge 2 ] || fail 2 "$(t 'Option --source requires auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline' 'Параметру --source нужно значение auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline')"
+			SOURCE_MODE="$2"
+			SOURCE_EXPLICIT=1
+			shift 2
+			;;
+		--mirror)
+			[ $# -ge 2 ] || fail 2 "$(t 'Option --mirror requires a URL' 'Параметру --mirror нужен URL')"
+			MIRROR_URL="$2"
+			shift 2
+			;;
+		--offline-dir)
+			[ $# -ge 2 ] || fail 2 "$(t 'Option --offline-dir requires a directory path' 'Параметру --offline-dir нужен путь к каталогу')"
+			OFFLINE_DIR="$2"
+			shift 2
+			;;
 		--no-i18n)
 			INSTALL_I18N=0
 			shift
@@ -732,6 +815,9 @@ Options:
   --sing-box              Install/use sing-box core
   --tachyon-core          Install/use tachyon-core (Dushnilin/tachyon-core)
   --version <x.y.z>       Install or update to a specific release tag
+  --source <mode>         Download source: auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline
+  --mirror <url>          Official HTTPS mirror base URL
+  --offline-dir <path>    Install strictly from a local directory of signed artifacts
   --no-i18n               Do not install luci-i18n-routex-ru
   --lang <ru|en>          Set installer output language
   --preview-forkop        Preview Forkop UCI 2.0.0 -> RouteX migration without modifying system
@@ -755,6 +841,30 @@ EOF
 
 	if [ "$PURGE" = 1 ] && [ "$MODE" != "uninstall" ]; then
 		fail 2 "$(t '--purge can only be used with --uninstall' '--purge используется только с --uninstall')"
+	fi
+
+	case "$SOURCE_MODE" in
+	auto | github | jsdelivr | gh-proxy | ghfast | mirror | offline) ;;
+	*)
+		fail 2 "$(t 'Invalid --source value: %s (expected auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline)' 'Недопустимое значение --source: %s (ожидается auto|github|jsdelivr|gh-proxy|ghfast|mirror|offline)' "$SOURCE_MODE")"
+		;;
+	esac
+
+	if [ -n "$OFFLINE_DIR" ] && [ "$SOURCE_EXPLICIT" = 0 ]; then
+		SOURCE_MODE="offline"
+	fi
+
+	if [ "$SOURCE_MODE" = "mirror" ] && [ -z "$MIRROR_URL" ] && [ -z "$MIRROR" ]; then
+		fail 2 "$(t 'Source "mirror" requires --mirror URL or ROUTEX_MIRROR_URL' 'Источник "mirror" требует --mirror URL или ROUTEX_MIRROR_URL')"
+	fi
+
+	if [ "$SOURCE_MODE" = "offline" ]; then
+		if [ -z "$OFFLINE_DIR" ]; then
+			fail 2 "$(t 'Source "offline" requires --offline-dir PATH or ROUTEX_OFFLINE_DIR' 'Источник "offline" требует --offline-dir PATH или ROUTEX_OFFLINE_DIR')"
+		fi
+		if [ ! -d "$OFFLINE_DIR" ]; then
+			fail 1 "$(t 'Offline directory does not exist: %s' 'Каталог offline-dir не существует: %s' "$OFFLINE_DIR")"
+		fi
 	fi
 }
 
@@ -873,22 +983,95 @@ pkg_install_files() {
 }
 
 http_get() {
-	local url="$1" out="$2"
-	if command -v curl >/dev/null 2>&1; then
-		curl --fail --location --connect-timeout 10 --max-time 60 -sS -o "$out" "$url" >>"$LOG" 2>&1
+	local url="$1" out="$2" errf="" rc=0 code="" err_line=""
+	LAST_FETCH_ERROR=""
+	if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+		errf="$WORK/.http_err.$$"
 	else
-		wget -T 30 -q -O "$out" "$url" >>"$LOG" 2>&1
+		errf="/tmp/.routex_http_err.$$"
+	fi
+	: >"$errf" 2>/dev/null || true
+
+	if command -v curl >/dev/null 2>&1; then
+		code=$(curl --fail --location --connect-timeout 10 --max-time 60 -sS '--write-out=%{http_code}' -o "$out" "$url" 2>"$errf") || rc=$?
+		if [ -s "$errf" ]; then
+			while IFS= read -r err_line || [ -n "$err_line" ]; do
+				log "curl: $err_line"
+			done <"$errf"
+		fi
+		rm -f "$errf" 2>/dev/null || true
+		if [ "$rc" = 0 ]; then
+			case "$code" in
+			[45][0-9][0-9])
+				LAST_FETCH_ERROR="http_$code"
+				rm -f "$out"
+				return 1
+				;;
+			esac
+			if [ ! -s "$out" ]; then
+				LAST_FETCH_ERROR="incomplete_file"
+				rm -f "$out"
+				return 1
+			fi
+			return 0
+		fi
+		case "$code" in
+		[45][0-9][0-9]) LAST_FETCH_ERROR="http_$code" ;;
+		*)
+			case "$rc" in
+			6) LAST_FETCH_ERROR="dns_error" ;;
+			7) LAST_FETCH_ERROR="conn_failed" ;;
+			18 | 56) LAST_FETCH_ERROR="incomplete_file" ;;
+			22) LAST_FETCH_ERROR="http_error" ;;
+			28) LAST_FETCH_ERROR="timeout" ;;
+			35 | 51 | 60) LAST_FETCH_ERROR="tls_error" ;;
+			*) LAST_FETCH_ERROR="network_error" ;;
+			esac
+			;;
+		esac
+		rm -f "$out"
+		return 1
+	else
+		wget -T 30 -O "$out" "$url" 2>"$errf" || rc=$?
+		if [ -s "$errf" ]; then
+			while IFS= read -r err_line || [ -n "$err_line" ]; do
+				log "wget: $err_line"
+			done <"$errf"
+		fi
+		if [ "$rc" = 0 ] && [ -s "$out" ]; then
+			rm -f "$errf" 2>/dev/null || true
+			return 0
+		fi
+		code=$(sed -n 's/.*ERROR \([0-9][0-9][0-9]\).*/\1/p' "$errf" 2>/dev/null | head -n 1 || true)
+		if [ -n "$code" ]; then
+			LAST_FETCH_ERROR="http_$code"
+		elif grep -qi 'bad address\|unable to resolve\|name or service' "$errf" 2>/dev/null; then
+			LAST_FETCH_ERROR="dns_error"
+		elif grep -qi 'timed out' "$errf" 2>/dev/null; then
+			LAST_FETCH_ERROR="timeout"
+		elif [ "$rc" = 0 ]; then
+			LAST_FETCH_ERROR="incomplete_file"
+		else
+			LAST_FETCH_ERROR="network_error"
+		fi
+		rm -f "$errf" "$out" 2>/dev/null || true
+		return 1
 	fi
 }
 
 download_retry() {
-	local url="$1" out="$2" try
-	for try in 1 2 3; do
+	local url="$1" out="$2" max_tries="${3:-${ROUTEX_DOWNLOAD_RETRIES:-3}}" try=1
+	while [ "$try" -le "$max_tries" ]; do
 		rm -f "$out"
 		if http_get "$url" "$out" && [ -s "$out" ]; then
 			return 0
 		fi
-		[ "$try" = 3 ] || sleep 2
+		# Do not waste retries on permanent 404 or DNS errors when failing over
+		case "$LAST_FETCH_ERROR" in
+		http_404 | dns_error) break ;;
+		esac
+		[ "$try" -ge "$max_tries" ] || sleep 1
+		try=$((try + 1))
 	done
 	rm -f "$out"
 	return 1
@@ -2268,14 +2451,50 @@ check_conflicts() {
 	fi
 }
 
+pkg_dep_satisfied() {
+	local dep="$1"
+	if [ -n "$(pkg_installed_version "$dep")" ]; then
+		return 0
+	fi
+	if [ "$PM" = "opkg" ] && [ -f "$ROUTEX_ROOT/usr/lib/opkg/status" ]; then
+		awk -v p="$dep" '
+			/^Provides:/ {
+				line = substr($0, 10)
+				n = split(line, arr, /[ ,]+/)
+				for (i = 1; i <= n; i++) {
+					if (arr[i] == p) { found = 1; exit }
+				}
+			}
+			END { exit(found ? 0 : 1) }
+		' "$ROUTEX_ROOT/usr/lib/opkg/status" 2>/dev/null && return 0
+	elif [ "$PM" = "apk" ] && [ -f "$ROUTEX_ROOT/lib/apk/db/installed" ]; then
+		awk -v p="$dep" '
+			/^p:/ {
+				line = substr($0, 3)
+				n = split(line, arr, /[ ]+/)
+				for (i = 1; i <= n; i++) {
+					sub(/=.*/, "", arr[i])
+					if (arr[i] == p) { found = 1; exit }
+				}
+			}
+			END { exit(found ? 0 : 1) }
+		' "$ROUTEX_ROOT/lib/apk/db/installed" 2>/dev/null && return 0
+	fi
+	return 1
+}
+
 ensure_dependencies() {
 	local missing="" dep
 	for dep in $BASE_DEPS; do
-		if [ -z "$(pkg_installed_version "$dep")" ]; then
+		if ! pkg_dep_satisfied "$dep"; then
 			missing="$missing $dep"
 		fi
 	done
 	if [ -n "$missing" ]; then
+		if [ "$SOURCE_MODE" = "offline" ] || [ "$ACTIVE_SOURCE" = "offline" ]; then
+			fail 1 "$(t 'Missing required dependencies in offline mode:%s' 'В offline-режиме отсутствуют обязательные зависимости:%s' "$missing")" \
+				"$(t 'Install base dependencies before running --offline-dir' 'Установите базовые зависимости перед запуском --offline-dir')"
+		fi
 		step deps "$(t 'Updating package lists and installing dependencies' 'Обновление списков пакетов и установка зависимостей')"
 		pkg_update_lists || fail 1 "$(t 'Failed to update package lists' 'Не удалось обновить списки пакетов')"
 		# shellcheck disable=SC2086
@@ -2283,53 +2502,451 @@ ensure_dependencies() {
 	fi
 }
 
-resolve_release() {
-	local api_endpoint
-	RELEASE_JSON="$WORK/release.json"
+source_display_name() {
+	local src="$1" host=""
+	case "$src" in
+	legacy-mirror) printf 'mirror' ;;
+	proxy:*)
+		host="${src#proxy:}"
+		host=$(sanitize_text "$host")
+		printf 'proxy(%s)' "$host"
+		;;
+	*) printf '%s' "$src" ;;
+	esac
+}
 
-	if [ -n "$MIRROR" ]; then
-		if [ -n "$TARGET_VERSION" ]; then
-			VERSION="$TARGET_VERSION"
+source_list() {
+	local pm_raw pm_item
+	if [ "$SOURCE_MODE" != "auto" ]; then
+		if [ "$SOURCE_MODE" = "mirror" ] && [ -z "$MIRROR_URL" ] && [ -n "$MIRROR" ]; then
+			printf '%s\n' "legacy-mirror"
 		else
-			download_retry "$MIRROR/$ROUTEX_REPO/releases/latest/download/release.json" "$RELEASE_JSON" ||
-				fail 1 "$(t 'Failed to fetch release.json from mirror' 'Не удалось загрузить release.json с зеркала')"
-			VERSION=$(jsonfilter -i "$RELEASE_JSON" -e '@.version' 2>/dev/null || true)
+			printf '%s\n' "$SOURCE_MODE"
 		fi
-		[ -n "$VERSION" ] || fail 1 "$(t 'Could not determine release version' 'Не удалось определить версию релиза')"
 		return 0
 	fi
 
-	if [ -n "$TARGET_VERSION" ]; then
-		api_endpoint="$API_URL/repos/$ROUTEX_REPO/releases/tags/$TARGET_VERSION"
-	else
-		api_endpoint="$API_URL/repos/$ROUTEX_REPO/releases/latest"
+	# Backward compatibility: legacy ROUTEX_DOWNLOAD_URL without new mirror/offline/source flags
+	if [ -n "$MIRROR" ] && [ -z "$MIRROR_URL" ] && [ -z "$OFFLINE_DIR" ] && [ "$SOURCE_EXPLICIT" = 0 ]; then
+		printf '%s\n' "legacy-mirror"
+		return 0
 	fi
 
-	step release "$(t 'Checking latest RouteX release on GitHub' 'Проверка последнего релиза RouteX на GitHub')"
-	download_retry "$api_endpoint" "$RELEASE_JSON" ||
-		fail 1 "$(t 'Failed to query GitHub release metadata' 'Не удалось получить данные о релизе на GitHub')" \
-			"$(t 'Check internet/DNS or set ROUTEX_DOWNLOAD_URL mirror' 'Проверьте интернет/DNS или задайте зеркало ROUTEX_DOWNLOAD_URL')"
+	[ -z "$OFFLINE_DIR" ] || printf '%s\n' "offline"
+	[ -z "$MIRROR_URL" ] || printf '%s\n' "mirror"
+	printf '%s\n' "jsdelivr"
+	printf '%s\n' "gh-proxy"
+	printf '%s\n' "ghfast"
+	if [ -n "$PROXY_MIRRORS" ]; then
+		pm_raw=$(printf '%s' "$PROXY_MIRRORS" | tr ',' ' ')
+		for pm_item in $pm_raw; do
+			[ -n "$pm_item" ] || continue
+			printf 'proxy:%s\n' "$pm_item"
+		done
+	fi
+	printf '%s\n' "github"
+}
 
-	VERSION=$(jsonfilter -i "$RELEASE_JSON" -e '@.tag_name' 2>/dev/null || true)
-	[ -n "$VERSION" ] || fail 1 "$(t 'Release metadata contains no tag_name' 'В ответе GitHub отсутствует tag_name')"
+source_build_url() {
+	local src="$1" ver="$2" file="$3" base="" gh_base=""
+	gh_base=$(strip_trailing_slashes "$GITHUB_BASE_URL")
+	case "$src" in
+	mirror)
+		base=$(strip_trailing_slashes "$MIRROR_URL")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/latest/%s' "$base" "$file"
+		else
+			printf '%s/releases/%s/%s' "$base" "$ver" "$file"
+		fi
+		;;
+	legacy-mirror)
+		base=$(strip_trailing_slashes "$MIRROR")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s/releases/latest/download/%s' "$base" "$ROUTEX_REPO" "$file"
+		else
+			printf '%s/%s/releases/download/%s/%s' "$base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	jsdelivr)
+		base=$(strip_trailing_slashes "$JSDELIVR_BASE_URL")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s@%s/latest/%s' "$base" "$ROUTEX_REPO" "$JSDELIVR_REF" "$file"
+		else
+			printf '%s/%s@%s/%s' "$base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	gh-proxy)
+		base=$(strip_trailing_slashes "$GH_PROXY_BASE_URL")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s/%s/releases/latest/download/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$file"
+		else
+			printf '%s/%s/%s/releases/download/%s/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	ghfast)
+		base=$(strip_trailing_slashes "$GHFAST_BASE_URL")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s/%s/releases/latest/download/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$file"
+		else
+			printf '%s/%s/%s/releases/download/%s/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	proxy:*)
+		base=$(strip_trailing_slashes "${src#proxy:}")
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s/%s/releases/latest/download/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$file"
+		else
+			printf '%s/%s/%s/releases/download/%s/%s' "$base" "$gh_base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	github)
+		if [ "$ver" = "latest" ]; then
+			printf '%s/%s/releases/latest/download/%s' "$gh_base" "$ROUTEX_REPO" "$file"
+		else
+			printf '%s/%s/releases/download/%s/%s' "$gh_base" "$ROUTEX_REPO" "$ver" "$file"
+		fi
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+parse_release_version() {
+	local file="$1" ver=""
+	[ -s "$file" ] || return 1
+	if command -v jsonfilter >/dev/null 2>&1; then
+		ver=$(jsonfilter -i "$file" -e '@.version' 2>/dev/null || true)
+		[ -n "$ver" ] || ver=$(jsonfilter -i "$file" -e '@.tag' 2>/dev/null || true)
+		[ -n "$ver" ] || ver=$(jsonfilter -i "$file" -e '@.tag_name' 2>/dev/null || true)
+	fi
+	if [ -z "$ver" ]; then
+		ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+	fi
+	if [ -z "$ver" ]; then
+		ver=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+	fi
+	if [ -z "$ver" ]; then
+		ver=$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+	fi
+	[ -n "$ver" ] || return 1
+	printf '%s' "$ver"
+}
+
+offline_find_file() {
+	local ver="$1" file="$2" base="" parent="" dir_ver=""
+	[ -n "$OFFLINE_DIR" ] && [ -d "$OFFLINE_DIR" ] || return 1
+	base=$(strip_trailing_slashes "$OFFLINE_DIR")
+
+	if [ "$ver" = "latest" ]; then
+		if [ -f "$base/$file" ]; then
+			printf '%s' "$base/$file"
+			return 0
+		fi
+		if [ -f "$base/latest/$file" ]; then
+			printf '%s' "$base/latest/$file"
+			return 0
+		fi
+		return 1
+	fi
+
+	if [ -f "$base/releases/$ver/$file" ]; then
+		printf '%s' "$base/releases/$ver/$file"
+		return 0
+	fi
+
+	if [ -f "$base/$file" ]; then
+		if [ "$ver" = "$VERSION" ]; then
+			printf '%s' "$base/$file"
+			return 0
+		fi
+		case "$file" in
+		*"_${ver}."*)
+			printf '%s' "$base/$file"
+			return 0
+			;;
+		esac
+		if [ -f "$base/release.json" ]; then
+			dir_ver=$(parse_release_version "$base/release.json" 2>/dev/null || true)
+			if [ "$dir_ver" = "$ver" ]; then
+				printf '%s' "$base/$file"
+				return 0
+			fi
+		fi
+	fi
+
+	parent="${base%/*}"
+	if [ -n "$parent" ] && [ "$parent" != "$base" ]; then
+		if [ -f "$parent/routex-$ver/$file" ]; then
+			printf '%s' "$parent/routex-$ver/$file"
+			return 0
+		fi
+		if [ -f "$parent/release-$ver/$file" ]; then
+			printf '%s' "$parent/release-$ver/$file"
+			return 0
+		fi
+		if [ -f "$parent/$ver/$file" ]; then
+			printf '%s' "$parent/$ver/$file"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+source_fetch_file() {
+	local src="$1" ver="$2" file="$3" dest="$4" retries="${5:-}"
+	local url="" alt_url="" local_path=""
+	LAST_FETCH_ERROR=""
+	if [ -z "$retries" ]; then
+		if [ "$SOURCE_MODE" = "auto" ]; then
+			retries="${ROUTEX_DOWNLOAD_RETRIES:-2}"
+		else
+			retries="${ROUTEX_DOWNLOAD_RETRIES:-3}"
+		fi
+	fi
+
+	if [ "$src" = "offline" ]; then
+		local_path=$(offline_find_file "$ver" "$file" 2>/dev/null || true)
+		if [ -z "$local_path" ] || [ ! -f "$local_path" ]; then
+			LAST_FETCH_ERROR="file_missing"
+			return 1
+		fi
+		if ! cp -f -- "$local_path" "$dest" 2>/dev/null || [ ! -s "$dest" ]; then
+			rm -f -- "$dest" 2>/dev/null || true
+			LAST_FETCH_ERROR="incomplete_file"
+			return 1
+		fi
+		return 0
+	fi
+
+	url=$(source_build_url "$src" "$ver" "$file") || {
+		LAST_FETCH_ERROR="invalid_source"
+		return 1
+	}
+
+	if download_retry "$url" "$dest" "$retries"; then
+		return 0
+	fi
+
+	# jsDelivr fallback: if tag-root @<ver>/<file> returns 404, try dedicated artifacts dir @<ref>/releases/<ver>/<file>
+	if [ "$src" = "jsdelivr" ] && [ "$ver" != "latest" ]; then
+		case "$LAST_FETCH_ERROR" in
+		http_404 | http_error)
+			alt_url="$(strip_trailing_slashes "$JSDELIVR_BASE_URL")/$ROUTEX_REPO@$JSDELIVR_REF/releases/$ver/$file"
+			if download_retry "$alt_url" "$dest" "$retries"; then
+				return 0
+			fi
+			;;
+		esac
+	fi
+
+	# GitHub latest fallback: if releases/latest/download/release.json fails, try GitHub API
+	if [ "$src" = "github" ] && [ "$ver" = "latest" ] && [ "$file" = "release.json" ]; then
+		alt_url="$API_URL/repos/$ROUTEX_REPO/releases/latest"
+		if download_retry "$alt_url" "$dest" "$retries"; then
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+signature_verification_active() {
+	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-auto}" pubkey=""
+	[ "$ALLOW_UNVERIFIED" != 1 ] || return 1
+	pubkey=$(resolve_signing_pubkey 2>/dev/null || true)
+	if [ "$req_sig" = "0" ] && [ -z "${ROUTEX_SIGNING_PUBKEY:-}" ]; then
+		return 1
+	fi
+	if [ "$req_sig" != 1 ] && [ -z "$pubkey" ]; then
+		return 1
+	fi
+	return 0
+}
+
+resolve_release() {
+	local src="" dsrc="" cand_ver="" srcs=""
+	RELEASE_JSON="$WORK/release.json"
+	RESOLVED_SOURCE=""
+
+	if [ -n "$TARGET_VERSION" ]; then
+		VERSION="$TARGET_VERSION"
+		return 0
+	fi
+
+	if [ "$SOURCE_MODE" = "offline" ]; then
+		step release "$(t 'Reading RouteX release metadata from offline directory' 'Чтение метаданных релиза RouteX из offline-каталога')"
+		if ! source_fetch_file "offline" "latest" "release.json" "$RELEASE_JSON"; then
+			diag "offline" "release" "release.json" "error=${LAST_FETCH_ERROR:-file_missing}"
+			fail 1 "$(t 'Failed to read release.json from offline directory (or specify --version)' 'Не удалось прочитать release.json из offline-каталога (или укажите --version)')"
+		fi
+		VERSION=$(parse_release_version "$RELEASE_JSON" 2>/dev/null || true)
+		[ -n "$VERSION" ] || fail 1 "$(t 'Could not determine release version from offline release.json' 'Не удалось определить версию релиза из offline release.json')"
+		RESOLVED_SOURCE="offline"
+		diag "offline" "release" "release.json" "result=ok version=$VERSION"
+		return 0
+	fi
+
+	step release "$(t 'Checking latest RouteX release' 'Проверка последнего релиза RouteX')"
+	srcs=$(source_list)
+	for src in $srcs; do
+		dsrc=$(source_display_name "$src")
+		rm -f "$RELEASE_JSON"
+		if source_fetch_file "$src" "latest" "release.json" "$RELEASE_JSON"; then
+			cand_ver=$(parse_release_version "$RELEASE_JSON" 2>/dev/null || true)
+			if [ -n "$cand_ver" ]; then
+				VERSION="$cand_ver"
+				RESOLVED_SOURCE="$src"
+				diag "$dsrc" "release" "release.json" "result=ok version=$VERSION"
+				return 0
+			fi
+			diag "$dsrc" "release" "release.json" "error=invalid_metadata"
+		else
+			diag "$dsrc" "release" "release.json" "error=${LAST_FETCH_ERROR:-download_failed}"
+		fi
+		if [ "$SOURCE_MODE" != "auto" ]; then
+			fail 1 "$(t 'Failed to fetch release metadata from source %s (%s)' 'Не удалось получить метаданные релиза из источника %s (%s)' "$dsrc" "${LAST_FETCH_ERROR:-download_failed}")"
+		fi
+	done
+
+	fail 1 "$(t 'Failed to determine latest RouteX release from all configured sources' 'Не удалось определить последний релиз RouteX ни из одного источника')" \
+		"$(t 'Check network connectivity, pass --mirror URL, or use --offline-dir PATH' 'Проверьте сеть, укажите --mirror URL или используйте --offline-dir PATH')"
 }
 
 asset_url() {
-	local name="$1"
-	if [ -n "$MIRROR" ]; then
-		printf '%s/%s/releases/download/%s/%s' "$MIRROR" "$ROUTEX_REPO" "$VERSION" "$name"
-	else
-		jsonfilter -i "$RELEASE_JSON" -e "@.assets[@.name=\"$name\"].browser_download_url" 2>/dev/null
-	fi
+	local name="$1" src="${ACTIVE_SOURCE:-${RESOLVED_SOURCE:-github}}"
+	source_build_url "$src" "$VERSION" "$name"
 }
 
 asset_url_for_version() {
-	local ver="$1" name="$2" rel_json="$3"
-	if [ -n "$MIRROR" ]; then
-		printf '%s/%s/releases/download/%s/%s' "$MIRROR" "$ROUTEX_REPO" "$ver" "$name"
-	else
-		jsonfilter -i "$rel_json" -e "@.assets[@.name=\"$name\"].browser_download_url" 2>/dev/null
+	local ver="$1" name="$2" src="${ACTIVE_SOURCE:-${RESOLVED_SOURCE:-github}}"
+	source_build_url "$src" "$ver" "$name"
+}
+
+ordered_sources_with_preferred() {
+	local pref="$1" all="" s=""
+	all=$(source_list)
+	if [ "$SOURCE_MODE" != "auto" ]; then
+		printf '%s\n' "$all"
+		return 0
 	fi
+	if [ -n "$pref" ]; then
+		printf '%s\n' "$pref"
+	fi
+	for s in $all; do
+		[ "$s" = "$pref" ] && continue
+		printf '%s\n' "$s"
+	done
+}
+
+fetch_verified_bundle() {
+	local ver="$1" dest_dir="$2" role="${3:-target}" need_app="${4:-1}" need_i18n="${5:-0}"
+	local pkg_backend="routex_${ver}.${EXT}"
+	local pkg_app="luci-app-routex_${ver}.${EXT}"
+	local pkg_i18n="luci-i18n-routex-ru_${ver}.${EXT}"
+	local pref_src="" srcs="" src="" dsrc=""
+	local sums_file="$dest_dir/SHA256SUMS" sig_file="$dest_dir/SHA256SUMS.sig"
+	local sig_req=0 fetch_ok=0
+
+	BUNDLE_PKG_BACKEND=""
+	BUNDLE_PKG_APP=""
+	BUNDLE_PKG_I18N=""
+
+	if signature_verification_active; then
+		sig_req=1
+	fi
+
+	if [ "$role" = "rollback" ]; then
+		pref_src="${ACTIVE_SOURCE:-$RESOLVED_SOURCE}"
+	else
+		pref_src="$RESOLVED_SOURCE"
+	fi
+	srcs=$(ordered_sources_with_preferred "$pref_src")
+
+	for src in $srcs; do
+		dsrc=$(source_display_name "$src")
+		rm -f "$sums_file" "$sig_file" "$dest_dir/$pkg_backend" "$dest_dir/$pkg_app" "$dest_dir/$pkg_i18n"
+
+		# 1. Fetch SHA256SUMS
+		if [ "$ALLOW_UNVERIFIED" != 1 ]; then
+			if ! source_fetch_file "$src" "$ver" "SHA256SUMS" "$sums_file"; then
+				diag "$dsrc" "download" "SHA256SUMS" "error=${LAST_FETCH_ERROR:-download_failed}"
+				if [ "$SOURCE_MODE" = "auto" ]; then
+					continue
+				fi
+				fail 1 "$(t 'Failed to download SHA256SUMS from %s (%s); refusing to install unverified packages' 'Не удалось скачать SHA256SUMS из %s (%s); установка непроверенных пакетов отменена' "$dsrc" "${LAST_FETCH_ERROR:-download_failed}")"
+			fi
+		else
+			source_fetch_file "$src" "$ver" "SHA256SUMS" "$sums_file" || rm -f "$sums_file"
+		fi
+
+		# 2. Fetch and cryptographically verify SHA256SUMS.sig (crypto failure aborts immediately, NO failover)
+		if [ "$sig_req" = 1 ]; then
+			if ! source_fetch_file "$src" "$ver" "SHA256SUMS.sig" "$sig_file"; then
+				diag "$dsrc" "download" "SHA256SUMS.sig" "error=${LAST_FETCH_ERROR:-download_failed}"
+				if [ "$SOURCE_MODE" = "auto" ]; then
+					continue
+				fi
+				verify_manifest_signature "$sums_file" "" "$role" "$dsrc"
+			fi
+			verify_manifest_signature "$sums_file" "$sig_file" "$role" "$dsrc"
+		elif [ -s "$sums_file" ]; then
+			if source_fetch_file "$src" "$ver" "SHA256SUMS.sig" "$sig_file"; then
+				verify_manifest_signature "$sums_file" "$sig_file" "$role" "$dsrc"
+			else
+				rm -f "$sig_file"
+			fi
+		fi
+
+		# 3. Fetch packages
+		if ! source_fetch_file "$src" "$ver" "$pkg_backend" "$dest_dir/$pkg_backend"; then
+			diag "$dsrc" "download" "$pkg_backend" "error=${LAST_FETCH_ERROR:-download_failed}"
+			if [ "$SOURCE_MODE" = "auto" ]; then
+				continue
+			fi
+			fail 1 "$(t 'Failed to download %s from %s (%s)' 'Не удалось скачать %s из %s (%s)' "$pkg_backend" "$dsrc" "${LAST_FETCH_ERROR:-download_failed}")"
+		fi
+
+		if [ "$need_app" = 1 ]; then
+			if ! source_fetch_file "$src" "$ver" "$pkg_app" "$dest_dir/$pkg_app"; then
+				diag "$dsrc" "download" "$pkg_app" "error=${LAST_FETCH_ERROR:-download_failed}"
+				if [ "$SOURCE_MODE" = "auto" ]; then
+					continue
+				fi
+				fail 1 "$(t 'Failed to download %s from %s (%s)' 'Не удалось скачать %s из %s (%s)' "$pkg_app" "$dsrc" "${LAST_FETCH_ERROR:-download_failed}")"
+			fi
+		fi
+
+		if [ "$need_i18n" = 1 ]; then
+			if ! source_fetch_file "$src" "$ver" "$pkg_i18n" "$dest_dir/$pkg_i18n"; then
+				diag "$dsrc" "download" "$pkg_i18n" "error=${LAST_FETCH_ERROR:-download_failed} optional=1"
+				if [ "$role" = "target" ]; then
+					warn "$(t 'Failed to download Russian translation %s' 'Не удалось скачать русский перевод %s' "$pkg_i18n")"
+				fi
+				rm -f "$dest_dir/$pkg_i18n"
+			fi
+		fi
+
+		# 4. Verify SHA-256 of every downloaded file (crypto failure aborts immediately, NO failover)
+		verify_checksum "$dest_dir/$pkg_backend" "$sums_file" "$dsrc"
+		if [ "$need_app" = 1 ]; then
+			verify_checksum "$dest_dir/$pkg_app" "$sums_file" "$dsrc"
+		fi
+		if [ -f "$dest_dir/$pkg_i18n" ]; then
+			verify_checksum "$dest_dir/$pkg_i18n" "$sums_file" "$dsrc"
+		fi
+		diag "$dsrc" "checksum" "$pkg_backend" "result=verified"
+
+		ACTIVE_SOURCE="$src"
+		BUNDLE_PKG_BACKEND="$dest_dir/$pkg_backend"
+		[ "$need_app" != 1 ] || BUNDLE_PKG_APP="$dest_dir/$pkg_app"
+		[ ! -f "$dest_dir/$pkg_i18n" ] || BUNDLE_PKG_I18N="$dest_dir/$pkg_i18n"
+		fetch_ok=1
+		break
+	done
+
+	[ "$fetch_ok" = 1 ] || return 1
+	return 0
 }
 
 verify_checksum_soft() {
@@ -2389,7 +3006,7 @@ verify_sig_with_pubkey() {
 }
 
 verify_manifest_signature() {
-	local sums="$1" sig="$2" role="${3:-target}" pubkey="" prev_pubkey="" vrc=0
+	local sums="$1" sig="$2" role="${3:-target}" dsrc="${4:-$(source_display_name "${ACTIVE_SOURCE:-${RESOLVED_SOURCE:-unknown}}")}" pubkey="" prev_pubkey="" vrc=0
 	local req_sig="${ROUTEX_REQUIRE_SIGNATURE:-auto}"
 
 	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
@@ -2406,21 +3023,27 @@ verify_manifest_signature() {
 		return 0
 	fi
 	if [ -z "$pubkey" ] || [ ! -s "$pubkey" ]; then
+		diag "$dsrc" "signature" "SHA256SUMS.sig" "error=missing_pubkey"
 		fail 1 "$(t 'Trusted signing public key is missing; refusing to install unverified manifest' 'Отсутствует доверенный публичный ключ подписи; установка отменена до изменения системы')"
 	fi
 	if [ -z "$sig" ] || [ ! -s "$sig" ]; then
-		fail 1 "$(t 'SHA256SUMS.sig signature file is missing or empty; refusing to install' 'Файл подписи SHA256SUMS.sig отсутствует или пуст; установка отменена')"
+		diag "$dsrc" "signature" "SHA256SUMS.sig" "error=missing_signature"
+		fail 1 "$(t 'SHA256SUMS.sig signature file is missing or empty; refusing to install' 'Файл подписи SHA256SUMS.sig отсутствует или пуст; установка отменена')" \
+			"$(t 'Strict signature verification is active: this is expected if the target release does not yet publish SHA256SUMS.sig' 'Включена строгая проверка подписи: это ожидаемое поведение, если целевой релиз ещё не содержит SHA256SUMS.sig')"
 	fi
 
 	vrc=0
 	verify_sig_with_pubkey "$sums" "$sig" "$pubkey" || vrc=$?
 	if [ "$vrc" = 0 ]; then
+		diag "$dsrc" "signature" "SHA256SUMS.sig" "result=verified"
 		return 0
 	fi
 	if [ "$vrc" = 2 ]; then
+		diag "$dsrc" "signature" "SHA256SUMS.sig" "error=missing_openssl"
 		fail 1 "$(t 'openssl is required to verify PEM manifest signature' 'Для проверки PEM-подписи манифеста требуется openssl')"
 	fi
 	if [ "$vrc" = 3 ]; then
+		diag "$dsrc" "signature" "SHA256SUMS.sig" "error=missing_verifier"
 		fail 1 "$(t 'No signature verification tool (usign/openssl) available' 'Отсутствует инструмент проверки подписи (usign/openssl)')"
 	fi
 
@@ -2431,10 +3054,12 @@ verify_manifest_signature() {
 		prev_pubkey="$ROUTEX_ROOT$ROUTEX_PREV_PUBKEY_PATH"
 		if [ -s "$prev_pubkey" ] && verify_sig_with_pubkey "$sums" "$sig" "$prev_pubkey"; then
 			log "info: Rollback manifest signature verified using previous rotated signing key ($prev_pubkey)"
+			diag "$dsrc" "signature" "SHA256SUMS.sig" "result=verified_prev_key"
 			return 0
 		fi
 	fi
 
+	diag "$dsrc" "signature" "SHA256SUMS.sig" "error=invalid_signature"
 	fail 1 "$(t 'Manifest signature verification failed (invalid signature or untrusted key)' 'Проверка подписи манифеста не пройдена (неверная подпись или неизвестный ключ)')"
 }
 
@@ -2828,8 +3453,6 @@ recover_interrupted_update() {
 
 prepare_update_rollback_bundle() {
 	local old_ver="$1" old_app_ver="$2" old_i18n_ver="$3"
-	local rb_rel_json="" rb_sums="" rb_sig="" rb_pkg_backend rb_pkg_app rb_pkg_i18n
-	local rb_url_backend rb_url_app rb_url_i18n rb_url_sums rb_url_sig
 	local sdir
 
 	ROLLBACK_READY=0
@@ -2867,66 +3490,17 @@ prepare_update_rollback_bundle() {
 		cp -f "$ROUTEX_ROOT/etc/routex/sing-box-version" "$ROLLBACK_CORE_VERSION" 2>/dev/null || ROLLBACK_CORE_VERSION=""
 	fi
 
-	if [ -z "$MIRROR" ]; then
-		rb_rel_json="$ROLLBACK_DIR/release.json"
-		if ! download_retry "$API_URL/repos/$ROUTEX_REPO/releases/tags/$old_ver" "$rb_rel_json"; then
-			fail 1 "$(t 'Cannot prepare rollback bundle for %s (release metadata unavailable); aborting before modifying system' 'Невозможно подготовить комплект восстановления для %s (метаданные релиза недоступны); обновление прервано до изменения системы' "$old_ver")"
-		fi
+	local need_rb_app=0 need_rb_i18n=0
+	[ -z "$old_app_ver" ] || need_rb_app=1
+	[ -z "$old_i18n_ver" ] || need_rb_i18n=1
+
+	if ! fetch_verified_bundle "$old_ver" "$ROLLBACK_DIR" "rollback" "$need_rb_app" "$need_rb_i18n"; then
+		fail 1 "$(t 'Cannot prepare rollback bundle for %s (rollback packages unavailable); aborting before modifying system' 'Невозможно подготовить комплект восстановления для %s (пакеты отката недоступны); обновление прервано до изменения системы' "$old_ver")"
 	fi
 
-	rb_pkg_backend="routex_${old_ver}.${EXT}"
-	rb_pkg_app="luci-app-routex_${old_ver}.${EXT}"
-	rb_pkg_i18n="luci-i18n-routex-ru_${old_ver}.${EXT}"
-
-	rb_url_backend=$(asset_url_for_version "$old_ver" "$rb_pkg_backend" "$rb_rel_json")
-	rb_url_app=$(asset_url_for_version "$old_ver" "$rb_pkg_app" "$rb_rel_json")
-	rb_url_i18n=$(asset_url_for_version "$old_ver" "$rb_pkg_i18n" "$rb_rel_json")
-	rb_url_sums=$(asset_url_for_version "$old_ver" "SHA256SUMS" "$rb_rel_json")
-	rb_url_sig=$(asset_url_for_version "$old_ver" "SHA256SUMS.sig" "$rb_rel_json")
-
-	if [ -z "$rb_url_backend" ] || ! download_retry "$rb_url_backend" "$ROLLBACK_DIR/$rb_pkg_backend"; then
-		fail 1 "$(t 'Cannot prepare rollback bundle: failed to download %s; aborting before modifying system' 'Невозможно подготовить комплект восстановления: не удалось скачать %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
-	fi
-	ROLLBACK_PKG_BACKEND="$ROLLBACK_DIR/$rb_pkg_backend"
-
-	if [ -n "$old_app_ver" ]; then
-		if [ -z "$rb_url_app" ] || ! download_retry "$rb_url_app" "$ROLLBACK_DIR/$rb_pkg_app"; then
-			fail 1 "$(t 'Cannot prepare rollback bundle: failed to download %s; aborting before modifying system' 'Невозможно подготовить комплект восстановления: не удалось скачать %s; обновление прервано до изменения системы' "$rb_pkg_app")"
-		fi
-		ROLLBACK_PKG_APP="$ROLLBACK_DIR/$rb_pkg_app"
-	fi
-
-	if [ -n "$old_i18n_ver" ] && [ -n "$rb_url_i18n" ]; then
-		if download_retry "$rb_url_i18n" "$ROLLBACK_DIR/$rb_pkg_i18n"; then
-			ROLLBACK_PKG_I18N="$ROLLBACK_DIR/$rb_pkg_i18n"
-		fi
-	fi
-
-	if [ -n "$rb_url_sums" ]; then
-		rb_sums="$ROLLBACK_DIR/SHA256SUMS"
-		if ! download_retry "$rb_url_sums" "$rb_sums"; then
-			rb_sums=""
-		fi
-	fi
-
-	if [ -n "$rb_url_sig" ] && [ -n "$rb_sums" ]; then
-		rb_sig="$ROLLBACK_DIR/SHA256SUMS.sig"
-		if ! download_retry "$rb_url_sig" "$rb_sig"; then
-			rb_sig=""
-		fi
-	fi
-	verify_manifest_signature "$rb_sums" "$rb_sig" "rollback"
-
-	if ! verify_checksum_soft "$ROLLBACK_PKG_BACKEND" "$rb_sums"; then
-		fail 1 "$(t 'Cannot verify rollback package %s; aborting before modifying system' 'Не удалось проверить контрольную сумму пакета восстановления %s; обновление прервано до изменения системы' "$rb_pkg_backend")"
-	fi
-	if [ -n "$ROLLBACK_PKG_APP" ] && ! verify_checksum_soft "$ROLLBACK_PKG_APP" "$rb_sums"; then
-		fail 1 "$(t 'Cannot verify rollback package %s; aborting before modifying system' 'Не удалось проверить контрольную сумму пакета восстановления %s; обновление прервано до изменения системы' "$rb_pkg_app")"
-	fi
-	if [ -n "$ROLLBACK_PKG_I18N" ] && ! verify_checksum_soft "$ROLLBACK_PKG_I18N" "$rb_sums"; then
-		rm -f "$ROLLBACK_PKG_I18N"
-		ROLLBACK_PKG_I18N=""
-	fi
+	ROLLBACK_PKG_BACKEND="$BUNDLE_PKG_BACKEND"
+	ROLLBACK_PKG_APP="$BUNDLE_PKG_APP"
+	ROLLBACK_PKG_I18N="$BUNDLE_PKG_I18N"
 
 	ROLLBACK_READY=1
 	if ! write_update_state "prepared"; then
@@ -3074,22 +3648,27 @@ compute_sha256() {
 }
 
 verify_checksum() {
-	local file="$1" sums="$2" name="${1##*/}" expected actual
+	local file="$1" sums="$2" dsrc="${3:-$(source_display_name "${ACTIVE_SOURCE:-${RESOLVED_SOURCE:-unknown}}")}" name="${1##*/}" expected actual
 	if [ "$ALLOW_UNVERIFIED" = 1 ]; then
 		warn "$(t 'Skipping SHA256 verification for %s (--allow-unverified)' 'Пропуск проверки SHA256 для %s (--allow-unverified)' "$name")"
 		return 0
 	fi
 	if [ -z "$sums" ] || [ ! -s "$sums" ]; then
+		diag "$dsrc" "checksum" "$name" "error=missing_manifest"
 		fail 1 "$(t 'SHA256SUMS manifest is missing or empty; refusing to install unverified %s' 'Файл SHA256SUMS отсутствует или пуст; установка непроверенного пакета %s отменена' "$name")" \
 			"$(t 'Ensure the release publishes SHA256SUMS or pass --allow-unverified only if you accept the risk' 'Убедитесь, что релиз содержит SHA256SUMS, либо передайте --allow-unverified на свой риск')"
 	fi
 	expected=$(awk -v n="$name" '$2 == n || $2 == "*" n { print tolower($1); exit }' "$sums")
 	if [ -z "$expected" ]; then
+		diag "$dsrc" "checksum" "$name" "error=missing_entry"
 		fail 1 "$(t 'No SHA256 entry found for %s in SHA256SUMS' 'В файле SHA256SUMS отсутствует запись для %s' "$name")"
 	fi
-	actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f') ||
+	actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f') || {
+		diag "$dsrc" "checksum" "$name" "error=missing_sha256_tool"
 		fail 1 "$(t 'Neither sha256sum nor openssl is available to verify %s' 'Не найдены sha256sum или openssl для проверки %s' "$name")"
+	}
 	if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+		diag "$dsrc" "checksum" "$name" "error=sha256_mismatch"
 		fail 1 "$(t 'Checksum mismatch for %s' 'Не совпала контрольная сумма для %s' "$name")"
 	fi
 }
@@ -4092,7 +4671,7 @@ apply_selected_core_engine() {
 
 do_install_or_update() {
 	local old_ver old_app_ver old_i18n_ver need_i18n=0 was_running=0 was_enabled=0
-	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
+	local pkg_backend pkg_app pkg_i18n
 	local cfg_backup="" restart_failed=0 rec_rc=0 migrator_lib="" confirm_rc=0
 
 	if [ "$FORKOP_PREVIEW_ONLY" = 1 ]; then
@@ -4101,23 +4680,9 @@ do_install_or_update() {
 		if [ -z "$migrator_lib" ]; then
 			resolve_release
 			pkg_backend="routex_${VERSION}.${EXT}"
-			url_backend=$(asset_url "$pkg_backend")
-			url_sums=$(asset_url "SHA256SUMS")
-			[ -n "$url_backend" ] || fail 1 "$(t 'Release %s does not contain packages for .%s' 'Релиз %s не содержит пакетов .%s' "$VERSION" "$EXT")"
 			step download "$(t 'Downloading RouteX %s package for migration preview' 'Загрузка пакета RouteX %s для предпросмотра миграции' "$VERSION")"
-			download_retry "$url_backend" "$WORK/$pkg_backend" || fail 1 "$(t 'Failed to download %s' 'Не удалось скачать %s' "$pkg_backend")"
-			if [ -n "$url_sums" ]; then
-				sums_file="$WORK/SHA256SUMS"
-				download_retry "$url_sums" "$sums_file" || sums_file=""
-			fi
-			local url_sig_prev sig_file_prev=""
-			url_sig_prev=$(asset_url "SHA256SUMS.sig")
-			if [ -n "$url_sig_prev" ] && [ -n "$sums_file" ]; then
-				sig_file_prev="$WORK/SHA256SUMS.sig"
-				download_retry "$url_sig_prev" "$sig_file_prev" || sig_file_prev=""
-			fi
-			verify_manifest_signature "$sums_file" "$sig_file_prev"
-			verify_checksum "$WORK/$pkg_backend" "$sums_file"
+			fetch_verified_bundle "$VERSION" "$WORK" "target" 0 0 ||
+				fail 1 "$(t 'Failed to download and verify %s from all configured sources' 'Не удалось скачать и проверить %s ни из одного источника' "$pkg_backend")"
 			migrator_lib=$(resolve_forkop_migrator_lib "$WORK/$pkg_backend" 2>/dev/null || true)
 		fi
 		[ -n "$migrator_lib" ] || fail 1 "$(t 'Failed to load Forkop migration engine from RouteX package' 'Не удалось загрузить модуль миграции Forkop из пакета RouteX')"
@@ -4195,40 +4760,10 @@ do_install_or_update() {
 	pkg_app="luci-app-routex_${VERSION}.${EXT}"
 	pkg_i18n="luci-i18n-routex-ru_${VERSION}.${EXT}"
 
-	url_backend=$(asset_url "$pkg_backend")
-	url_app=$(asset_url "$pkg_app")
-	url_i18n=$(asset_url "$pkg_i18n")
-	url_sums=$(asset_url "SHA256SUMS")
-
-	if [ -z "$url_backend" ] || [ -z "$url_app" ]; then
-		fail 1 "$(t 'Release %s does not contain packages for .%s' 'Релиз %s не содержит пакетов .%s' "$VERSION" "$EXT")"
-	fi
-
 	step download "$(t 'Downloading RouteX %s packages' 'Загрузка пакетов RouteX %s' "$VERSION")"
-	download_retry "$url_backend" "$WORK/$pkg_backend" || fail 1 "$(t 'Failed to download %s' 'Не удалось скачать %s' "$pkg_backend")"
-	download_retry "$url_app" "$WORK/$pkg_app" || fail 1 "$(t 'Failed to download %s' 'Не удалось скачать %s' "$pkg_app")"
-	if [ "$need_i18n" = 1 ] && [ -n "$url_i18n" ]; then
-		download_retry "$url_i18n" "$WORK/$pkg_i18n" || warn "$(t 'Failed to download Russian translation %s' 'Не удалось скачать русский перевод %s' "$pkg_i18n")"
-	fi
-
-	if [ -n "$url_sums" ]; then
-		sums_file="$WORK/SHA256SUMS"
-		if ! download_retry "$url_sums" "$sums_file"; then
-			sums_file=""
-		fi
-	fi
-	local url_sig sig_file=""
-	url_sig=$(asset_url "SHA256SUMS.sig")
-	if [ -n "$url_sig" ] && [ -n "$sums_file" ]; then
-		sig_file="$WORK/SHA256SUMS.sig"
-		if ! download_retry "$url_sig" "$sig_file"; then
-			sig_file=""
-		fi
-	fi
-	verify_manifest_signature "$sums_file" "$sig_file"
-	verify_checksum "$WORK/$pkg_backend" "$sums_file"
-	verify_checksum "$WORK/$pkg_app" "$sums_file"
-	[ ! -f "$WORK/$pkg_i18n" ] || verify_checksum "$WORK/$pkg_i18n" "$sums_file"
+	fetch_verified_bundle "$VERSION" "$WORK" "target" 1 "$need_i18n" ||
+		fail 1 "$(t 'Failed to download and verify RouteX %s packages from all configured sources' 'Не удалось скачать и проверить пакеты RouteX %s ни из одного источника' "$VERSION")" \
+			"$(t 'If strict signature verification is enabled and the release does not publish SHA256SUMS.sig yet, blocking installation is expected' 'Если включена строгая проверка подписи, а релиз ещё не содержит SHA256SUMS.sig, остановка установки является ожидаемым безопасным поведением')"
 
 	if [ "$FORKOP_PRESENT" = 1 ]; then
 		migrator_lib=$(resolve_forkop_migrator_lib "$WORK/$pkg_backend" 2>/dev/null || true)
