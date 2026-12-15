@@ -3,7 +3,7 @@ let common=require("core.common"),ip=require("core.ip"),connections=require("con
 const MARK=0x10000000,PORT=1605;
 const INBOUNDS=["router-tproxy-in","router-tproxy6-in"];
 function number(value,fallback) {
-	if(value==null)return fallback;
+	if(value==null || value=="")return fallback;
 	if(type(value)=="int")return value;
 	let text=lc(""+value),result=0;
 	if(match(text,/^0x[0-9a-f]+$/)) {

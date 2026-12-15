@@ -144,6 +144,8 @@ function show_help() {
 	print("    adblock_stats_tick      Ingest dnsmasq query log into Adblock stats\n");
 	print("    adblock_boot_sync       Restore Adblock rules and firewall after boot\n");
 	print("    adblock_watchdog        Verify and self-heal Adblock runtime state\n");
+	print("    migrate_forkop <preview|apply|rollback> [forkop_config] [--json] [--lang ru|en]\n");
+	print("                            Preview, apply, or roll back Forkop UCI 2.0.0 -> RouteX migration\n");
 }
 
 function command_spec(command) {
@@ -244,6 +246,7 @@ function command_spec(command) {
 		adblock_boot_sync: [ "adblock/adblock.uc", "boot-sync", 0 ],
 		adblock_watchdog: [ "adblock/adblock.uc", "watchdog", 0 ],
 		adblock_cleanup: [ "adblock/adblock.uc", "cleanup", 0 ],
+		migrate_forkop: [ "config/forkop_migration.uc", "cli", 6 ],
 		validate_nfqws_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws-strategy-json", 1 ],
 		validate_nfqws2_strategy_json: [ "diagnostics/runtime.uc", "validate-nfqws2-strategy-json", 1 ],
 		validate_byedpi_strategy_json: [ "providers/byedpi/validator.uc", "validate-json", 1 ],

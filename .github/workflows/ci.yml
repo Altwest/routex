@@ -27,7 +27,7 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
-          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh tests/test_adblock.sh
+          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh tests/test_adblock.sh tests/test_forkop_install.sh tests/test_forkop_migration.sh
           shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
           shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
 
@@ -52,6 +52,7 @@ jobs:
       - name: Test installer & ACL policies
         run: |
           ROUTEX_TEST_SCOPE=all dash tests/test_install.sh
+          dash tests/test_forkop_install.sh
           dash tests/test_acl.sh
 
       - name: Check branding consistency
@@ -79,4 +80,4 @@ jobs:
       - name: Run OpenWrt ucode, Adblock & installer tests (${{ matrix.openwrt }})
         run: |
           docker run --rm -e ROUTEX_TEST_SCOPE=openwrt -v "$PWD:/work" -w /work "${{ matrix.image }}" \
-            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_adblock.sh && sh tests/test_install.sh'
+            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_forkop_migration.sh && sh tests/test_adblock.sh && sh tests/test_install.sh'

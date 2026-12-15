@@ -1,20 +1,25 @@
 #!/bin/sh
 # shellcheck shell=dash
 #
-# Installs, updates, migrates (from Trafira), and removes RouteX on OpenWrt (opkg & apk).
+# Installs, updates, migrates (from Trafira and Forkop 2.0.0), and removes RouteX on OpenWrt (opkg & apk).
 #
 # Options:
-#   --core <engine>   Select routing core engine: sing-box or tachyon-core
-#   --sing-box        Use sing-box as the routing core engine
-#   --tachyon-core    Use tachyon-core (Dushnilin/tachyon-core) as the core engine
-#   --version <tag>   Install a specific release version instead of latest
-#   --no-i18n         Skip installing Russian LuCI translation
-#   --lang <ru|en>    Output language (default: auto from LuCI or ru)
-#   --uninstall          Remove RouteX packages (add --purge to remove /etc/config/routex)
-#   --purge              Remove RouteX configuration along with --uninstall
-#   --allow-unverified   Skip mandatory SHA256SUMS verification (not recommended)
-#   --quiet              Minimize package manager console output
-#   -h, --help           Show usage information
+#   --core <engine>         Select routing core engine: sing-box or tachyon-core
+#   --sing-box              Use sing-box as the routing core engine
+#   --tachyon-core          Use tachyon-core (Dushnilin/tachyon-core) as the core engine
+#   --version <tag>         Install a specific release version instead of latest
+#   --no-i18n               Skip installing Russian LuCI translation
+#   --lang <ru|en>          Output language (default: auto from LuCI or ru)
+#   --preview-forkop        Preview Forkop UCI 2.0.0 -> RouteX migration without modifying system
+#   --dry-run               Alias for --preview-forkop when Forkop is detected
+#   --migrate-forkop        Migrate installed Forkop UCI 2.0.0 configuration to RouteX
+#   --forkop-config <path>  Path to Forkop UCI config file (default: /etc/config/forkop)
+#   -y, --yes               Proceed without interactive confirmation prompt after preview
+#   --uninstall             Remove RouteX packages (add --purge to remove /etc/config/routex)
+#   --purge                 Remove RouteX configuration along with --uninstall
+#   --allow-unverified      Skip mandatory SHA256SUMS verification (not recommended)
+#   --quiet                 Minimize package manager console output
+#   -h, --help              Show usage information
 #
 # Environment:
 #   ROUTEX_REPO              GitHub repository (default: Altwest/routex)
@@ -40,7 +45,8 @@ LOCK_DIR="${ROUTEX_LOCK_DIR:-$ROUTEX_ROOT/var/lock/routex-install.lock}"
 
 OUR_PACKAGES="luci-i18n-routex-ru luci-app-routex routex"
 TRAFIRA_PACKAGES="luci-i18n-trafira-ru luci-app-trafira trafira"
-CONFLICT_PACKAGES="https-dns-proxy nextdns luci-app-passwall luci-app-passwall2 forkop podkop-plus podkop"
+FORKOP_PACKAGES="luci-i18n-forkop-ru luci-app-forkop forkop"
+CONFLICT_PACKAGES="https-dns-proxy nextdns luci-app-passwall luci-app-passwall2 podkop-plus podkop"
 
 BASE_DEPS="ca-bundle curl ucode ucode-mod-fs ucode-mod-uci kmod-inet-diag kmod-netlink-diag kmod-tun kmod-nft-tproxy coreutils-base64 bind-dig nftables kmod-nft-nat ip-full"
 
@@ -63,6 +69,34 @@ TRAFIRA_WAS_RUNNING=0
 TRAFIRA_WAS_ENABLED=0
 TRAFIRA_STOPPED=0
 TRAFIRA_MIGRATION_ACTIVE=0
+
+FORKOP_PREVIEW_ONLY=0
+FORKOP_MIGRATE_EXPLICIT=0
+FORKOP_CONFIG_PATH=""
+ASSUME_YES=0
+FORKOP_PRESENT=0
+FORKOP_WAS_RUNNING=0
+FORKOP_WAS_ENABLED=0
+FORKOP_STATE_WAS_RUNNING=0
+FORKOP_STATE_WAS_ENABLED=0
+FORKOP_STOPPED=0
+FORKOP_MIGRATION_ACTIVE=0
+FORKOP_INSTALLED_PKGS=""
+FORKOP_CORE_INSTALLED=0
+FORKOP_REMOVED_PKGS=0
+FORKOP_RB_DIR=""
+FORKOP_CREATED_ROUTEX_CFG=0
+FORKOP_PREV_ROUTEX_CFG=""
+FORKOP_PREV_ROUTEX_CFG_MODE=""
+FORKOP_CREATED_ROUTEX_DIR=0
+FORKOP_CONVERTED_CFG=""
+FORKOP_CONVERTED_MODEL=""
+FORKOP_STAGED_SIDE_EFFECTS=""
+FORKOP_ROLLBACK_CONFIRMED=0
+PREFLIGHT_CORE_SOURCE=""
+PREFLIGHT_CORE_BIN=""
+PREFLIGHT_CORE_SHA256=""
+PREFLIGHT_CORE_PKG_FILE=""
 
 PM=""
 EXT=""
@@ -390,6 +424,29 @@ safe_rm_rf_trafira_rb_dir() {
 	safe_rm_rf_under "$target" "$ROUTEX_ROOT/etc/routex"
 }
 
+expected_forkop_rb_dir() {
+	printf '%s' "$ROUTEX_ROOT/etc/routex/forkop-rollback"
+}
+
+validate_forkop_rb_dir() {
+	local raw="$1" expected target
+	[ -n "$raw" ] || return 1
+	path_has_unsafe_syntax "$raw" && return 1
+	target=$(strip_trailing_slashes "$raw")
+	expected=$(strip_trailing_slashes "$(expected_forkop_rb_dir)")
+	[ "$target" = "$expected" ] || return 1
+	validate_rm_target_under "$target" "$ROUTEX_ROOT/etc/routex"
+}
+
+safe_rm_rf_forkop_rb_dir() {
+	local target="$1"
+	if ! validate_forkop_rb_dir "$target"; then
+		warn "$(t 'Refusing unexpected Forkop rollback directory %s (expected %s)' 'Отказ от неожиданного каталога отката Forkop %s (ожидается %s)' "$target" "$(expected_forkop_rb_dir)")"
+		return 1
+	fi
+	safe_rm_rf_under "$target" "$ROUTEX_ROOT/etc/routex"
+}
+
 validate_owned_lock_dir() {
 	local target="$1" marker_name="$2"
 	local entry name
@@ -646,6 +703,23 @@ parse_args() {
 			QUIET=1
 			shift
 			;;
+		--preview-forkop | --dry-run)
+			FORKOP_PREVIEW_ONLY=1
+			shift
+			;;
+		--migrate-forkop)
+			FORKOP_MIGRATE_EXPLICIT=1
+			shift
+			;;
+		--forkop-config)
+			[ $# -ge 2 ] || fail 2 "$(t 'Option --forkop-config requires a file path' 'Параметру --forkop-config нужен путь к файлу')"
+			FORKOP_CONFIG_PATH="$2"
+			shift 2
+			;;
+		-y | --yes)
+			ASSUME_YES=1
+			shift
+			;;
 		-h | --help)
 			cat <<'EOF'
 RouteX installer / updater for OpenWrt
@@ -654,17 +728,22 @@ Usage:
   install.sh [options]
 
 Options:
-  --core <engine>    Select core engine: sing-box or tachyon-core
-  --sing-box         Install/use sing-box core
-  --tachyon-core     Install/use tachyon-core (Dushnilin/tachyon-core)
-  --version <x.y.z>  Install or update to a specific release tag
-  --no-i18n          Do not install luci-i18n-routex-ru
-  --lang <ru|en>     Set installer output language
-  --uninstall        Uninstall RouteX packages
-  --purge            Also remove /etc/config/routex and /etc/routex (with --uninstall)
-  --allow-unverified Skip mandatory SHA256SUMS verification (not recommended)
-  --quiet            Suppress verbose package manager output
-  -h, --help         Show this help
+  --core <engine>         Select core engine: sing-box or tachyon-core
+  --sing-box              Install/use sing-box core
+  --tachyon-core          Install/use tachyon-core (Dushnilin/tachyon-core)
+  --version <x.y.z>       Install or update to a specific release tag
+  --no-i18n               Do not install luci-i18n-routex-ru
+  --lang <ru|en>          Set installer output language
+  --preview-forkop        Preview Forkop UCI 2.0.0 -> RouteX migration without modifying system
+  --dry-run               Alias for --preview-forkop
+  --migrate-forkop        Migrate Forkop UCI 2.0.0 installation to RouteX
+  --forkop-config <path>  Path to Forkop UCI config file (default: /etc/config/forkop)
+  -y, --yes               Proceed without interactive confirmation prompt after preview
+  --uninstall             Uninstall RouteX packages
+  --purge                 Also remove /etc/config/routex and /etc/routex (with --uninstall)
+  --allow-unverified      Skip mandatory SHA256SUMS verification (not recommended)
+  --quiet                 Suppress verbose package manager output
+  -h, --help              Show this help
 EOF
 			exit 0
 			;;
@@ -1148,7 +1227,9 @@ rollback_trafira_migration() {
 			restore_pkgs="$TRAFIRA_MISSING_PKGS"
 		fi
 		for pkg in $restore_pkgs; do
-			if [ -s "$rb/files/${pkg}.tar" ]; then
+			if [ -s "$rb/files/${pkg}.tar.gz" ]; then
+				(cd "${ROUTEX_ROOT:-/}" && tar -xzf "$rb/files/${pkg}.tar.gz") >>"$LOG" 2>&1 || rb_ok=0
+			elif [ -s "$rb/files/${pkg}.tar" ]; then
 				(cd "${ROUTEX_ROOT:-/}" && tar -xf "$rb/files/${pkg}.tar") >>"$LOG" 2>&1 || rb_ok=0
 			fi
 		done
@@ -1266,6 +1347,912 @@ rollback_trafira_migration() {
 	TRAFIRA_REMOVED_PKGS=0
 	TRAFIRA_CREATED_ROUTEX_CFG=0
 	TRAFIRA_CREATED_ROUTEX_DIR=0
+}
+
+detect_forkop() {
+	local pkg cfg
+	FORKOP_PRESENT=0
+	FORKOP_WAS_RUNNING=0
+	FORKOP_WAS_ENABLED=0
+	FORKOP_STATE_WAS_RUNNING=0
+	FORKOP_STATE_WAS_ENABLED=0
+	FORKOP_STOPPED=0
+	FORKOP_MIGRATION_ACTIVE=0
+	FORKOP_INSTALLED_PKGS=""
+	FORKOP_CORE_INSTALLED=0
+	FORKOP_REMOVED_PKGS=0
+	FORKOP_RB_DIR=""
+	FORKOP_CREATED_ROUTEX_CFG=0
+	FORKOP_PREV_ROUTEX_CFG=""
+	FORKOP_PREV_ROUTEX_CFG_MODE=""
+	FORKOP_CREATED_ROUTEX_DIR=0
+	FORKOP_CONVERTED_CFG=""
+FORKOP_CONVERTED_MODEL=""
+	FORKOP_STAGED_SIDE_EFFECTS=""
+
+	for pkg in $FORKOP_PACKAGES; do
+		if [ -n "$(pkg_installed_version "$pkg")" ]; then
+			FORKOP_PRESENT=1
+			FORKOP_INSTALLED_PKGS="$FORKOP_INSTALLED_PKGS $pkg"
+		fi
+	done
+	if [ -n "$(pkg_installed_version "sing-box-forkop")" ]; then
+		FORKOP_CORE_INSTALLED=1
+	fi
+
+	cfg="${FORKOP_CONFIG_PATH:-$ROUTEX_ROOT/etc/config/forkop}"
+	if [ "$FORKOP_PRESENT" = 0 ]; then
+		if [ "$FORKOP_PREVIEW_ONLY" = 1 ] || [ "$FORKOP_MIGRATE_EXPLICIT" = 1 ]; then
+			FORKOP_PRESENT=1
+		else
+			# Leftover /etc/config/forkop after an already-completed migration must not
+			# re-trigger Forkop migration on ordinary RouteX updates.
+			if [ -n "$(pkg_installed_version routex)" ]; then
+				return 0
+			fi
+			if [ ! -f "$cfg" ]; then
+				return 0
+			fi
+			FORKOP_PRESENT=1
+		fi
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop" ]; then
+		if "$ROUTEX_ROOT/etc/init.d/forkop" status >>"$LOG" 2>&1; then
+			FORKOP_WAS_RUNNING=1
+		fi
+		if "$ROUTEX_ROOT/etc/init.d/forkop" enabled >>"$LOG" 2>&1; then
+			FORKOP_WAS_ENABLED=1
+		fi
+	fi
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop-state" ]; then
+		if "$ROUTEX_ROOT/etc/init.d/forkop-state" status >>"$LOG" 2>&1; then
+			FORKOP_STATE_WAS_RUNNING=1
+		fi
+		if "$ROUTEX_ROOT/etc/init.d/forkop-state" enabled >>"$LOG" 2>&1; then
+			FORKOP_STATE_WAS_ENABLED=1
+		fi
+	fi
+}
+
+extract_migrator_lib_from_pkg() {
+	local pkg_file="$1" out_dir="$WORK/migrator-pkg" tmp_dir="$WORK/migrator-tmp"
+	[ -n "$pkg_file" ] && [ -s "$pkg_file" ] || return 1
+
+	safe_rm_rf_under "$out_dir" "$WORK" || return 1
+	safe_rm_rf_under "$tmp_dir" "$WORK" || return 1
+	mkdir -p "$out_dir" "$tmp_dir" || return 1
+
+	case "$pkg_file" in
+	*.ipk)
+		if tar -xzf "$pkg_file" -C "$tmp_dir" >>"$LOG" 2>&1; then
+			:
+		elif command -v ar >/dev/null 2>&1 && (cd "$tmp_dir" && ar x "$pkg_file") >>"$LOG" 2>&1; then
+			:
+		else
+			return 1
+		fi
+		if [ -f "$tmp_dir/data.tar.gz" ]; then
+			tar -xzf "$tmp_dir/data.tar.gz" -C "$out_dir" >>"$LOG" 2>&1 || return 1
+		else
+			return 1
+		fi
+		;;
+	*.apk)
+		if command -v apk >/dev/null 2>&1 && apk extract --allow-untrusted --destination "$out_dir" "$pkg_file" >>"$LOG" 2>&1 &&
+			[ -f "$out_dir/usr/lib/routex/config/forkop_migration.uc" ]; then
+			:
+		elif tar -xzf "$pkg_file" -C "$out_dir" >>"$LOG" 2>&1 &&
+			[ -f "$out_dir/usr/lib/routex/config/forkop_migration.uc" ]; then
+			:
+		else
+			return 1
+		fi
+		;;
+	*)
+		return 1
+		;;
+	esac
+
+	if [ -f "$out_dir/usr/lib/routex/config/forkop_migration.uc" ]; then
+		printf '%s' "$out_dir/usr/lib/routex"
+		return 0
+	fi
+	return 1
+}
+
+resolve_forkop_migrator_lib() {
+	local pkg_file="${1:-}" extracted=""
+	if [ -n "${ROUTEX_MIGRATOR_LIB:-}" ] && [ -f "$ROUTEX_MIGRATOR_LIB/config/forkop_migration.uc" ]; then
+		printf '%s' "$ROUTEX_MIGRATOR_LIB"
+		return 0
+	fi
+	if [ -f "$ROUTEX_ROOT/usr/lib/routex/config/forkop_migration.uc" ]; then
+		printf '%s' "$ROUTEX_ROOT/usr/lib/routex"
+		return 0
+	fi
+	if [ -n "$pkg_file" ] && [ -s "$pkg_file" ]; then
+		extracted=$(extract_migrator_lib_from_pkg "$pkg_file") || return 1
+		printf '%s' "$extracted"
+		return 0
+	fi
+	return 1
+}
+
+effective_core_engine() {
+	if [ "${CORE_ENGINE:-}" = "tachyon-core" ]; then
+		printf 'tachyon-core'
+	else
+		printf 'sing-box'
+	fi
+}
+
+run_service_cmd_safe() {
+	local stage="$1"
+	shift
+	local out_file="${WORK:-/tmp}/svc-cmd.$$.out"
+	local rc=0
+	: >"$out_file"
+	chmod 0600 "$out_file" 2>/dev/null || true
+	"$@" >"$out_file" 2>&1 || rc=$?
+	rm -f "$out_file"
+	if [ "$rc" = 0 ]; then
+		log "service: stage=$stage exit_code=0"
+	else
+		log "error: stage=$stage exit_code=$rc"
+	fi
+	return "$rc"
+}
+
+stage_preflight_tachyon_core() {
+	local migrator_lib="$1"
+	local updater="$migrator_lib/components/updater.uc"
+	local stage_dir="$WORK/preflight-core"
+	local releases_json="$stage_dir/releases.json"
+	local release_json="$stage_dir/release.json"
+	local arch="" distrib_arch="" arch_suffix="" tag="" url="" name="" file=""
+	local tc_expected="" tc_digest="" tc_actual="" bin_found=""
+
+	[ -f "$updater" ] || return 1
+	rm -rf "$stage_dir"
+	mkdir -p "$stage_dir"
+	arch=$(uname -m)
+	distrib_arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" "$ROUTEX_ROOT/etc/openwrt_release" 2>/dev/null | head -n 1)
+	arch_suffix=$(ucode -L "$migrator_lib" "$updater" tachyon-core-arch-suffix "$arch" "$distrib_arch" 2>/dev/null || true)
+	[ -n "$arch_suffix" ] || return 1
+
+	if download_retry "$API_URL/repos/$TACHYON_CORE_REPO/releases?per_page=10" "$releases_json"; then
+		tag=$(ucode -L "$migrator_lib" "$updater" tachyon-core-release-tag <"$releases_json" 2>/dev/null || true)
+	fi
+	[ -n "$tag" ] || return 1
+
+	ucode -L "$migrator_lib" "$updater" release-by-tag "$tag" <"$releases_json" >"$release_json" 2>/dev/null || true
+	url=$(ucode -L "$migrator_lib" "$updater" tachyon-core-asset-url "$arch_suffix" "$EXT" <"$release_json" 2>/dev/null || true)
+	[ -n "$url" ] || return 1
+
+	name=${url##*/}
+	file="$stage_dir/$name"
+	download_retry "$url" "$file" || return 1
+
+	tc_expected=$(ucode -L "$migrator_lib" "$updater" release-asset-digest-by-url "$url" <"$release_json" 2>/dev/null || true)
+	if [ -z "$tc_expected" ] && command -v jsonfilter >/dev/null 2>&1; then
+		tc_digest=$(jsonfilter -i "$release_json" -e "@.assets[@.name=\"$name\"].digest" 2>/dev/null || true)
+		case "$tc_digest" in
+		sha256:*) tc_expected=$(printf '%s' "${tc_digest#sha256:}" | tr 'A-F' 'a-f') ;;
+		esac
+	fi
+	if [ -n "$tc_expected" ] && ! printf '%s\n' "$tc_expected" | grep -Eq '^[0-9a-f]{64}$'; then
+		tc_expected=""
+	fi
+	if [ -n "$tc_expected" ]; then
+		tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
+		[ "$tc_actual" = "$tc_expected" ] || {
+			rm -f "$file"
+			return 1
+		}
+	elif [ "$ALLOW_UNVERIFIED" != 1 ]; then
+		rm -f "$file"
+		return 1
+	fi
+
+	mkdir -p "$stage_dir/extract"
+	case "$name" in
+	*.tar.gz | *.tgz)
+		tar -xzf "$file" -C "$stage_dir/extract" >/dev/null 2>&1 || return 1
+		PREFLIGHT_CORE_PKG_FILE=""
+		;;
+	*.ipk)
+		tar -xzf "$file" -C "$stage_dir/extract" ./data.tar.gz >/dev/null 2>&1 ||
+			tar -xzf "$file" -C "$stage_dir/extract" data.tar.gz >/dev/null 2>&1 || return 1
+		tar -xzf "$stage_dir/extract/data.tar.gz" -C "$stage_dir/extract" >/dev/null 2>&1 || return 1
+		PREFLIGHT_CORE_PKG_FILE="$file"
+		;;
+	*.apk)
+		if command -v apk >/dev/null 2>&1 && apk extract --allow-untrusted --destination "$stage_dir/extract" "$file" >/dev/null 2>&1; then
+			:
+		else
+			tar -xzf "$file" -C "$stage_dir/extract" >/dev/null 2>&1 || return 1
+		fi
+		PREFLIGHT_CORE_PKG_FILE="$file"
+		;;
+	*)
+		return 1
+		;;
+	esac
+
+	if [ -f "$stage_dir/extract/usr/bin/tachyon-core" ]; then
+		bin_found="$stage_dir/extract/usr/bin/tachyon-core"
+	else
+		bin_found=$(find "$stage_dir/extract" -type f -path '*/bin/tachyon-core' 2>/dev/null | head -n 1)
+	fi
+	if [ -z "$bin_found" ]; then
+		bin_found=$(find "$stage_dir/extract" -maxdepth 2 -type f -name tachyon-core 2>/dev/null | head -n 1)
+	fi
+	[ -n "$bin_found" ] && [ -f "$bin_found" ] || return 1
+	cp -f "$bin_found" "$stage_dir/tachyon-core" || return 1
+	chmod 0755 "$stage_dir/tachyon-core" || return 1
+	PREFLIGHT_CORE_SOURCE="staged"
+	PREFLIGHT_CORE_BIN="$stage_dir/tachyon-core"
+	PREFLIGHT_CORE_SHA256=$(compute_sha256 "$PREFLIGHT_CORE_BIN" 2>/dev/null | tr 'A-F' 'a-f' || true)
+	[ -n "$PREFLIGHT_CORE_SHA256" ] || return 1
+	return 0
+}
+
+resolve_preflight_core_bin() {
+	local migrator_lib="${1:-}"
+	local core_choice="" found_bin=""
+	PREFLIGHT_CORE_SOURCE=""
+	PREFLIGHT_CORE_BIN=""
+	PREFLIGHT_CORE_SHA256=""
+	PREFLIGHT_CORE_PKG_FILE=""
+
+	core_choice=$(effective_core_engine)
+	if [ "$core_choice" = "tachyon-core" ]; then
+		if [ -x "$ROUTEX_ROOT/usr/bin/tachyon-core" ]; then
+			found_bin="$ROUTEX_ROOT/usr/bin/tachyon-core"
+		elif command -v tachyon-core >/dev/null 2>&1; then
+			found_bin=$(command -v tachyon-core)
+		fi
+		if [ -n "$found_bin" ] && [ -x "$found_bin" ]; then
+			PREFLIGHT_CORE_SOURCE="installed"
+			PREFLIGHT_CORE_BIN="$found_bin"
+			PREFLIGHT_CORE_SHA256=$(compute_sha256 "$found_bin" 2>/dev/null | tr 'A-F' 'a-f' || true)
+			[ -n "$PREFLIGHT_CORE_SHA256" ] || return 1
+			return 0
+		fi
+		if [ -n "$migrator_lib" ] && stage_preflight_tachyon_core "$migrator_lib"; then
+			return 0
+		fi
+		return 1
+	fi
+	if [ -x "$ROUTEX_ROOT/usr/bin/sing-box" ]; then
+		found_bin="$ROUTEX_ROOT/usr/bin/sing-box"
+	elif command -v sing-box >/dev/null 2>&1; then
+		found_bin=$(command -v sing-box)
+	fi
+	if [ -n "$found_bin" ] && [ -x "$found_bin" ]; then
+		PREFLIGHT_CORE_SOURCE="installed"
+		PREFLIGHT_CORE_BIN="$found_bin"
+		PREFLIGHT_CORE_SHA256=$(compute_sha256 "$found_bin" 2>/dev/null | tr 'A-F' 'a-f' || true)
+		[ -n "$PREFLIGHT_CORE_SHA256" ] || return 1
+		return 0
+	fi
+	return 1
+}
+
+preflight_validate_forkop_migration() {
+	local migrator_lib="$1"
+	local model_file="$FORKOP_CONVERTED_MODEL"
+	local preflight_sb="$WORK/preflight-sing-box.json"
+	local preflight_err="$WORK/preflight-check.err"
+	local core_choice="" core_bin="" core_ver="1.12.0" rc=0
+
+	core_choice=$(effective_core_engine)
+
+	if [ -z "$model_file" ] || [ ! -s "$model_file" ]; then
+		fail 1 "$(t 'Pre-flight check failed (stage=preflight_model, exit_code=1): converted model fixture is missing; Forkop remains untouched' 'Предварительная проверка не пройдена (stage=preflight_model, exit_code=1): отсутствует модель конфигурации; Forkop не изменён')"
+	fi
+
+	if [ ! -f "$migrator_lib/config/validator.uc" ]; then
+		fail 1 "$(t 'Pre-flight check failed (stage=preflight_validator_missing, exit_code=1): RouteX validator (config/validator.uc) is missing; Forkop remains untouched' 'Предварительная проверка не пройдена (stage=preflight_validator_missing, exit_code=1): отсутствует валидатор RouteX (config/validator.uc); Forkop не изменён')"
+	fi
+
+	if [ ! -f "$migrator_lib/singbox/generator.uc" ]; then
+		fail 1 "$(t 'Pre-flight check failed (stage=preflight_generator_missing, exit_code=1): RouteX config generator (singbox/generator.uc) is missing; Forkop remains untouched' 'Предварительная проверка не пройдена (stage=preflight_generator_missing, exit_code=1): отсутствует генератор конфигурации RouteX (singbox/generator.uc); Forkop не изменён')"
+	fi
+
+	if ! resolve_preflight_core_bin "$migrator_lib" || [ -z "$PREFLIGHT_CORE_BIN" ] || [ ! -x "$PREFLIGHT_CORE_BIN" ]; then
+		fail 1 "$(t 'Pre-flight check failed (stage=preflight_core_missing, core=%s, exit_code=1): selected core binary is unavailable before cutover; Forkop remains untouched' 'Предварительная проверка не пройдена (stage=preflight_core_missing, core=%s, exit_code=1): бинарник выбранного ядра недоступен до переключения; Forkop не изменён' "$core_choice")"
+	fi
+	core_bin="$PREFLIGHT_CORE_BIN"
+
+	step validate "$(t 'Pre-flight validating converted RouteX configuration' 'Предварительная проверка сконвертированной конфигурации RouteX')"
+	: >"$preflight_err"
+	chmod 0600 "$preflight_err" 2>/dev/null || true
+	rc=0
+	ROUTEX_LIB="$migrator_lib" ucode -L "$migrator_lib" "$migrator_lib/config/validator.uc" \
+		validate-runtime-fixture "$model_file" '{}' >"$preflight_err" 2>&1 || rc=$?
+	rm -f "$preflight_err"
+	if [ "$rc" != 0 ]; then
+		fail 1 "$(t 'Converted configuration failed RouteX pre-flight validation (stage=preflight_validate, exit_code=%s); Forkop remains untouched' 'Сконвертированная конфигурация не прошла предварительную проверку RouteX (stage=preflight_validate, exit_code=%s); Forkop не изменён' "$rc")"
+	fi
+
+	if [ "$core_choice" = "tachyon-core" ]; then
+		core_ver=$("$core_bin" version 2>/dev/null | head -n 1 | awk '{print $NF}')
+		[ -n "$core_ver" ] || core_ver="0.7.0"
+		core_ver="tachyon-core-$core_ver"
+	else
+		core_ver=$("$core_bin" version 2>/dev/null | awk '/version/{print $3; exit}')
+		[ -n "$core_ver" ] || core_ver="1.12.0"
+	fi
+
+	step core_check "$(t 'Generating temporary core config and running core check (%s) before stopping Forkop' 'Генерация временной конфигурации ядра и проверка ядром (%s) до остановки Forkop' "$core_choice")"
+	mkdir -p "$WORK/preflight-sb-tmp"
+	: >"$preflight_err"
+	chmod 0600 "$preflight_err" 2>/dev/null || true
+	rc=0
+	ROUTEX_LIB="$migrator_lib" TMP_SING_BOX_FOLDER="$WORK/preflight-sb-tmp" \
+		ucode -L "$migrator_lib" "$migrator_lib/singbox/generator.uc" \
+		generate-config-fixture "$model_file" "$preflight_sb" \
+		"192.168.1.1" "0" "0" "" "$core_ver" "check-only" >"$preflight_err" 2>&1 || rc=$?
+	rm -f "$preflight_err"
+	if [ "$rc" != 0 ] || [ ! -s "$preflight_sb" ]; then
+		[ "$rc" != 0 ] || rc=1
+		rm -f "$preflight_sb"
+		fail 1 "$(t 'Failed to generate RouteX core configuration during pre-flight check (stage=preflight_generate, core=%s, exit_code=%s); Forkop remains untouched' 'Не удалось сгенерировать конфигурацию ядра RouteX при предварительной проверке (stage=preflight_generate, core=%s, exit_code=%s); Forkop не изменён' "$core_choice" "$rc")"
+	fi
+	chmod 0600 "$preflight_sb" 2>/dev/null || true
+
+	: >"$preflight_err"
+	chmod 0600 "$preflight_err" 2>/dev/null || true
+	rc=0
+	"$core_bin" check -c "$preflight_sb" >"$preflight_err" 2>&1 || rc=$?
+	rm -f "$preflight_err" "$preflight_sb"
+	if [ "$rc" != 0 ]; then
+		fail 1 "$(t 'Core check rejected the converted configuration before stopping Forkop (stage=preflight_core_check, core=%s, exit_code=%s); Forkop remains untouched' 'Проверка ядром отклонила сконвертированную конфигурацию до остановки Forkop (stage=preflight_core_check, core=%s, exit_code=%s); Forkop не изменён' "$core_choice" "$rc")"
+	fi
+	info "$(t 'Pre-flight RouteX validation and core check (%s) passed' 'Предварительная валидация RouteX и проверка ядром (%s) пройдены' "$core_choice")"
+	return 0
+}
+
+run_forkop_preview_and_convert() {
+	local migrator_lib="$1" cfg="" lang_arg="en" rc=0
+	cfg="${FORKOP_CONFIG_PATH:-$ROUTEX_ROOT/etc/config/forkop}"
+	[ "$RU" = 1 ] && lang_arg="ru"
+
+	if ! command -v ucode >/dev/null 2>&1; then
+		fail 1 "$(t 'ucode is required to preview and convert Forkop configuration' 'Для предпросмотра и конвертации конфигурации Forkop требуется ucode')"
+	fi
+	if [ ! -f "$cfg" ]; then
+		fail 1 "$(t 'Forkop configuration file not found: %s' 'Файл конфигурации Forkop не найден: %s' "$cfg")"
+	fi
+
+	step preview "$(t 'Analyzing Forkop configuration and building migration preview' 'Анализ конфигурации Forkop и подготовка предпросмотра миграции')"
+	FORKOP_CONVERTED_CFG="$WORK/forkop-migrated.uci"
+	FORKOP_CONVERTED_MODEL="$WORK/forkop-model.json"
+	FORKOP_STAGED_SIDE_EFFECTS="$WORK/forkop-side-effects"
+	mkdir -p "$FORKOP_STAGED_SIDE_EFFECTS"
+
+	ucode -L "$migrator_lib" "$migrator_lib/config/forkop_migration.uc" convert "$cfg" \
+		--output "$FORKOP_CONVERTED_CFG" \
+		--model-out "$FORKOP_CONVERTED_MODEL" \
+		--report-json "$WORK/forkop-report.json" \
+		--staging-root "$FORKOP_STAGED_SIDE_EFFECTS" \
+		--lang "$lang_arg" || rc=$?
+
+	if [ "$rc" != 0 ] || [ ! -s "$FORKOP_CONVERTED_CFG" ]; then
+		fail 1 "$(t 'Forkop configuration migration aborted before modifying the system (see details above)' 'Миграция конфигурации Forkop прервана до изменения системы (подробности выше)')"
+	fi
+	chmod 0600 "$FORKOP_CONVERTED_CFG" "$FORKOP_CONVERTED_MODEL" 2>/dev/null || true
+
+	preflight_validate_forkop_migration "$migrator_lib"
+	return 0
+}
+
+confirm_forkop_migration() {
+	local answer=""
+	if [ "$FORKOP_PREVIEW_ONLY" = 1 ]; then
+		info "$(t 'Forkop migration preview complete; no system changes were made' 'Предпросмотр миграции Forkop завершён; изменения в систему не вносились')"
+		return 10
+	fi
+	if [ "$ASSUME_YES" = 1 ]; then
+		return 0
+	fi
+	if [ -t 0 ] && [ -t 1 ]; then
+		printf '\n%s [y/N]: ' "$(t 'Apply this Forkop -> RouteX migration now?' 'Применить эту миграцию Forkop -> RouteX сейчас?')"
+		read -r answer || answer=""
+		case "$answer" in
+		y | Y | yes | YES | д | Д | да | ДА) return 0 ;;
+		*)
+			info "$(t 'Migration cancelled by user; Forkop remains untouched' 'Миграция отменена пользователем; Forkop не изменён')"
+			return 10
+			;;
+		esac
+	elif [ -r /dev/tty ] && [ -t 1 ]; then
+		printf '\n%s [y/N]: ' "$(t 'Apply this Forkop -> RouteX migration now?' 'Применить эту миграцию Forkop -> RouteX сейчас?')"
+		read -r answer </dev/tty || answer=""
+		case "$answer" in
+		y | Y | yes | YES | д | Д | да | ДА) return 0 ;;
+		*)
+			info "$(t 'Migration cancelled by user; Forkop remains untouched' 'Миграция отменена пользователем; Forkop не изменён')"
+			return 10
+			;;
+		esac
+	elif [ "$FORKOP_MIGRATE_EXPLICIT" = 1 ]; then
+		return 0
+	else
+		fail 2 "$(t 'Forkop detected in non-interactive mode; review preview above and pass --migrate-forkop to apply' 'В неинтерактивном режиме обнаружен Forkop; проверьте предпросмотр выше и передайте --migrate-forkop для применения')"
+	fi
+}
+
+stage_forkop_offline_rollback() {
+	local rb pkg list_file tar_list p rel stage_pkgs=""
+	rb=$(expected_forkop_rb_dir)
+	safe_rm_rf_forkop_rb_dir "$rb" || return 1
+	mkdir -p "$rb/opkg-info" "$rb/files" || return 1
+
+	backup_pkg_db "$rb" || return 1
+
+	stage_pkgs="$FORKOP_INSTALLED_PKGS"
+
+	for pkg in $stage_pkgs; do
+		[ -n "$(pkg_installed_version "$pkg")" ] || continue
+		printf '%s %s\n' "$pkg" "$(pkg_installed_version "$pkg")" >>"$rb/packages.manifest"
+		tar_list="$rb/${pkg}.list"
+		: >"$tar_list"
+		if [ "$PM" = "opkg" ]; then
+			cp -a "$ROUTEX_ROOT/usr/lib/opkg/info/${pkg}."* "$rb/opkg-info/" 2>/dev/null || true
+			list_file="$ROUTEX_ROOT/usr/lib/opkg/info/${pkg}.list"
+			if [ -s "$list_file" ]; then
+				while IFS= read -r p; do
+					[ -n "$p" ] || continue
+					rel="${p#/}"
+					if [ -e "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						if [ ! -d "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+							printf '%s\n' "$rel" >>"$tar_list"
+						fi
+					fi
+				done <"$list_file"
+			fi
+		elif [ "$PM" = "apk" ]; then
+			apk info -L "$pkg" 2>/dev/null | sed '1d' | while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				rel="${p#/}"
+				if [ -e "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+					if [ ! -d "${ROUTEX_ROOT:-}/$rel" ] || [ -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						printf '%s\n' "$rel" >>"$tar_list"
+					fi
+				fi
+			done
+		fi
+		if [ -s "$tar_list" ]; then
+			if ! (cd "${ROUTEX_ROOT:-/}" && tar -czf "$rb/files/${pkg}.tar.gz" -T "$tar_list") >>"$LOG" 2>&1; then
+				safe_rm_rf_forkop_rb_dir "$rb" 2>/dev/null || true
+				return 1
+			fi
+		fi
+	done
+
+	local cfg="${FORKOP_CONFIG_PATH:-$ROUTEX_ROOT/etc/config/forkop}"
+	if [ -f "$cfg" ]; then
+		cp -p "$cfg" "$rb/forkop.config.bak" 2>/dev/null ||
+			cp -f "$cfg" "$rb/forkop.config.bak" || return 1
+	fi
+	if [ -d "$ROUTEX_ROOT/etc/forkop" ]; then
+		cp -a "$ROUTEX_ROOT/etc/forkop" "$rb/etc-forkop" 2>/dev/null || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/init.d/forkop" ]; then
+		cp -p "$ROUTEX_ROOT/etc/init.d/forkop" "$rb/forkop.init.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/init.d/forkop" "$rb/forkop.init.bak" || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/init.d/forkop-state" ]; then
+		cp -p "$ROUTEX_ROOT/etc/init.d/forkop-state" "$rb/forkop-state.init.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/init.d/forkop-state" "$rb/forkop-state.init.bak" || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input/forkop.nft" ]; then
+		cp -p "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input/forkop.nft" "$rb/forkop.nft.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input/forkop.nft" "$rb/forkop.nft.bak" || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/sing-box/config.json" ]; then
+		cp -p "$ROUTEX_ROOT/etc/sing-box/config.json" "$rb/sing-box.config.json.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/sing-box/config.json" "$rb/sing-box.config.json.bak" || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/config/sing-box" ]; then
+		cp -p "$ROUTEX_ROOT/etc/config/sing-box" "$rb/sing-box.uci.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/config/sing-box" "$rb/sing-box.uci.bak" || return 1
+	fi
+	if [ -f "$ROUTEX_ROOT/etc/config/dhcp" ]; then
+		cp -p "$ROUTEX_ROOT/etc/config/dhcp" "$rb/dhcp.config.bak" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/config/dhcp" "$rb/dhcp.config.bak" || return 1
+	fi
+
+	FORKOP_RB_DIR="$rb"
+	return 0
+}
+
+prepare_forkop_migration() {
+	local pkg routex_dir_existed=0 cfg=""
+	[ "$FORKOP_PRESENT" = 1 ] || return 0
+	if [ -z "$FORKOP_CONVERTED_CFG" ] || [ ! -s "$FORKOP_CONVERTED_CFG" ]; then
+		fail 1 "$(t 'Converted Forkop configuration is missing; aborting before modifying system' 'Сконвертированная конфигурация Forkop отсутствует; миграция прервана до изменения системы')"
+	fi
+
+	if [ -d "$ROUTEX_ROOT/etc/routex" ]; then
+		routex_dir_existed=1
+	fi
+
+	acquire_state_lock
+	step migrate "$(t 'Preparing migration from Forkop to RouteX' 'Подготовка переноса данных из Forkop в RouteX')"
+
+	if ! stage_forkop_offline_rollback; then
+		safe_rm_rf_forkop_rb_dir "$(expected_forkop_rb_dir)" 2>/dev/null || true
+		fail 1 "$(t 'Cannot prepare local offline rollback bundle for Forkop; aborting before modifying system' 'Невозможно подготовить локальный комплект восстановления Forkop; миграция прервана до изменения системы')"
+	fi
+
+	if [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		FORKOP_PREV_ROUTEX_CFG="$FORKOP_RB_DIR/routex.preexisting.config"
+		FORKOP_PREV_ROUTEX_CFG_MODE=$(file_mode_octal "$ROUTEX_ROOT/etc/config/routex")
+		cp -p "$ROUTEX_ROOT/etc/config/routex" "$FORKOP_PREV_ROUTEX_CFG" 2>/dev/null ||
+			cp -f "$ROUTEX_ROOT/etc/config/routex" "$FORKOP_PREV_ROUTEX_CFG" 2>/dev/null ||
+			fail 1 "$(t 'Failed to back up pre-existing /etc/config/routex before Forkop migration' 'Не удалось сохранить существующий /etc/config/routex перед миграцией Forkop')"
+		FORKOP_CREATED_ROUTEX_CFG=0
+	else
+		FORKOP_CREATED_ROUTEX_CFG=1
+	fi
+	if [ "$routex_dir_existed" = 0 ]; then
+		FORKOP_CREATED_ROUTEX_DIR=1
+	fi
+
+	FORKOP_MIGRATION_ACTIVE=1
+	if ! write_update_state "forkop_migrating"; then
+		fail 1 "$(t 'Failed to record Forkop migration state; aborting before modifying system' 'Не удалось записать состояние миграции Forkop; миграция прервана до изменения системы')"
+	fi
+
+	cfg="${FORKOP_CONFIG_PATH:-$ROUTEX_ROOT/etc/config/forkop}"
+	if [ -f "$cfg" ]; then
+		cp -f "$cfg" "$ROUTEX_ROOT/etc/config/forkop.routex-backup" 2>/dev/null || true
+	fi
+	mkdir -p "$ROUTEX_ROOT/etc/config"
+	if ! cp -f "$FORKOP_CONVERTED_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+		rollback_forkop_migration
+		cleanup_dual_rollback_state
+		fail 1 "$(t 'Failed to write converted /etc/config/routex' 'Не удалось записать сконвертированный /etc/config/routex')"
+	fi
+	chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+	info "$(t 'Converted Forkop UCI 2.0.0 -> /etc/config/routex' 'Конфигурация Forkop UCI 2.0.0 перенесена в /etc/config/routex')"
+
+	if [ -n "$FORKOP_STAGED_SIDE_EFFECTS" ] && [ -d "$FORKOP_STAGED_SIDE_EFFECTS/etc/routex" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/routex"
+		if ! cp -a "$FORKOP_STAGED_SIDE_EFFECTS/etc/routex/." "$ROUTEX_ROOT/etc/routex/" 2>/dev/null; then
+			rollback_forkop_migration
+			cleanup_dual_rollback_state
+			fail 1 "$(t 'Failed to apply migrated Forkop certificate/state files to /etc/routex' 'Не удалось скопировать перенесённые сертификаты/данные Forkop в /etc/routex')"
+		fi
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop" ]; then
+		if ! "$ROUTEX_ROOT/etc/init.d/forkop" stop >>"$LOG" 2>&1; then
+			rollback_forkop_migration
+			cleanup_dual_rollback_state
+			fail 4 "$(t 'Failed to stop Forkop service before migration' 'Не удалось остановить сервис Forkop перед миграцией')"
+		fi
+		FORKOP_STOPPED=1
+		if ! "$ROUTEX_ROOT/etc/init.d/forkop" disable >>"$LOG" 2>&1; then
+			rollback_forkop_migration
+			cleanup_dual_rollback_state
+			fail 4 "$(t 'Failed to disable Forkop autostart before migration' 'Не удалось отключить автозапуск Forkop перед миграцией')"
+		fi
+	fi
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop-state" ]; then
+		"$ROUTEX_ROOT/etc/init.d/forkop-state" stop >>"$LOG" 2>&1 || true
+		"$ROUTEX_ROOT/etc/init.d/forkop-state" disable >>"$LOG" 2>&1 || true
+	fi
+	if ! write_update_state "forkop_migrating"; then
+		rollback_forkop_migration
+		cleanup_dual_rollback_state
+		fail 1 "$(t 'Failed to update Forkop migration state' 'Не удалось обновить состояние миграции Forkop')"
+	fi
+
+	for pkg in luci-i18n-forkop-ru luci-app-forkop forkop; do
+		if [ -n "$(pkg_installed_version "$pkg")" ]; then
+			if ! pkg_remove "$pkg"; then
+				rollback_forkop_migration
+				cleanup_dual_rollback_state
+				fail 3 "$(t 'Failed to remove conflicting Forkop package %s before RouteX install' 'Не удалось удалить конфликтующий пакет Forkop %s перед установкой RouteX' "$pkg")"
+			fi
+			FORKOP_REMOVED_PKGS=1
+		fi
+	done
+
+	if ! write_update_state "forkop_removed"; then
+		rollback_forkop_migration
+		cleanup_dual_rollback_state
+		fail 1 "$(t 'Failed to record Forkop package removal state' 'Не удалось записать состояние удаления пакетов Forkop')"
+	fi
+}
+
+finalize_forkop_migration() {
+	local pkg
+	[ "$FORKOP_PRESENT" = 1 ] || return 0
+
+	for pkg in $FORKOP_PACKAGES; do
+		if [ -n "$(pkg_installed_version "$pkg")" ]; then
+			pkg_remove "$pkg" || warn "$(t 'Could not remove old Forkop package %s' 'Не удалось удалить старый пакет Forkop %s' "$pkg")"
+		fi
+	done
+	if [ -n "${FORKOP_RB_DIR:-}" ]; then
+		safe_rm_rf_forkop_rb_dir "$FORKOP_RB_DIR" 2>/dev/null || true
+		FORKOP_RB_DIR=""
+	fi
+}
+
+forkop_check_manifest_drift() {
+	local rb="$1"
+	local mpkg="" mver="" cur_ver="" list_file="" rel="" pkg_bad=0
+	FORKOP_MISSING_PKGS=""
+
+	if [ -n "$rb" ] && [ -s "$rb/packages.manifest" ]; then
+		while read -r mpkg mver; do
+			[ -n "$mpkg" ] || continue
+			pkg_bad=0
+			cur_ver=$(pkg_installed_version "$mpkg")
+			if [ -z "$cur_ver" ] || { [ -n "$mver" ] && [ "$cur_ver" != "$mver" ]; }; then
+				pkg_bad=1
+			elif [ -s "$rb/${mpkg}.list" ]; then
+				list_file="$rb/${mpkg}.list"
+				while IFS= read -r rel; do
+					[ -n "$rel" ] || continue
+					if [ ! -e "${ROUTEX_ROOT:-}/$rel" ] && [ ! -L "${ROUTEX_ROOT:-}/$rel" ]; then
+						pkg_bad=1
+						break
+					fi
+				done <"$list_file"
+			fi
+			if [ "$pkg_bad" = 1 ]; then
+				FORKOP_MISSING_PKGS="$FORKOP_MISSING_PKGS $mpkg"
+			fi
+		done <"$rb/packages.manifest"
+	else
+		for mpkg in $FORKOP_INSTALLED_PKGS; do
+			if [ -z "$(pkg_installed_version "$mpkg")" ]; then
+				FORKOP_MISSING_PKGS="$FORKOP_MISSING_PKGS $mpkg"
+			fi
+		done
+	fi
+
+	[ -n "$FORKOP_MISSING_PKGS" ]
+}
+
+rollback_forkop_migration() {
+	local pkg="" mver="" rb="${FORKOP_RB_DIR:-}" rb_ok=1 need_pkg_restore=0 restore_pkgs=""
+	local attempt=0 forkop_up=0 dhcp_restored=0 nft_restored=0
+	FORKOP_ROLLBACK_CONFIRMED=0
+	FORKOP_MISSING_PKGS=""
+	[ "$FORKOP_PRESENT" = 1 ] || return 0
+
+	if [ -n "$rb" ] && ! validate_forkop_rb_dir "$rb"; then
+		warn "$(t 'Refusing invalid Forkop rollback directory %s (expected %s)' 'Отказ от некорректного каталога отката Forkop %s (ожидается %s)' "$rb" "$(expected_forkop_rb_dir)")"
+		rb=""
+		FORKOP_RB_DIR=""
+		rb_ok=0
+	fi
+	if [ "$FORKOP_REMOVED_PKGS" = 1 ]; then
+		need_pkg_restore=1
+	fi
+	if forkop_check_manifest_drift "$rb"; then
+		need_pkg_restore=1
+	fi
+	if [ "${FORKOP_MIGRATION_ACTIVE:-0}" != 1 ] && [ "$FORKOP_STOPPED" != 1 ] && [ "$need_pkg_restore" != 1 ] && [ "$FORKOP_CREATED_ROUTEX_CFG" != 1 ] && [ "$FORKOP_CREATED_ROUTEX_DIR" != 1 ] && [ -z "${FORKOP_PREV_ROUTEX_CFG:-}" ]; then
+		FORKOP_ROLLBACK_CONFIRMED=1
+		return 0
+	fi
+
+	if ! write_update_state "rolling_back"; then
+		warn "$(t 'Failed to record rolling_back state in update journal; preserving rollback materials' 'Не удалось записать этап rolling_back в журнал состояния; материалы отката будут сохранены')"
+		rb_ok=0
+	fi
+	warn "$(t 'Rolling back to previous Forkop package and service state offline' 'Офлайн-откат к прежним пакетам, настройкам и состоянию сервиса Forkop')"
+
+	if [ "${ROLLBACK_READY:-0}" != 1 ]; then
+		if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
+			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+			"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
+		fi
+		for pkg in luci-i18n-routex-ru luci-app-routex routex; do
+			if [ -n "$(pkg_installed_version "$pkg")" ]; then
+				pkg_remove "$pkg" >>"$LOG" 2>&1 || true
+			fi
+		done
+	fi
+
+	if [ -n "$rb" ] && [ -f "$rb/dhcp.config.bak" ]; then
+		if [ ! -f "$ROUTEX_ROOT/etc/config/dhcp" ] || ! cmp -s "$rb/dhcp.config.bak" "$ROUTEX_ROOT/etc/config/dhcp" 2>/dev/null; then
+			cp -p "$rb/dhcp.config.bak" "$ROUTEX_ROOT/etc/config/dhcp" 2>/dev/null ||
+				cp -f "$rb/dhcp.config.bak" "$ROUTEX_ROOT/etc/config/dhcp" || rb_ok=0
+			dhcp_restored=1
+		fi
+	fi
+
+	if [ "$need_pkg_restore" = 1 ] && [ -n "$rb" ] && [ -d "$rb" ]; then
+		if [ "$FORKOP_REMOVED_PKGS" = 1 ]; then
+			restore_pkgs="$FORKOP_INSTALLED_PKGS"
+			if [ -s "$rb/packages.manifest" ]; then
+				restore_pkgs=""
+				while read -r pkg mver; do
+					[ -n "$pkg" ] || continue
+					restore_pkgs="$restore_pkgs $pkg"
+				done <"$rb/packages.manifest"
+			fi
+		else
+			restore_pkgs="$FORKOP_MISSING_PKGS"
+		fi
+		for pkg in $restore_pkgs; do
+			if [ -s "$rb/files/${pkg}.tar.gz" ]; then
+				(cd "${ROUTEX_ROOT:-/}" && tar -xzf "$rb/files/${pkg}.tar.gz") >>"$LOG" 2>&1 || rb_ok=0
+			elif [ -s "$rb/files/${pkg}.tar" ]; then
+				(cd "${ROUTEX_ROOT:-/}" && tar -xf "$rb/files/${pkg}.tar") >>"$LOG" 2>&1 || rb_ok=0
+			fi
+		done
+		if [ "$PM" = "opkg" ] && [ -d "$rb/opkg-info" ]; then
+			mkdir -p "$ROUTEX_ROOT/usr/lib/opkg/info"
+			cp -a "$rb/opkg-info/." "$ROUTEX_ROOT/usr/lib/opkg/info/" 2>/dev/null || true
+		fi
+		# shellcheck disable=SC2086
+		restore_pkg_db_exact "$rb" $restore_pkgs || rb_ok=0
+	fi
+
+	if [ -n "$rb" ] && [ -f "$rb/forkop.config.bak" ]; then
+		cp -p "$rb/forkop.config.bak" "$ROUTEX_ROOT/etc/config/forkop" 2>/dev/null ||
+			cp -f "$rb/forkop.config.bak" "$ROUTEX_ROOT/etc/config/forkop" || rb_ok=0
+	fi
+	if [ -n "$rb" ] && [ -d "$rb/etc-forkop" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/forkop"
+		cp -a "$rb/etc-forkop/." "$ROUTEX_ROOT/etc/forkop/" 2>/dev/null || true
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/forkop.init.bak" ] && [ ! -f "$ROUTEX_ROOT/etc/init.d/forkop" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/init.d"
+		cp -p "$rb/forkop.init.bak" "$ROUTEX_ROOT/etc/init.d/forkop" 2>/dev/null ||
+			cp -f "$rb/forkop.init.bak" "$ROUTEX_ROOT/etc/init.d/forkop" || true
+		chmod 0755 "$ROUTEX_ROOT/etc/init.d/forkop" 2>/dev/null || true
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/forkop-state.init.bak" ] && [ ! -f "$ROUTEX_ROOT/etc/init.d/forkop-state" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/init.d"
+		cp -p "$rb/forkop-state.init.bak" "$ROUTEX_ROOT/etc/init.d/forkop-state" 2>/dev/null ||
+			cp -f "$rb/forkop-state.init.bak" "$ROUTEX_ROOT/etc/init.d/forkop-state" || true
+		chmod 0755 "$ROUTEX_ROOT/etc/init.d/forkop-state" 2>/dev/null || true
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/forkop.nft.bak" ]; then
+		mkdir -p "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input"
+		cp -p "$rb/forkop.nft.bak" "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input/forkop.nft" 2>/dev/null ||
+			cp -f "$rb/forkop.nft.bak" "$ROUTEX_ROOT/usr/share/nftables.d/chain-pre/input/forkop.nft" || true
+		nft_restored=1
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/sing-box.config.json.bak" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/sing-box"
+		cp -p "$rb/sing-box.config.json.bak" "$ROUTEX_ROOT/etc/sing-box/config.json" 2>/dev/null ||
+			cp -f "$rb/sing-box.config.json.bak" "$ROUTEX_ROOT/etc/sing-box/config.json" || true
+	fi
+	if [ -n "$rb" ] && [ -f "$rb/sing-box.uci.bak" ]; then
+		mkdir -p "$ROUTEX_ROOT/etc/config"
+		cp -p "$rb/sing-box.uci.bak" "$ROUTEX_ROOT/etc/config/sing-box" 2>/dev/null ||
+			cp -f "$rb/sing-box.uci.bak" "$ROUTEX_ROOT/etc/config/sing-box" || true
+	fi
+
+	if [ "$FORKOP_CREATED_ROUTEX_CFG" = 1 ]; then
+		rm -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/config/forkop.routex-backup"
+	elif [ -n "${FORKOP_PREV_ROUTEX_CFG:-}" ] && [ -f "$FORKOP_PREV_ROUTEX_CFG" ]; then
+		if ! cp -p "$FORKOP_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+			cp -f "$FORKOP_PREV_ROUTEX_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || rb_ok=0
+			chmod "${FORKOP_PREV_ROUTEX_CFG_MODE:-0600}" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+		fi
+	fi
+
+	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
+	safe_rm_rf_under "$ROUTEX_ROOT/tmp/luci-modulecache" "$ROUTEX_ROOT/tmp" 2>/dev/null || true
+	if [ "$dhcp_restored" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/dnsmasq" ]; then
+		"$ROUTEX_ROOT/etc/init.d/dnsmasq" restart >>"$LOG" 2>&1 || true
+	fi
+	if [ "$nft_restored" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/firewall" ]; then
+		"$ROUTEX_ROOT/etc/init.d/firewall" reload >>"$LOG" 2>&1 || true
+	fi
+	if [ -x "$ROUTEX_ROOT/etc/init.d/rpcd" ]; then
+		"$ROUTEX_ROOT/etc/init.d/rpcd" reload >>"$LOG" 2>&1 || "$ROUTEX_ROOT/etc/init.d/rpcd" restart >>"$LOG" 2>&1 || true
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop-state" ]; then
+		if [ "$FORKOP_STATE_WAS_ENABLED" = 1 ]; then
+			"$ROUTEX_ROOT/etc/init.d/forkop-state" enable >>"$LOG" 2>&1 || rb_ok=0
+		else
+			"$ROUTEX_ROOT/etc/init.d/forkop-state" disable >>"$LOG" 2>&1 || true
+		fi
+		if [ "$FORKOP_STATE_WAS_RUNNING" = 1 ]; then
+			"$ROUTEX_ROOT/etc/init.d/forkop-state" start >>"$LOG" 2>&1 || rb_ok=0
+		fi
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/forkop" ]; then
+		if [ "$FORKOP_WAS_ENABLED" = 1 ]; then
+			if ! "$ROUTEX_ROOT/etc/init.d/forkop" enable >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to re-enable Forkop autostart during rollback' 'Не удалось восстановить автозапуск Forkop при откате')"
+				rb_ok=0
+			fi
+			if ! "$ROUTEX_ROOT/etc/init.d/forkop" enabled >>"$LOG" 2>&1; then
+				warn "$(t 'Forkop rollback verification failed: autostart is not enabled' 'Проверка отката Forkop не пройдена: автозапуск не включён')"
+				rb_ok=0
+			fi
+		else
+			if ! "$ROUTEX_ROOT/etc/init.d/forkop" disable >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to disable Forkop autostart during rollback' 'Не удалось отключить автозапуск Forkop при откате')"
+				rb_ok=0
+			fi
+			if "$ROUTEX_ROOT/etc/init.d/forkop" enabled >>"$LOG" 2>&1; then
+				warn "$(t 'Forkop rollback verification failed: autostart is still enabled' 'Проверка отката Forkop не пройдена: автозапуск всё ещё включён')"
+				rb_ok=0
+			fi
+		fi
+		if [ "$FORKOP_WAS_RUNNING" = 1 ]; then
+			if ! "$ROUTEX_ROOT/etc/init.d/forkop" start >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to restore Forkop service automatically' 'Не удалось автоматически восстановить сервис Forkop')"
+				rb_ok=0
+			else
+				forkop_up=0
+				attempt=0
+				while [ "$attempt" -lt 5 ]; do
+					if "$ROUTEX_ROOT/etc/init.d/forkop" status >>"$LOG" 2>&1; then
+						forkop_up=1
+						break
+					fi
+					attempt=$((attempt + 1))
+					[ "$attempt" -lt 5 ] && sleep 1
+				done
+				if [ "$forkop_up" != 1 ]; then
+					warn "$(t 'Forkop rollback verification failed: service is not running' 'Проверка отката Forkop не пройдена: сервис не запущен')"
+					rb_ok=0
+				fi
+			fi
+		elif "$ROUTEX_ROOT/etc/init.d/forkop" status >>"$LOG" 2>&1; then
+			if ! "$ROUTEX_ROOT/etc/init.d/forkop" stop >>"$LOG" 2>&1; then
+				warn "$(t 'Failed to stop Forkop service during rollback' 'Не удалось остановить сервис Forkop при откате')"
+				rb_ok=0
+			elif "$ROUTEX_ROOT/etc/init.d/forkop" status >>"$LOG" 2>&1; then
+				warn "$(t 'Forkop rollback verification failed: service is still running' 'Проверка отката Forkop не пройдена: сервис всё ещё запущен')"
+				rb_ok=0
+			fi
+		fi
+	elif [ "$FORKOP_WAS_RUNNING" = 1 ] || [ "$FORKOP_WAS_ENABLED" = 1 ]; then
+		warn "$(t 'Forkop rollback verification failed: /etc/init.d/forkop is missing' 'Проверка отката Forkop не пройдена: отсутствует /etc/init.d/forkop')"
+		rb_ok=0
+	fi
+
+	if forkop_check_manifest_drift "$rb"; then
+		rb_ok=0
+	fi
+	if [ "$rb_ok" = 1 ]; then
+		FORKOP_ROLLBACK_CONFIRMED=1
+		if [ "${ROLLBACK_READY:-0}" != 1 ]; then
+			if ! clear_update_state; then
+				FORKOP_ROLLBACK_CONFIRMED=0
+				warn "$(t 'Forkop rollback restored, but update state could not be cleared; preserving rollback materials in %s' 'Forkop восстановлен, но журнал состояния не удалось очистить; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
+			else
+				if [ -n "$rb" ]; then
+					safe_rm_rf_forkop_rb_dir "$rb" 2>/dev/null || true
+					FORKOP_RB_DIR=""
+				fi
+				if [ "$FORKOP_CREATED_ROUTEX_DIR" = 1 ]; then
+					safe_rm_rf_under "$ROUTEX_ROOT/etc/routex" "$ROUTEX_ROOT/etc" 2>/dev/null || true
+				fi
+			fi
+		fi
+		info "$(t 'Rollback result: restored previous Forkop state and verified service health' 'Результат отката: прежнее состояние Forkop восстановлено и подтверждено')"
+	else
+		FORKOP_ROLLBACK_CONFIRMED=0
+		warn "$(t 'Forkop rollback incomplete; preserving rollback materials in %s' 'Откат Forkop не подтверждён; материалы сохранены в %s' "${rb:-$(update_state_dir)}")"
+	fi
+	FORKOP_STOPPED=0
+	FORKOP_MIGRATION_ACTIVE=0
+	FORKOP_REMOVED_PKGS=0
+	FORKOP_CREATED_ROUTEX_CFG=0
+	FORKOP_CREATED_ROUTEX_DIR=0
 }
 
 check_conflicts() {
@@ -1496,7 +2483,7 @@ release_state_lock() {
 
 write_update_state() {
 	local phase="$1" sdir sfile tmpfile
-	if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "${TRAFIRA_PRESENT:-0}" != 1 ]; then
+	if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "${TRAFIRA_PRESENT:-0}" != 1 ] && [ "${FORKOP_PRESENT:-0}" != 1 ]; then
 		return 0
 	fi
 	sdir=$(update_state_dir)
@@ -1528,6 +2515,20 @@ write_update_state() {
 		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG:-}"
 		printf 'STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE=%s\n' "${TRAFIRA_PREV_ROUTEX_CFG_MODE:-}"
 		printf 'STATE_TRAFIRA_CREATED_ROUTEX_DIR=%s\n' "${TRAFIRA_CREATED_ROUTEX_DIR:-0}"
+		printf 'STATE_FORKOP_PRESENT=%s\n' "${FORKOP_PRESENT:-0}"
+		printf 'STATE_FORKOP_INSTALLED_PKGS=%s\n' "${FORKOP_INSTALLED_PKGS:-}"
+		printf 'STATE_FORKOP_CORE_INSTALLED=%s\n' "${FORKOP_CORE_INSTALLED:-0}"
+		printf 'STATE_FORKOP_WAS_RUNNING=%s\n' "${FORKOP_WAS_RUNNING:-0}"
+		printf 'STATE_FORKOP_WAS_ENABLED=%s\n' "${FORKOP_WAS_ENABLED:-0}"
+		printf 'STATE_FORKOP_STATE_WAS_RUNNING=%s\n' "${FORKOP_STATE_WAS_RUNNING:-0}"
+		printf 'STATE_FORKOP_STATE_WAS_ENABLED=%s\n' "${FORKOP_STATE_WAS_ENABLED:-0}"
+		printf 'STATE_FORKOP_STOPPED=%s\n' "${FORKOP_STOPPED:-0}"
+		printf 'STATE_FORKOP_REMOVED_PKGS=%s\n' "${FORKOP_REMOVED_PKGS:-0}"
+		printf 'STATE_FORKOP_RB_DIR=%s\n' "${FORKOP_RB_DIR:-}"
+		printf 'STATE_FORKOP_CREATED_ROUTEX_CFG=%s\n' "${FORKOP_CREATED_ROUTEX_CFG:-0}"
+		printf 'STATE_FORKOP_PREV_ROUTEX_CFG=%s\n' "${FORKOP_PREV_ROUTEX_CFG:-}"
+		printf 'STATE_FORKOP_PREV_ROUTEX_CFG_MODE=%s\n' "${FORKOP_PREV_ROUTEX_CFG_MODE:-}"
+		printf 'STATE_FORKOP_CREATED_ROUTEX_DIR=%s\n' "${FORKOP_CREATED_ROUTEX_DIR:-0}"
 	} >"$tmpfile" 2>/dev/null; then
 		rm -f "$tmpfile" 2>/dev/null || true
 		return 1
@@ -1598,6 +2599,16 @@ cleanup_dual_rollback_state() {
 			warn "$(t 'Rollback succeeded, but update state directory could not be cleared; preserving rollback materials' 'Откат выполнен, но каталог состояния обновления не удалось очистить; материалы отката сохранены')"
 		fi
 	fi
+	if [ "${ROLLBACK_READY:-0}" = 1 ] && [ "${FORKOP_PRESENT:-0}" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" = 1 ] && [ "${FORKOP_ROLLBACK_CONFIRMED:-0}" = 1 ]; then
+		if clear_update_state; then
+			if [ -n "${FORKOP_RB_DIR:-}" ]; then
+				safe_rm_rf_forkop_rb_dir "$FORKOP_RB_DIR" 2>/dev/null || true
+				FORKOP_RB_DIR=""
+			fi
+		else
+			warn "$(t 'Rollback succeeded, but update state directory could not be cleared; preserving rollback materials' 'Откат выполнен, но каталог состояния обновления не удалось очистить; материалы отката сохранены')"
+		fi
+	fi
 }
 
 recover_interrupted_update() {
@@ -1613,6 +2624,14 @@ recover_interrupted_update() {
 	local STATE_TRAFIRA_RB_DIR="" STATE_TRAFIRA_CREATED_ROUTEX_CFG=0
 	local STATE_TRAFIRA_PREV_ROUTEX_CFG="" STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE=""
 	local STATE_TRAFIRA_CREATED_ROUTEX_DIR=0
+	local STATE_FORKOP_PRESENT=0 STATE_FORKOP_INSTALLED_PKGS=""
+	local STATE_FORKOP_CORE_INSTALLED=0
+	local STATE_FORKOP_WAS_RUNNING=0 STATE_FORKOP_WAS_ENABLED=0
+	local STATE_FORKOP_STATE_WAS_RUNNING=0 STATE_FORKOP_STATE_WAS_ENABLED=0
+	local STATE_FORKOP_STOPPED=0 STATE_FORKOP_REMOVED_PKGS=0
+	local STATE_FORKOP_RB_DIR="" STATE_FORKOP_CREATED_ROUTEX_CFG=0
+	local STATE_FORKOP_PREV_ROUTEX_CFG="" STATE_FORKOP_PREV_ROUTEX_CFG_MODE=""
+	local STATE_FORKOP_CREATED_ROUTEX_DIR=0
 	local key val
 
 	sdir=$(update_state_dir)
@@ -1663,6 +2682,20 @@ recover_interrupted_update() {
 			STATE_TRAFIRA_PREV_ROUTEX_CFG) STATE_TRAFIRA_PREV_ROUTEX_CFG="$val" ;;
 			STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE) STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE="$val" ;;
 			STATE_TRAFIRA_CREATED_ROUTEX_DIR) STATE_TRAFIRA_CREATED_ROUTEX_DIR="$val" ;;
+			STATE_FORKOP_PRESENT) STATE_FORKOP_PRESENT="$val" ;;
+			STATE_FORKOP_INSTALLED_PKGS) STATE_FORKOP_INSTALLED_PKGS="$val" ;;
+			STATE_FORKOP_CORE_INSTALLED) STATE_FORKOP_CORE_INSTALLED="$val" ;;
+			STATE_FORKOP_WAS_RUNNING) STATE_FORKOP_WAS_RUNNING="$val" ;;
+			STATE_FORKOP_WAS_ENABLED) STATE_FORKOP_WAS_ENABLED="$val" ;;
+			STATE_FORKOP_STATE_WAS_RUNNING) STATE_FORKOP_STATE_WAS_RUNNING="$val" ;;
+			STATE_FORKOP_STATE_WAS_ENABLED) STATE_FORKOP_STATE_WAS_ENABLED="$val" ;;
+			STATE_FORKOP_STOPPED) STATE_FORKOP_STOPPED="$val" ;;
+			STATE_FORKOP_REMOVED_PKGS) STATE_FORKOP_REMOVED_PKGS="$val" ;;
+			STATE_FORKOP_RB_DIR) STATE_FORKOP_RB_DIR="$val" ;;
+			STATE_FORKOP_CREATED_ROUTEX_CFG) STATE_FORKOP_CREATED_ROUTEX_CFG="$val" ;;
+			STATE_FORKOP_PREV_ROUTEX_CFG) STATE_FORKOP_PREV_ROUTEX_CFG="$val" ;;
+			STATE_FORKOP_PREV_ROUTEX_CFG_MODE) STATE_FORKOP_PREV_ROUTEX_CFG_MODE="$val" ;;
+			STATE_FORKOP_CREATED_ROUTEX_DIR) STATE_FORKOP_CREATED_ROUTEX_DIR="$val" ;;
 			esac
 		done <"$sfile"
 		if [ -z "$STATE_ROUTEX_ROLLBACK_READY" ]; then
@@ -1678,8 +2711,12 @@ recover_interrupted_update() {
 		fi
 		return 0
 		;;
-	trafira_migrating | trafira_removed | installing | backend_installed | rolling_back)
-		warn "$(t 'Detected interrupted RouteX update (owner: %s, phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (владелец: %s, этап: %s); восстановление прежней версии %s' "$STATE_OWNER" "$STATE_PHASE" "${STATE_OLD_VER:-trafira}")"
+	trafira_migrating | trafira_removed | forkop_migrating | forkop_removed | installing | backend_installed | rolling_back)
+		local prev_label="${STATE_OLD_VER:-}"
+		if [ -z "$prev_label" ]; then
+			[ "${STATE_FORKOP_PRESENT:-0}" = 1 ] && prev_label="forkop" || prev_label="trafira"
+		fi
+		warn "$(t 'Detected interrupted RouteX update (owner: %s, phase: %s); recovering previous version %s' 'Обнаружено прерванное обновление RouteX (владелец: %s, этап: %s); восстановление прежней версии %s' "$STATE_OWNER" "$STATE_PHASE" "$prev_label")"
 		ROLLBACK_READY="${STATE_ROUTEX_ROLLBACK_READY:-0}"
 		ROLLBACK_DIR="$sdir/rollback"
 		ROLLBACK_OLD_VER="$STATE_OLD_VER"
@@ -1714,6 +2751,31 @@ recover_interrupted_update() {
 		TRAFIRA_PREV_ROUTEX_CFG_MODE="$STATE_TRAFIRA_PREV_ROUTEX_CFG_MODE"
 		TRAFIRA_CREATED_ROUTEX_DIR="${STATE_TRAFIRA_CREATED_ROUTEX_DIR:-0}"
 
+		FORKOP_PRESENT="${STATE_FORKOP_PRESENT:-0}"
+		FORKOP_INSTALLED_PKGS="$STATE_FORKOP_INSTALLED_PKGS"
+		FORKOP_CORE_INSTALLED="${STATE_FORKOP_CORE_INSTALLED:-0}"
+		FORKOP_WAS_RUNNING="${STATE_FORKOP_WAS_RUNNING:-0}"
+		FORKOP_WAS_ENABLED="${STATE_FORKOP_WAS_ENABLED:-0}"
+		FORKOP_STATE_WAS_RUNNING="${STATE_FORKOP_STATE_WAS_RUNNING:-0}"
+		FORKOP_STATE_WAS_ENABLED="${STATE_FORKOP_STATE_WAS_ENABLED:-0}"
+		FORKOP_STOPPED="${STATE_FORKOP_STOPPED:-0}"
+		FORKOP_REMOVED_PKGS="${STATE_FORKOP_REMOVED_PKGS:-0}"
+		if [ -n "$STATE_FORKOP_RB_DIR" ]; then
+			if validate_forkop_rb_dir "$STATE_FORKOP_RB_DIR"; then
+				FORKOP_RB_DIR="$STATE_FORKOP_RB_DIR"
+			else
+				warn "$(t 'Ignoring invalid STATE_FORKOP_RB_DIR from update journal: %s (expected %s)' 'Игнорируется некорректный STATE_FORKOP_RB_DIR из журнала обновления: %s (ожидается %s)' "$STATE_FORKOP_RB_DIR" "$(expected_forkop_rb_dir)")"
+				FORKOP_RB_DIR=""
+				rec_state_ok=0
+			fi
+		else
+			FORKOP_RB_DIR=""
+		fi
+		FORKOP_CREATED_ROUTEX_CFG="${STATE_FORKOP_CREATED_ROUTEX_CFG:-0}"
+		FORKOP_PREV_ROUTEX_CFG="$STATE_FORKOP_PREV_ROUTEX_CFG"
+		FORKOP_PREV_ROUTEX_CFG_MODE="$STATE_FORKOP_PREV_ROUTEX_CFG_MODE"
+		FORKOP_CREATED_ROUTEX_DIR="${STATE_FORKOP_CREATED_ROUTEX_DIR:-0}"
+
 		if [ "$ROLLBACK_READY" = 1 ]; then
 			rollback_failed_update "Recovered interrupted update (owner: $STATE_OWNER, phase: $STATE_PHASE)" "$STATE_WAS_RUNNING" "$STATE_WAS_ENABLED"
 		fi
@@ -1725,11 +2787,20 @@ recover_interrupted_update() {
 			fi
 			rollback_trafira_migration
 		fi
+		if [ "$FORKOP_PRESENT" = 1 ]; then
+			FORKOP_MIGRATION_ACTIVE=1
+			if ! write_update_state "rolling_back"; then
+				warn "$(t 'Failed to record rolling_back state during interrupted recovery; preserving rollback materials' 'Не удалось записать этап rolling_back при восстановлении; материалы отката будут сохранены')"
+				rec_state_ok=0
+			fi
+			rollback_forkop_migration
+		fi
 
 		rec_ok=1
 		[ "$rec_state_ok" = 1 ] || rec_ok=0
 		[ "$ROLLBACK_READY" = 1 ] && [ "${ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
 		[ "$TRAFIRA_PRESENT" = 1 ] && [ "${TRAFIRA_ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
+		[ "$FORKOP_PRESENT" = 1 ] && [ "${FORKOP_ROLLBACK_CONFIRMED:-0}" != 1 ] && rec_ok=0
 
 		if [ "$rec_ok" = 1 ]; then
 			if ! clear_update_state; then
@@ -1740,7 +2811,11 @@ recover_interrupted_update() {
 				safe_rm_rf_trafira_rb_dir "$TRAFIRA_RB_DIR" 2>/dev/null || true
 				TRAFIRA_RB_DIR=""
 			fi
-			info "$(t 'Interrupted update recovery completed; previous state (%s) is consistent' 'Восстановление после прерванного обновления завершено; прежнее состояние (%s) согласовано' "${STATE_OLD_VER:-trafira}")"
+			if [ -n "${FORKOP_RB_DIR:-}" ]; then
+				safe_rm_rf_forkop_rb_dir "$FORKOP_RB_DIR" 2>/dev/null || true
+				FORKOP_RB_DIR=""
+			fi
+			info "$(t 'Interrupted update recovery completed; previous state (%s) is consistent' 'Восстановление после прерванного обновления завершено; прежнее состояние (%s) согласовано' "$prev_label")"
 			return 2
 		fi
 		release_state_lock
@@ -2040,7 +3115,7 @@ verify_service_health() {
 	[ -n "$active_engine" ] || active_engine="$CORE_ENGINE"
 	if [ -s "$ROUTEX_ROOT/etc/sing-box/config.json" ]; then
 		if [ "$active_engine" = "tachyon-core" ]; then
-			if ! command -v tachyon-core >/dev/null 2>&1; then
+			if [ ! -x "$ROUTEX_ROOT/usr/bin/tachyon-core" ] && ! command -v tachyon-core >/dev/null 2>&1; then
 				log "error: active engine tachyon-core binary missing after restart"
 				return 1
 			fi
@@ -2499,7 +3574,99 @@ restore_pkg_db_exact() {
 	return 0
 }
 
+apply_preflight_pinned_tachyon_core() {
+	local actual_sha="" installed_sha="" target_bin="$ROUTEX_ROOT/usr/bin/tachyon-core"
+	local new_ver="" sb_pkg=""
+
+	if [ -z "$PREFLIGHT_CORE_SOURCE" ] || [ -z "$PREFLIGHT_CORE_BIN" ] || [ -z "$PREFLIGHT_CORE_SHA256" ]; then
+		warn "$(t 'Pre-flight pinned tachyon-core state is missing; refusing to re-resolve release during migration' 'Отсутствует зафиксированное состояние tachyon-core после предварительной проверки; повторное разрешение релиза при миграции запрещено')"
+		return 1
+	fi
+	if [ ! -x "$PREFLIGHT_CORE_BIN" ]; then
+		warn "$(t 'Pre-flight verified tachyon-core binary is no longer executable' 'Проверенный бинарник tachyon-core больше не доступен для запуска')"
+		return 1
+	fi
+
+	actual_sha=$(compute_sha256 "$PREFLIGHT_CORE_BIN" 2>/dev/null | tr 'A-F' 'a-f' || true)
+	if [ -z "$actual_sha" ] || [ "$actual_sha" != "$PREFLIGHT_CORE_SHA256" ]; then
+		warn "$(t 'Pre-flight verified tachyon-core binary SHA-256 changed before installation; aborting' 'SHA-256 проверенного бинарника tachyon-core изменился до установки; установка отменена')"
+		return 1
+	fi
+
+	step core "$(t 'Applying pre-flight verified Tachyon Core binary (no release re-resolution)' 'Применение проверенного бинарника Tachyon Core (без повторного разрешения релиза)')"
+
+	if [ "$PREFLIGHT_CORE_SOURCE" = "installed" ]; then
+		for sb_pkg in sing-box-forkop sing-box-extended sing-box-tiny sing-box; do
+			if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
+				pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
+			fi
+		done
+		rm -f "$ROUTEX_ROOT/usr/bin/sing-box" "$ROUTEX_ROOT/usr/lib/libcronet.so"
+		target_bin="$PREFLIGHT_CORE_BIN"
+		info "$(t 'Reusing pre-flight verified installed tachyon-core binary' 'Используется проверенный установленный бинарник tachyon-core')"
+	elif [ "$PREFLIGHT_CORE_SOURCE" = "staged" ]; then
+		for sb_pkg in sing-box-forkop sing-box-extended sing-box-tiny sing-box; do
+			if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
+				pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
+			fi
+		done
+		rm -f "$ROUTEX_ROOT/usr/bin/sing-box" "$ROUTEX_ROOT/usr/lib/libcronet.so"
+
+		if [ -n "$PREFLIGHT_CORE_PKG_FILE" ] && [ -s "$PREFLIGHT_CORE_PKG_FILE" ]; then
+			if ! pkg_install_files 1 "$PREFLIGHT_CORE_PKG_FILE"; then
+				warn "$(t 'Failed to install pre-flight verified tachyon-core package' 'Не удалось установить проверенный пакет tachyon-core')"
+				return 1
+			fi
+		else
+			mkdir -p "$ROUTEX_ROOT/usr/bin"
+			if ! cp -f "$PREFLIGHT_CORE_BIN" "$target_bin" || ! chmod 0755 "$target_bin"; then
+				warn "$(t 'Failed to install pre-flight verified /usr/bin/tachyon-core' 'Не удалось установить проверенный /usr/bin/tachyon-core')"
+				return 1
+			fi
+		fi
+
+		installed_sha=$(compute_sha256 "$target_bin" 2>/dev/null | tr 'A-F' 'a-f' || true)
+		if [ -z "$installed_sha" ] || [ "$installed_sha" != "$PREFLIGHT_CORE_SHA256" ]; then
+			warn "$(t 'Installed tachyon-core SHA-256 does not match pre-flight verified binary; aborting' 'SHA-256 установленного tachyon-core не совпадает с проверенным бинарником; установка отменена')"
+			return 1
+		fi
+	else
+		return 1
+	fi
+
+	if [ -x "$ROUTEX_ROOT/etc/init.d/tachyon-core" ]; then
+		"$ROUTEX_ROOT/etc/init.d/tachyon-core" stop >>"$LOG" 2>&1 || true
+		"$ROUTEX_ROOT/etc/init.d/tachyon-core" disable >>"$LOG" 2>&1 || true
+	fi
+
+	new_ver=$("$target_bin" version 2>/dev/null | head -n 1 | awk '{print $NF}')
+	[ -n "$new_ver" ] || new_ver="unknown"
+
+	mkdir -p "$ROUTEX_ROOT/etc/routex"
+	[ ! -s "$ROUTEX_ROOT/etc/config/routex" ] || cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
+
+	printf 'tachyon-core\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
+	printf '%s\n' "$new_ver" >"$ROUTEX_ROOT/etc/routex/sing-box-version"
+	if uci -q get routex.settings >/dev/null 2>&1; then
+		uci set routex.settings.core_engine='tachyon-core'
+		uci -q delete routex.settings.sing_box_pinned_version || true
+		uci -q delete routex.settings.sing_box_pinned_variant || true
+		uci commit routex
+	fi
+	if [ -f "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" ]; then
+		ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" configure-service >>"$LOG" 2>&1 || true
+		ucode -L "$ROUTEX_ROOT/usr/lib/routex" "$ROUTEX_ROOT/usr/lib/routex/singbox/runtime.uc" prepare-service-disabled >>"$LOG" 2>&1 || true
+	fi
+	rm -f "$ROUTEX_ROOT/tmp/routex.latest-version.cache" "$ROUTEX_ROOT/tmp/routex/system-info.json" "$ROUTEX_ROOT/var/run/routex/system-info.json" "$ROUTEX_ROOT/var/run/routex/ui-state/"* "$ROUTEX_ROOT/tmp/run/routex/ui-state/"* "$ROUTEX_ROOT/tmp/routex-bytecode/"* 2>/dev/null || true
+	info "$(t 'Tachyon Core %s configured as active engine (verified SHA-256: %s)' 'Tachyon Core %s выбран активным ядром (проверенный SHA-256: %s)' "$new_ver" "$PREFLIGHT_CORE_SHA256")"
+	return 0
+}
+
 install_tachyon_core_binary() {
+	if [ "$FORKOP_PRESENT" = 1 ]; then
+		apply_preflight_pinned_tachyon_core
+		return $?
+	fi
 	local releases_json="$WORK/tachyon-core-releases.json"
 	local release_json="$WORK/tachyon-core-release.json"
 	local updater="$ROUTEX_ROOT/usr/lib/routex/components/updater.uc"
@@ -2654,9 +3821,9 @@ install_tachyon_core_binary() {
 			stopped_for_switch=1
 		fi
 
-		if command -v sing-box >/dev/null 2>&1 || [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ] || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ]; then
+		if command -v sing-box >/dev/null 2>&1 || [ -f "$ROUTEX_ROOT/usr/bin/sing-box" ] || [ -n "$(pkg_installed_version sing-box)" ] || [ -n "$(pkg_installed_version sing-box-tiny)" ] || [ -n "$(pkg_installed_version sing-box-extended)" ] || [ -n "$(pkg_installed_version sing-box-forkop)" ]; then
 			local sb_pkg
-			for sb_pkg in sing-box-extended sing-box-tiny sing-box; do
+			for sb_pkg in sing-box-forkop sing-box-extended sing-box-tiny sing-box; do
 				if [ -n "$(pkg_installed_version "$sb_pkg")" ]; then
 					prev_sb_pkg="$sb_pkg"
 					pkg_remove "$sb_pkg" >>"$LOG" 2>&1 || true
@@ -2888,6 +4055,8 @@ install_sing_box_core_package() {
 			printf 'tiny\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		elif pkg_installed_version "sing-box-extended" | grep -q .; then
 			printf 'extended\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
+		elif pkg_installed_version "sing-box-forkop" | grep -q .; then
+			printf 'stable\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		else
 			printf 'stable\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
 		fi
@@ -2909,7 +4078,7 @@ install_sing_box_core_package() {
 }
 
 apply_selected_core_engine() {
-	if [ "$CORE_ENGINE" = "tachyon-core" ]; then
+	if [ "$(effective_core_engine)" = "tachyon-core" ]; then
 		if ! install_tachyon_core_binary; then
 			if [ "${CORE_ENGINE_EXPLICIT:-0}" = 1 ]; then
 				return 1
@@ -2924,7 +4093,38 @@ apply_selected_core_engine() {
 do_install_or_update() {
 	local old_ver old_app_ver old_i18n_ver need_i18n=0 was_running=0 was_enabled=0
 	local pkg_backend pkg_app pkg_i18n url_backend url_app url_i18n url_sums sums_file=""
-	local cfg_backup="" restart_failed=0 rec_rc=0
+	local cfg_backup="" restart_failed=0 rec_rc=0 migrator_lib="" confirm_rc=0
+
+	if [ "$FORKOP_PREVIEW_ONLY" = 1 ]; then
+		detect_forkop
+		migrator_lib=$(resolve_forkop_migrator_lib "" 2>/dev/null || true)
+		if [ -z "$migrator_lib" ]; then
+			resolve_release
+			pkg_backend="routex_${VERSION}.${EXT}"
+			url_backend=$(asset_url "$pkg_backend")
+			url_sums=$(asset_url "SHA256SUMS")
+			[ -n "$url_backend" ] || fail 1 "$(t 'Release %s does not contain packages for .%s' 'Релиз %s не содержит пакетов .%s' "$VERSION" "$EXT")"
+			step download "$(t 'Downloading RouteX %s package for migration preview' 'Загрузка пакета RouteX %s для предпросмотра миграции' "$VERSION")"
+			download_retry "$url_backend" "$WORK/$pkg_backend" || fail 1 "$(t 'Failed to download %s' 'Не удалось скачать %s' "$pkg_backend")"
+			if [ -n "$url_sums" ]; then
+				sums_file="$WORK/SHA256SUMS"
+				download_retry "$url_sums" "$sums_file" || sums_file=""
+			fi
+			local url_sig_prev sig_file_prev=""
+			url_sig_prev=$(asset_url "SHA256SUMS.sig")
+			if [ -n "$url_sig_prev" ] && [ -n "$sums_file" ]; then
+				sig_file_prev="$WORK/SHA256SUMS.sig"
+				download_retry "$url_sig_prev" "$sig_file_prev" || sig_file_prev=""
+			fi
+			verify_manifest_signature "$sums_file" "$sig_file_prev"
+			verify_checksum "$WORK/$pkg_backend" "$sums_file"
+			migrator_lib=$(resolve_forkop_migrator_lib "$WORK/$pkg_backend" 2>/dev/null || true)
+		fi
+		[ -n "$migrator_lib" ] || fail 1 "$(t 'Failed to load Forkop migration engine from RouteX package' 'Не удалось загрузить модуль миграции Forkop из пакета RouteX')"
+		run_forkop_preview_and_convert "$migrator_lib"
+		info "$(t 'Forkop migration preview complete; no system changes were made' 'Предпросмотр миграции Forkop завершён; изменения в систему не вносились')"
+		return 0
+	fi
 
 	recover_interrupted_update || rec_rc=$?
 	if [ "$rec_rc" = 2 ]; then
@@ -2938,7 +4138,7 @@ do_install_or_update() {
 	select_core_engine
 	resolve_release
 
-	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$old_app_ver" ]; then
+	if [ -n "$old_ver" ] && [ "$(vercmp "$old_ver" "$VERSION")" = 0 ] && [ -n "$old_app_ver" ] && [ "$FORKOP_MIGRATE_EXPLICIT" != 1 ]; then
 		info "$(t 'RouteX %s is already installed and up to date' 'RouteX %s уже установлен и актуален' "$VERSION")"
 		if [ "$CORE_ENGINE_EXPLICIT" = 1 ]; then
 			if [ -x "$ROUTEX_ROOT/etc/init.d/routex" ] && "$ROUTEX_ROOT/etc/init.d/routex" status >>"$LOG" 2>&1; then
@@ -2983,6 +4183,13 @@ do_install_or_update() {
 	if [ "$TRAFIRA_WAS_ENABLED" = 1 ]; then
 		was_enabled=1
 	fi
+	detect_forkop
+	if [ "$FORKOP_WAS_RUNNING" = 1 ]; then
+		was_running=1
+	fi
+	if [ "$FORKOP_WAS_ENABLED" = 1 ]; then
+		was_enabled=1
+	fi
 
 	pkg_backend="routex_${VERSION}.${EXT}"
 	pkg_app="luci-app-routex_${VERSION}.${EXT}"
@@ -3023,6 +4230,18 @@ do_install_or_update() {
 	verify_checksum "$WORK/$pkg_app" "$sums_file"
 	[ ! -f "$WORK/$pkg_i18n" ] || verify_checksum "$WORK/$pkg_i18n" "$sums_file"
 
+	if [ "$FORKOP_PRESENT" = 1 ]; then
+		migrator_lib=$(resolve_forkop_migrator_lib "$WORK/$pkg_backend" 2>/dev/null || true)
+		[ -n "$migrator_lib" ] || fail 1 "$(t 'Failed to load Forkop migration engine from RouteX package' 'Не удалось загрузить модуль миграции Forkop из пакета RouteX')"
+		run_forkop_preview_and_convert "$migrator_lib"
+		confirm_forkop_migration || confirm_rc=$?
+		if [ "$confirm_rc" = 10 ]; then
+			return 0
+		elif [ "$confirm_rc" != 0 ]; then
+			exit "$confirm_rc"
+		fi
+	fi
+
 	ensure_dependencies
 
 	UPDATE_WAS_RUNNING="$was_running"
@@ -3037,6 +4256,7 @@ do_install_or_update() {
 	fi
 
 	prepare_trafira_migration
+	prepare_forkop_migration
 
 	local pre_install_pubkey=""
 	if [ -s "$ROUTEX_ROOT$ROUTEX_DEFAULT_PUBKEY_PATH" ]; then
@@ -3046,9 +4266,10 @@ do_install_or_update() {
 
 	step install "$(t 'Installing RouteX packages' 'Установка пакетов RouteX')"
 	if ! write_update_state "installing"; then
-		if [ "$TRAFIRA_PRESENT" = 1 ]; then
+		if [ "$TRAFIRA_PRESENT" = 1 ] || [ "$FORKOP_PRESENT" = 1 ]; then
 			rollback_failed_update "Failed to persist installing state in update journal" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			rollback_forkop_migration
 			cleanup_dual_rollback_state
 		fi
 		fail 1 "$(t 'Failed to persist installing state in update journal; aborting before installing packages' 'Не удалось записать этап установки в журнал состояния; операция прервана до установки пакетов')"
@@ -3058,6 +4279,7 @@ do_install_or_update() {
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app" "$WORK/$pkg_i18n"; then
 				rollback_failed_update "Failed to install $pkg_backend, $pkg_app, $pkg_i18n" "$was_running" "$was_enabled"
 				rollback_trafira_migration
+				rollback_forkop_migration
 				cleanup_dual_rollback_state
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
@@ -3065,6 +4287,7 @@ do_install_or_update() {
 			if ! pkg_install_files 1 "$WORK/$pkg_backend" "$WORK/$pkg_app"; then
 				rollback_failed_update "Failed to install $pkg_backend, $pkg_app" "$was_running" "$was_enabled"
 				rollback_trafira_migration
+				rollback_forkop_migration
 				cleanup_dual_rollback_state
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
@@ -3073,18 +4296,21 @@ do_install_or_update() {
 		if ! pkg_install_files 1 "$WORK/$pkg_backend"; then
 			rollback_failed_update "Failed to install $pkg_backend" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			rollback_forkop_migration
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_backend")"
 		fi
 		if ! write_update_state "backend_installed"; then
 			rollback_failed_update "Failed to persist backend_installed state after installing $pkg_backend" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			rollback_forkop_migration
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to persist backend_installed state in update journal' 'Не удалось записать этап backend_installed в журнал состояния')"
 		fi
 		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
 			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
+			rollback_forkop_migration
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
 		fi
@@ -3106,16 +4332,23 @@ do_install_or_update() {
 		killall -HUP rpcd >>"$LOG" 2>&1 || true
 	fi
 
-	apply_selected_core_engine
+	if ! apply_selected_core_engine; then
+		if [ "$FORKOP_PRESENT" = 1 ]; then
+			rollback_failed_update "Failed to configure selected core engine" "$was_running" "$was_enabled"
+			rollback_forkop_migration
+			cleanup_dual_rollback_state
+			fail 3 "$(t 'Failed to configure selected core engine; rolled back to Forkop' 'Не удалось настроить выбранное ядро; выполнен откат к Forkop')"
+		fi
+	fi
 
 	if [ "$was_enabled" = 1 ] && [ -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
-		"$ROUTEX_ROOT/etc/init.d/routex" enable >>"$LOG" 2>&1 ||
+		run_service_cmd_safe "routex_enable" "$ROUTEX_ROOT/etc/init.d/routex" enable ||
 			warn "$(t 'Failed to enable RouteX autostart' 'Не удалось включить автозапуск RouteX')"
 	fi
 	if [ "$was_running" = 1 ]; then
 		if [ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ]; then
 			restart_failed=1
-		elif ! "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1; then
+		elif ! run_service_cmd_safe "routex_restart" "$ROUTEX_ROOT/etc/init.d/routex" restart; then
 			restart_failed=1
 		elif ! verify_service_health; then
 			restart_failed=1
@@ -3128,11 +4361,14 @@ do_install_or_update() {
 			if [ "$TRAFIRA_PRESENT" = 1 ]; then
 				rollback_trafira_migration
 			fi
+			if [ "$FORKOP_PRESENT" = 1 ]; then
+				rollback_forkop_migration
+			fi
 			cleanup_dual_rollback_state
-			if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "$TRAFIRA_PRESENT" != 1 ] && [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
+			if [ "${ROLLBACK_READY:-0}" != 1 ] && [ "$TRAFIRA_PRESENT" != 1 ] && [ "$FORKOP_PRESENT" != 1 ] && [ -n "$cfg_backup" ] && [ -s "$cfg_backup" ]; then
 				warn "$(t 'Restoring previous /etc/config/routex after failed restart' 'Восстановление прежнего /etc/config/routex после сбоя перезапуска')"
 				cp -f "$cfg_backup" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
-				[ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ] || "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || true
+				[ ! -x "$ROUTEX_ROOT/etc/init.d/routex" ] || run_service_cmd_safe "routex_restore_restart" "$ROUTEX_ROOT/etc/init.d/routex" restart || true
 			fi
 			fail 4 "$(t 'RouteX service failed to restart or pass health check' 'Сервис RouteX не удалось перезапустить или он не прошёл проверку состояния')"
 		fi
@@ -3162,6 +4398,7 @@ do_install_or_update() {
 		warn "$(t 'RouteX %s installed, but failed to clear update state directory; remove %s manually if needed' 'RouteX %s установлен, но не удалось очистить каталог состояния обновления; при необходимости удалите %s вручную' "$VERSION" "$(update_state_dir)")"
 	fi
 	finalize_trafira_migration
+	finalize_forkop_migration
 
 	info "$(t 'RouteX %s installed successfully' 'RouteX %s успешно установлен' "$VERSION")"
 	if ! command -v sing-box >/dev/null 2>&1 && ! command -v tachyon-core >/dev/null 2>&1; then
