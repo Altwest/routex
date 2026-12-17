@@ -22,6 +22,7 @@
 "require view.routex.dpi_lab as dpiLab";
 "require view.routex.adblock as adblock";
 "require view.routex.updates as updates";
+"require view.routex.theme as theme";
 
 const RU_TABS = {
 	"Dashboard": "Панель управления",
@@ -396,6 +397,8 @@ const EntryPoint = {
 
 		await f().catch(() => null);
 		const N = await i.render();
+		N.classList.add("routex-unified-ui");
+		theme.injectStyles();
 		bindNavigationLifecycle(N);
 		main.coreService({ waitForLogWatcherStart: f, logWatcherStartDelayMs: 5e3 });
 		return N;
