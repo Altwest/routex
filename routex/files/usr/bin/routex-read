@@ -4,6 +4,7 @@
 // extra arguments, or a mutating subcommand to the privileged dispatchers.
 const READ_COMMANDS = {
 	check_dns_available: 0, check_fakeip: 0, check_nft_rules: 0,
+	check_section_ip: 1,
 	check_zapret_runtime: 0, check_zapret2_runtime: 0, check_byedpi_runtime: 0,
 	check_inbounds_config: 0, check_sing_box: 0, check_inbounds: 0,
 	check_logs: 0, check_sing_box_logs: 0, get_status: 0,
@@ -21,7 +22,7 @@ const READ_COMMANDS = {
 	validate_byedpi_strategy_json: 1
 };
 const READ_CLASH = {
-	get_proxies: 0, get_latency_failures: 0, get_connections: 0, get_proxy_latency: 2,
+	get_proxies: 0, get_latency_failures: 0, get_connections: 0, get_connections_summary: 0, get_proxy_latency: 2,
 	get_proxy_latencies: 2, get_group_latency: 2
 };
 const READ_CONFIG = {

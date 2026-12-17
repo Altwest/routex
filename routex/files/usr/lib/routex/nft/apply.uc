@@ -895,6 +895,12 @@ function nft_create_runtime_base(table, localv4_set, common_set, port_set, ip_po
 	ip_port6_set = default_arg(ip_port6_set, "routex_ip6_ports");
 	fakeip6_range = default_arg(fakeip6_range, "2001:2::/112");
 	tproxy6_address = default_arg(tproxy6_address, "::1");
+	let fakeip_hex = common.format_routing_mark_hex(fakeip_mark);
+	if (fakeip_hex != "")
+		fakeip_mark = fakeip_hex;
+	let outbound_hex = common.format_routing_mark_hex(outbound_mark);
+	if (outbound_hex != "")
+		outbound_mark = outbound_hex;
 	let alice = alice_config.config(settings);
 
 	if (!nft_create_table(table) ||
@@ -968,8 +974,7 @@ function nft_create_runtime_base(table, localv4_set, common_set, port_set, ip_po
 		!nft_add_rule(table, "mangle_output", [ "ip", "daddr", "@" + as_string(localv4_set), "return" ]) ||
 		!nft_add_rule(table, "mangle_output", [ "ip6", "daddr", "@" + as_string(localv6_set), "ip6", "daddr", "!=", fakeip6_range, "return" ]) ||
 		!nft_add_byedpi_runtime_owner_rule(table, outbound_mark) ||
-		!nft_add_rule(table, "mangle_output", [ "meta", "mark", outbound_mark, "counter", "return" ]) ||
-		!nft_add_rule(table, "mangle_output", [ "jump", "priority_output_rules" ]))
+		!nft_add_rule(table, "mangle_output", [ "meta", "mark", outbound_mark, "counter", "return" ]))
 		return false;
 
 	if (arg_bool(exclude_ntp) && !nft_insert_rule(table, "mangle", [ "udp", "dport", "123", "return" ]))
@@ -1009,7 +1014,12 @@ function nft_create_runtime_output_rules(table, localv4_set, common_set, port_se
 	ip_port6_set = default_arg(ip_port6_set, "routex_ip6_ports");
 	fakeip6_range = default_arg(fakeip6_range, "2001:2::/112");
 
+	let fakeip_hex = common.format_routing_mark_hex(fakeip_mark);
+	if (fakeip_hex != "")
+		fakeip_mark = fakeip_hex;
+
 	return (
+		nft_add_rule(table, "mangle_output", [ "jump", "priority_output_rules" ]) &&
 		nft_add_rule(table, "mangle_output", [ "ip", "daddr", "@" + as_string(common_set), "meta", "l4proto", "tcp", "meta", "mark", "set", fakeip_mark, "counter" ]) &&
 		nft_add_rule(table, "mangle_output", [ "ip", "daddr", "@" + as_string(common_set), "meta", "l4proto", "udp", "meta", "mark", "set", fakeip_mark, "counter" ]) &&
 		nft_add_rule(table, "mangle_output", [ "ip6", "daddr", "@" + as_string(common6_set), "meta", "l4proto", "tcp", "meta", "mark", "set", fakeip_mark, "counter" ]) &&
@@ -1090,7 +1100,8 @@ function nft_create_provider_output_rules_from_sections(sections, table, action,
 		}
 
 		if (!nft_add_rule(table, "mangle_output", [ "meta", "mark", mark_hex, "meta", "l4proto", "tcp", "counter", "queue", "num", queue_number, "bypass" ]) ||
-			!nft_add_rule(table, "mangle_output", [ "meta", "mark", mark_hex, "meta", "l4proto", "udp", "counter", "queue", "num", queue_number, "bypass" ]))
+			!nft_add_rule(table, "mangle_output", [ "meta", "mark", mark_hex, "meta", "l4proto", "udp", "counter", "queue", "num", queue_number, "bypass" ]) ||
+			!nft_add_rule(table, "mangle_output", [ "meta", "mark", mark_hex, "return" ]))
 			return false;
 	}
 

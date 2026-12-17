@@ -208,12 +208,16 @@ const CatalogSubscriptionRefsValue=form.Value.extend({
 			list.forEach((raw,idx)=>{
 				const p=rxParseSubRef(raw);
 				const subSel=E("select",{class:"cbi-input-select","data-rx-sec-sub-select":String(idx),style:"min-width:180px;flex:1;"},
-					subs.map(s=>E("option",{value:s[".name"],selected:s[".name"]===p.subId?"":null},`${s.label||s[".name"]} (${s[".name"]})`))
+					subs.map(s=>{
+						const m=`${s.url||""}`.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]+)/);
+						const disp=`${s.label||""}`.trim()||(m?m[1].replace(/^.*@/,""):s[".name"]);
+						return E("option",{value:s[".name"],selected:s[".name"]===p.subId?"":null},`${disp} (${s[".name"]})`);
+					})
 				);
 				if(!subs.some(s=>s[".name"]===p.subId)&&p.subId){
 					subSel.appendChild(E("option",{value:p.subId,selected:""},p.subId));
 				}
-				const subFilters=filters.filter(f=>!f.subscription||f.subscription===p.subId);
+				const subFilters=filters.filter(f=>`${f.subscription||""}`.trim()===p.subId);
 				const fltSel=E("select",{class:"cbi-input-select","data-rx-sec-flt-select":String(idx),style:"min-width:150px;"},[
 					E("option",{value:"all",selected:p.filterId==="all"?"":null},rxCatalogTr("All")),
 					...subFilters.map(f=>E("option",{value:f[".name"],selected:f[".name"]===p.filterId?"":null},`${f.label||f[".name"]} (${f[".name"]})`))
@@ -275,7 +279,7 @@ const CatalogSubscriptionRefsValue=form.Value.extend({
 				if(!url){errEl.textContent="URL is required";errEl.style.display="block";return;}
 				const newId=rxNextCatalogId("sub_");
 				uci.add(UCI_PACKAGE,"catalog_subscription",newId);
-				uci.set(UCI_PACKAGE,newId,"label",lblIn.value.trim()||newId);
+				if(lblIn.value.trim())uci.set(UCI_PACKAGE,newId,"label",lblIn.value.trim());
 				uci.set(UCI_PACKAGE,newId,"url",url);
 				uci.set(UCI_PACKAGE,newId,"auto_user_agent","1");
 				uci.set(UCI_PACKAGE,newId,"user_agent","");

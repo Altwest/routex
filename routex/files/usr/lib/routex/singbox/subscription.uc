@@ -301,24 +301,43 @@ function source_fallback_title(source_entry, node_prefix, source_index) {
 	return "Sub #" + as_string(source_index || 1);
 }
 
-function remember_source_title(state, source_index, source_section, source_entry, snapshot, node_prefix) {
+function remember_outbound_source(state, tag_name, label, kind) {
+	if (type(state) != "object" || as_string(tag_name) == "")
+		return;
+	if (type(state.outboundMetadata) != "object")
+		return;
+	if (type(state.outboundMetadata.sourceLabels) != "object")
+		state.outboundMetadata.sourceLabels = {};
+	if (type(state.outboundMetadata.sourceKinds) != "object")
+		state.outboundMetadata.sourceKinds = {};
+	label = trim(as_string(label || ""));
+	kind = trim(as_string(kind || ""));
+	if (label != "")
+		state.outboundMetadata.sourceLabels[tag_name] = label;
+	if (kind != "")
+		state.outboundMetadata.sourceKinds[tag_name] = kind;
+}
+
+function remember_source_title(state, source_index, source_section, source_entry, snapshot, node_prefix, explicit_label) {
 	let idx = int(source_index || 0);
 	if (type(state) != "object" || idx < 1)
-		return;
+		return "";
 	if (type(state.subscriptionSources) != "object")
 		state.subscriptionSources = {};
 
-	let title = "";
-	snapshot = snapshot || read_source_snapshot(source_section);
-	if (snapshot && snapshot.valid) {
-		let metadata = snapshot.present ? metadata_items_from_value(snapshot.record.metadata) : snapshot.legacy_metadata;
-		for (let item in array_or_empty(metadata)) {
-			if (type(item) != "object")
-				continue;
-			let candidate = trim(as_string(item.title || item.fileName || ""));
-			if (candidate != "") {
-				title = candidate;
-				break;
+	let title = trim(as_string(explicit_label || ""));
+	if (title == "") {
+		snapshot = snapshot || read_source_snapshot(source_section);
+		if (snapshot && snapshot.valid) {
+			let metadata = snapshot.present ? metadata_items_from_value(snapshot.record.metadata) : snapshot.legacy_metadata;
+			for (let item in array_or_empty(metadata)) {
+				if (type(item) != "object")
+					continue;
+				let candidate = trim(as_string(item.title || item.fileName || ""));
+				if (candidate != "") {
+					title = candidate;
+					break;
+				}
 			}
 		}
 	}
@@ -326,6 +345,7 @@ function remember_source_title(state, source_index, source_section, source_entry
 		title = source_fallback_title(source_entry, node_prefix, idx);
 	if (title != "")
 		state.subscriptionSources[as_string(idx)] = title;
+	return title;
 }
 
 function remember_source_outbound(state, tag_name, display_name, outbound, source_link, source_index) {
@@ -442,7 +462,9 @@ function new_section_state(section_name) {
 			protocols: {},
 			transports: {},
 			securities: {},
-			sources: {}
+			sources: {},
+			sourceLabels: {},
+			sourceKinds: {}
 		},
 		servers: {},
 		urltestCandidateTags: [],
@@ -478,6 +500,7 @@ return {
 	merge_source_metadata,
 	remember_source_title,
 	remember_outbound_metadata,
+	remember_outbound_source,
 	remember_source_outbound,
 	remember_urltest_group,
 	remember_urltest_group_config,

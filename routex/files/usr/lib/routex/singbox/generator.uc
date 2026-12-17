@@ -15,6 +15,7 @@ let runtime_prune = require("singbox.prune");
 let community_subnets = require("routing.community");
 let runtime_url = require("core.url");
 let runtime_urltest = require("singbox.urltest");
+let runtime_selection = require("singbox.selection");
 let source_rulesets = require("routing.rulesets");
 let rule_config = require("config.rule");
 let connections = require("config.connections");
@@ -641,7 +642,10 @@ function subscription_reference_set(outbounds) {
 
 function subscription_reference_available(reference, source_refs, retained_refs) {
 	reference = as_string(reference);
-	return reference == "" || !source_refs[reference] || retained_refs[reference];
+	if (reference == "" || reference == "direct" || reference == "direct-out" ||
+		reference == "bypass-out" || reference == "block")
+		return true;
+	return !!retained_refs[reference];
 }
 
 function subscription_group_has_retained_member(outbound, retained_refs) {
@@ -656,12 +660,55 @@ function warn_skipped_subscription_outbound(section_name, outbound, reason) {
 		subscription_outbound_display_name(outbound), " (", reason, ")\n");
 }
 
+function normalize_outbound_routing_mark(outbound) {
+	if (type(outbound) != "object" || !("routing_mark" in outbound))
+		return { ok: true };
+	let raw = outbound.routing_mark;
+	if (raw == null || trim(as_string(raw)) == "") {
+		delete outbound.routing_mark;
+		return { ok: true };
+	}
+	let parsed = common.parse_routing_mark(raw);
+	if (parsed == null)
+		return { ok: false, error: "invalid routing_mark '" + as_string(raw) + "'" };
+	outbound.routing_mark = parsed;
+	return { ok: true };
+}
+
+function outbound_vless_encryption_compatible(outbound) {
+	if (type(outbound) != "object" || lc(as_string(outbound.type || "")) != "vless")
+		return true;
+	let enc = trim(as_string(outbound.encryption || ""));
+	if (enc == "" || lc(enc) == "none")
+		return true;
+	// Standard upstream sing-box 1.13.x does not accept VLESS encryption field;
+	// tachyon-core and sing-box-extended handle valid PQ encryption strings.
+	return runtime_supports_xhttp || is_tachyon_core_version(runtime_sing_box_version);
+}
+
 function compatible_subscription_outbounds(outbounds, section_name) {
 	let source_refs = subscription_reference_set(outbounds);
 	let retained = [];
 	for (let outbound in array_or_empty(outbounds)) {
 		if (!supported_subscription_outbound(outbound))
 			continue;
+		outbound = common.strip_null_fields(outbound);
+		if (type(outbound) != "object")
+			continue;
+		if (lc(as_string(outbound.type || "")) == "vless" && ("encryption" in outbound)) {
+			let enc = lc(trim(as_string(outbound.encryption)));
+			if (enc == "" || enc == "none")
+				delete outbound.encryption;
+		}
+		if (!outbound_vless_encryption_compatible(outbound)) {
+			warn_skipped_subscription_outbound(section_name, outbound, "incompatible VLESS encryption for active core");
+			continue;
+		}
+		let mark_res = normalize_outbound_routing_mark(outbound);
+		if (!mark_res.ok) {
+			warn_skipped_subscription_outbound(section_name, outbound, mark_res.error);
+			continue;
+		}
 		let restored = ech_links.restore_cached(outbound);
 		if (restored.error) {
 			warn_skipped_subscription_outbound(section_name, outbound, restored.error);
@@ -709,9 +756,15 @@ function copy_subscription_outbound(outbound, new_tag) {
 	let copy = {};
 	for (let key, value in outbound) {
 		if (key != "tag" && key != "remark" && key != "share_link" &&
-			key != "__routex_hidden" && key != "__routex_allow_group")
-			copy[key] = value;
+			key != "__routex_hidden" && key != "__routex_allow_group" && value != null)
+			copy[key] = common.strip_null_fields(value);
 	}
+	if (lc(as_string(copy.type || "")) == "vless" && ("encryption" in copy)) {
+		let enc = lc(trim(as_string(copy.encryption)));
+		if (enc == "" || enc == "none")
+			delete copy.encryption;
+	}
+	normalize_outbound_routing_mark(copy);
 	if (as_string(copy.type || "") == "hysteria2" &&
 		type(copy.tls) == "object" &&
 		copy.tls.utls != null) {
@@ -838,47 +891,8 @@ function assert_unique_outbound_tags(config) {
 function apply_catalog_subscription_filter(outbounds, filter_section, node_prefix) {
 	if (type(filter_section) != "object")
 		return outbounds;
-	let mode = connections.subscription_filter_mode(filter_section);
-	if (mode == "disabled" || mode == "")
-		return outbounds;
-
-	let keys_list = [];
-	let names = {};
-	let by_key = {};
-	let prefix = trim(as_string(node_prefix));
-	for (let i = 0; i < length(outbounds); i++) {
-		let ob = outbounds[i];
-		let key = "n" + i;
-		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
-		let disp_name = prefix != "" ? (prefix + " " + raw_name) : raw_name;
-		push(keys_list, key);
-		names[key] = disp_name;
-		by_key[key] = ob;
-	}
-
-	let countries = {};
-	if (connections.subscription_filter_detect_server_country(filter_section) != "disabled")
-		countries = runtime_urltest.countries_from_flag_names(names);
-
-	let kept_keys = runtime_urltest.filter_mode(
-		mode,
-		keys_list,
-		names,
-		countries,
-		connections.subscription_filter_include_outbounds(filter_section),
-		connections.subscription_filter_include_regex(filter_section),
-		connections.subscription_filter_include_countries(filter_section),
-		connections.subscription_filter_exclude_outbounds(filter_section),
-		connections.subscription_filter_exclude_regex(filter_section),
-		connections.subscription_filter_exclude_countries(filter_section)
-	);
-
-	let result = [];
-	for (let key in kept_keys) {
-		if (by_key[key] != null)
-			push(result, by_key[key]);
-	}
-	return result;
+	let evaluated = runtime_selection.filter_catalog_subscription_outbounds(outbounds, filter_section, node_prefix);
+	return array_or_empty(evaluated.kept_outbounds);
 }
 
 function add_subscription_source_with_state(config, section, source_index, source_entry, taken, selector_tags, urltest_candidate_tags, state, show_metadata, include_urltest_groups, hide_urltest_group_outbounds, hide_detour_outbounds, node_prefix, binding) {
@@ -930,7 +944,19 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 	if (type(binding) == "object" && type(binding.filter) == "object")
 		outbounds = apply_catalog_subscription_filter(outbounds, binding.filter, node_prefix);
 
-	runtime_subscription.remember_source_title(state, source_index, source_section, source_entry, source_snapshot, node_prefix);
+	let is_catalog_binding = type(binding) == "object" && as_string(binding.sub_id || "") != "";
+	let explicit_sub_label = (type(binding) == "object" && type(binding.subscription) == "object")
+		? trim(as_string(binding.subscription.label || ""))
+		: "";
+	let source_title = runtime_subscription.remember_source_title(
+		state,
+		source_index,
+		source_section,
+		source_entry,
+		source_snapshot,
+		node_prefix,
+		explicit_sub_label
+	);
 	if (show_metadata !== false)
 		runtime_subscription.merge_source_metadata(state, section_name, source_section, source_index, source_entry, source_snapshot);
 	let visibility_refs = subscription_visibility_refs(outbounds);
@@ -947,12 +973,13 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 		let outbound = outbounds[i];
 		if (include_urltest_groups === false && subscription_urltest_group_outbound(outbound))
 			continue;
-		let display_name = as_string(outbound.remark || outbound.tag || ("server-" + (i + 1)));
+		let raw_name = as_string(outbound.remark || outbound.tag || ("server-" + (i + 1)));
+		let display_name = runtime_selection.catalog_format_display_name(raw_name, node_prefix);
 		let base = as_string(outbound.tag || outbound.remark || ("server-" + (i + 1)));
-		if (node_prefix != "") {
-			display_name = node_prefix + " " + display_name;
+		// Keep catalog subscription outbound tags stable across display-name renames
+		// so persisted selector choices and bindings survive label edits intact.
+		if (!is_catalog_binding && node_prefix != "")
 			base = display_name;
-		}
 		let new_tag = unique_tag(base, taken);
 		taken[new_tag] = true;
 		tag_map[base] = new_tag;
@@ -996,6 +1023,7 @@ function add_subscription_source_with_state(config, section, source_index, sourc
 			source_links[i],
 			source_index
 		);
+		runtime_subscription.remember_outbound_source(state, outbound.tag, source_title, "subscription");
 		if (hidden_flags[i] !== true) {
 			push(selector_tags, outbound.tag);
 			runtime_subscription.remember_urltest_group(state, outbound.tag, display_names[i], outbound);
@@ -1125,7 +1153,6 @@ function urltest_country_metadata(section, urltest_id, state) {
 	return metadata;
 }
 
-let runtime_selection = require("singbox.selection");
 let filter_candidate_outbounds = runtime_selection.filter_candidate_outbounds;
 let unique_string_array = runtime_selection.unique_string_array;
 let array_contains = runtime_selection.array_contains;
@@ -1340,6 +1367,7 @@ function add_urltest_outbound(config, section, urltest_id, urltest_candidate_tag
 		urltest_outbound.idle_timeout = idle_timeout;
 
 	runtime_subscription.remember_outbound_metadata(state, urltest_tag, display_name, urltest_outbound);
+	runtime_subscription.remember_outbound_source(state, urltest_tag, "URLTest", "urltest");
 	runtime_subscription.remember_urltest_group_config(state, urltest_tag, {
 		displayName: display_name,
 		outbounds: urltest_outbounds,
@@ -1394,6 +1422,7 @@ function add_priority_group_outbound(config, section, group_id, urltest_candidat
 	}
 
 	runtime_subscription.remember_outbound_metadata(state, priority_tag, display_name, outbound);
+	runtime_subscription.remember_outbound_source(state, priority_tag, "Priority", "priority");
 	let priority_metadata = {
 		id: group_id,
 		tag: priority_tag,
@@ -2132,6 +2161,7 @@ function add_manual_proxy_link(config, state, section_name, manual_index, link, 
 
 	state.links[tag_name] = as_string(link);
 	runtime_subscription.remember_outbound_metadata(state, tag_name, display_name, outbound);
+	runtime_subscription.remember_outbound_source(state, tag_name, "URL", "manual");
 	return tag_name;
 }
 
@@ -2218,6 +2248,7 @@ function add_interface_connection_outbound(config, state, section, interface_ind
 	push(selector_tags, tag_name);
 	push(urltest_candidate_tags, tag_name);
 	runtime_subscription.remember_outbound_metadata(state, tag_name, display_name, outbound);
+	runtime_subscription.remember_outbound_source(state, tag_name, display_name != "" ? display_name : interface_name, "tunnel");
 }
 
 function add_connection_interfaces(config, state, section, taken, selector_tags, urltest_candidate_tags) {
@@ -2271,6 +2302,15 @@ function prepare_json_connection_outbounds(section, taken) {
 		let outbound = parse_outbound_json(items[i]);
 		if (outbound == null)
 			runtime_generate_unsupported("JSON outbound is invalid");
+		outbound = common.strip_null_fields(outbound);
+		if (lc(as_string(outbound.type || "")) == "vless" && ("encryption" in outbound)) {
+			let enc = lc(trim(as_string(outbound.encryption)));
+			if (enc == "" || enc == "none")
+				delete outbound.encryption;
+		}
+		let mark_res = normalize_outbound_routing_mark(outbound);
+		if (!mark_res.ok)
+			runtime_generate_unsupported("JSON outbound has " + mark_res.error);
 
 		let display_name = trim(as_string(outbound.tag || ""));
 		let legacy_tag = connection_item_tag(section[".name"], "json", i + 1);
@@ -2307,6 +2347,7 @@ function add_connection_json_outbounds(config, state, section, taken, selector_t
 		if (urltest_leaf_candidate_outbound(outbound))
 			push(urltest_candidate_tags, tag_name);
 		runtime_subscription.remember_outbound_metadata(state, tag_name, item.displayName, outbound);
+		runtime_subscription.remember_outbound_source(state, tag_name, "JSON", "json");
 		runtime_subscription.remember_urltest_group(state, tag_name, item.displayName, outbound);
 	}
 }

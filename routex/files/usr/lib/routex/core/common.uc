@@ -61,6 +61,66 @@ function write_json_file(path, value) {
 	return fs.writefile(path, sprintf("%J\n", value));
 }
 
+function strip_null_fields(value) {
+	if (type(value) == "array") {
+		let result = [];
+		for (let item in value) {
+			if (item == null)
+				continue;
+			push(result, strip_null_fields(item));
+		}
+		return result;
+	}
+
+	if (type(value) == "object") {
+		let result = {};
+		for (let key, item in value) {
+			if (item == null)
+				continue;
+			result[key] = strip_null_fields(item);
+		}
+		return result;
+	}
+
+	return value;
+}
+
+function parse_routing_mark(value) {
+	if (type(value) == "int")
+		return value >= 0 && value <= 4294967295 ? value : null;
+
+	let text = lc(trim(as_string(value)));
+	if (text == "")
+		return null;
+
+	if (substr(text, 0, 2) == "0x") {
+		let hex_digits = substr(text, 2);
+		if (hex_digits == "" || match(hex_digits, /^[0-9a-f]+$/) == null)
+			return null;
+		let result = 0;
+		for (let i = 0; i < length(hex_digits); i++) {
+			let digit = index("0123456789abcdef", substr(hex_digits, i, 1));
+			if (digit < 0)
+				return null;
+			result = result * 16 + digit;
+			if (result > 4294967295)
+				return null;
+		}
+		return result;
+	}
+
+	if (match(text, /^[0-9]+$/) == null)
+		return null;
+
+	let parsed = int(text, 10);
+	return parsed >= 0 && parsed <= 4294967295 ? parsed : null;
+}
+
+function format_routing_mark_hex(value) {
+	let parsed = parse_routing_mark(value);
+	return parsed == null ? "" : sprintf("0x%08x", parsed);
+}
+
 function strip_internal_fields(value) {
 	if (type(value) == "array") {
 		for (let i = 0; i < length(value); i++)
@@ -137,6 +197,9 @@ return {
 	write_compact_string_array,
 	csv_to_json_array,
 	write_json_file,
+	strip_null_fields,
+	parse_routing_mark,
+	format_routing_mark_hex,
 	strip_internal_fields,
 	array_or_empty,
 	object_or_empty,

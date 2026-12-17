@@ -504,11 +504,14 @@ function value_contains(value, needle) {
 }
 
 function has_direct_mark_outbound(config, tag, routing_mark) {
+	let expected = parse_number(routing_mark);
 	for (let outbound in array_or_empty(config && config.outbounds)) {
+		let actual = type(outbound) == "object" ? parse_number(outbound.routing_mark) : null;
 		if (type(outbound) == "object" &&
 			outbound.type == "direct" &&
 			outbound.tag == tag &&
-			int(outbound.routing_mark || 0) == int(routing_mark))
+			expected != null &&
+			actual == expected)
 			return true;
 	}
 	return false;
@@ -664,6 +667,7 @@ function create_nft_rules(cfg) {
 		let queue = "" + queue_number(cfg, index_value);
 		command_success_from_args([ "nft", "add", "rule", "inet", NFT_TABLE_NAME, "mangle_output", "meta", "mark", mark, "meta", "l4proto", "tcp", "counter", "queue", "num", queue, "bypass" ]);
 		command_success_from_args([ "nft", "add", "rule", "inet", NFT_TABLE_NAME, "mangle_output", "meta", "mark", mark, "meta", "l4proto", "udp", "counter", "queue", "num", queue, "bypass" ]);
+		command_success_from_args([ "nft", "add", "rule", "inet", NFT_TABLE_NAME, "mangle_output", "meta", "mark", mark, "return" ]);
 		index_value++;
 	}
 }

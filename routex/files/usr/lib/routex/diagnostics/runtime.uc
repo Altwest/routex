@@ -562,9 +562,9 @@ function firewall_required_protocols_open(port, required_proto) {
 	return status_success([ "firewall-required-protocols-open", port, required_proto ], firewall);
 }
 
-function server_required_port_conflict_owners(listen, port, required_proto) {
+function server_required_port_conflict_owners(listen, port, required_proto, core_pid) {
 	return replace(status_output(
-		[ "server-required-port-conflict-owners", listen, port, required_proto ],
+		[ "server-required-port-conflict-owners", listen, port, required_proto, core_pid ],
 		command_output_from_args([ "netstat", "-lnp" ])
 	), /[\r\n]+$/g, "");
 }
@@ -617,6 +617,7 @@ function check_inbounds_config() {
 
 function check_inbounds() {
 	let cfg = settings();
+	let core_pid = trim(module_output(SERVICE_STATE_UC, [ "sing-box-service-runtime-pid" ]));
 	let sing_box_config_path = option(cfg, "config_path", "");
 	let wan_ip = get_wan_ip_addresses();
 	let wan_public = 0;
@@ -654,7 +655,7 @@ function check_inbounds() {
 		let port_conflict = 0;
 		let port_conflict_owners = "";
 		if (protocol != "tailscale" && protocol != "json_inbound") {
-			port_conflict_owners = server_required_port_conflict_owners(listen, listen_port, required_proto);
+			port_conflict_owners = server_required_port_conflict_owners(listen, listen_port, required_proto, core_pid);
 			if (port_conflict_owners != "")
 				port_conflict = 1;
 			listening = server_required_ports_listening(listen, listen_port, required_proto) ? 1 : 0;
@@ -1736,7 +1737,7 @@ function clash_api(action, arg1, arg2, arg3) {
 		return 0;
 	}
 
-	if (action == "get_connections") {
+	if (action == "get_connections" || action == "get_connections_summary") {
 		let args = [ "curl", "--max-time", "5", "--fail", "-s" ];
 		push(args, base_url + "/connections");
 		let response = clash_capture(args);
@@ -1744,6 +1745,9 @@ function clash_api(action, arg1, arg2, arg3) {
 		try { value = json(response.output); } catch (e) { value = null; }
 		if (response.status != 0 || type(value?.connections) != "array")
 			return clash_json_error("connections_" + (response.error || "api_failed"));
+		if (action == "get_connections_summary")
+			value = { connections: length(value.connections), uploadTotal: value.uploadTotal,
+				downloadTotal: value.downloadTotal, memory: value.memory };
 		print(sprintf("%J\n", value));
 		return 0;
 	}

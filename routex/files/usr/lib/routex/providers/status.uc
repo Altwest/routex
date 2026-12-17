@@ -118,13 +118,16 @@ function has_socks_outbound(config_path, tag, address, port) {
 }
 
 function has_direct_mark_outbound(config_path, tag, routing_mark) {
+	let common = require("core.common");
 	let config = read_json_file(config_path);
-	routing_mark = int_arg(routing_mark);
+	let expected = common.parse_routing_mark(routing_mark);
 	for (let outbound in array_or_empty(config && config.outbounds)) {
+		let actual = type(outbound) == "object" ? common.parse_routing_mark(outbound.routing_mark) : null;
 		if (type(outbound) == "object" &&
 			outbound.type == "direct" &&
 			outbound.tag == tag &&
-			int(outbound.routing_mark || 0) == routing_mark)
+			expected != null &&
+			actual == expected)
 			return true;
 	}
 	return false;

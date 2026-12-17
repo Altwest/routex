@@ -1,6 +1,7 @@
 #!/usr/bin/env ucode
 
 let fs = require("fs");
+let common = require("core.common");
 let uci_core = require("core.uci");
 let connections = require("config.connections");
 let subscription_share_link = require("subscription.share_link");
@@ -450,7 +451,8 @@ let auto_user_agent_profiles = [
 	"v2rayN",
 	"v2rayNG",
 	"Mihomo",
-	"Clash.Meta"
+	"Clash.Meta",
+	"curl/8.0"
 ];
 
 let auto_user_agents = {};
@@ -1094,19 +1096,36 @@ function count_label(count, singular, plural) {
 	return as_string(count) + " " + (count == 1 ? singular : plural);
 }
 
+function format_skipped_reasons(reasons) {
+	if (type(reasons) != "object")
+		return "";
+	let parts = [];
+	for (let key in sort(keys(reasons))) {
+		let cnt = int_or_zero(reasons[key]);
+		if (cnt > 0)
+			push(parts, cnt + "x " + key);
+	}
+	return join(", ", parts);
+}
+
 function subscription_file_stats(path) {
 	let value = object_or_empty(read_json(path));
 	return {
 		outbounds: length(array_or_empty(value.outbounds)),
-		skipped: int_or_zero(value.skipped)
+		skipped: int_or_zero(value.skipped),
+		skipped_reasons: type(value.skipped_reasons) == "object" ? value.skipped_reasons : {}
 	};
 }
 
 function subscription_import_stats_text(path) {
 	let stats = subscription_file_stats(path);
 	let text = count_label(stats.outbounds, "proxy entry", "proxy entries");
-	if (stats.skipped > 0)
+	if (stats.skipped > 0) {
 		text += ", " + count_label(stats.skipped, "skipped entry", "skipped entries");
+		let detail = format_skipped_reasons(stats.skipped_reasons);
+		if (detail != "")
+			text += " (" + detail + ")";
+	}
 	return text;
 }
 
@@ -1669,30 +1688,663 @@ function get_subscription_hwid(custom_hwid) {
 	return custom_hwid != "" ? custom_hwid : generate_hwid();
 }
 
-function download_subscription(url, filepath, http_proxy_address, headers_filepath, effective_user_agent, effective_hwid, device_headers, deadline) {
+let last_download_diag = null;
+
+function sanitize_url_host(url) {
+	url = trim(as_string(url));
+	if (url == "")
+		return "";
+	let scheme_pos = index(url, "://");
+	let rest = scheme_pos >= 0 ? substr(url, scheme_pos + 3) : url;
+	let slash = index(rest, "/");
+	let qmark = index(rest, "?");
+	let hash = index(rest, "#");
+	let end = length(rest);
+	if (slash >= 0 && slash < end) end = slash;
+	if (qmark >= 0 && qmark < end) end = qmark;
+	if (hash >= 0 && hash < end) end = hash;
+	let authority = substr(rest, 0, end);
+	let at = rindex(authority, "@");
+	if (at >= 0)
+		authority = substr(authority, at + 1);
+	return trim(authority);
+}
+
+function parse_http_headers_diag(headers_path, initial_host) {
+	let result = {
+		http_code: 0,
+		redirects: 0,
+		final_host: initial_host
+	};
+	let data = headers_path != "" ? fs.readfile(headers_path) : null;
+	if (data == null || data == "")
+		return result;
+
+	for (let raw_line in split(as_string(data), "\n")) {
+		let line = trim(replace(as_string(raw_line), /\r/g, ""));
+		if (line == "")
+			continue;
+		let sm = match(line, /^HTTP\/[0-9.]+[ \t]+([0-9]{3})\b/);
+		if (sm) {
+			let code = int(sm[1], 10);
+			result.http_code = code;
+			if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+				result.redirects++;
+			continue;
+		}
+		let lm = match(line, /^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*(.+)$/);
+		if (lm) {
+			let loc = trim(as_string(lm[1]));
+			if (index(loc, "://") >= 0) {
+				let h = sanitize_url_host(loc);
+				if (h != "")
+					result.final_host = h;
+			}
+		}
+	}
+	return result;
+}
+
+function classify_download_stage(curl_status, http_code, has_proxy, oversized, empty_body) {
+	if (oversized || curl_status == 63)
+		return "oversize";
+	if (curl_status == 28)
+		return "timeout";
+	if (curl_status == 47)
+		return "redirect";
+	if (curl_status == 5)
+		return has_proxy ? "proxy_dns" : "dns";
+	if (curl_status == 6)
+		return "dns";
+	if (curl_status == 7)
+		return has_proxy ? "proxy_connect" : "connect";
+	if (curl_status == 35 || curl_status == 51 || curl_status == 58 || curl_status == 60 || curl_status == 77 || curl_status == 83)
+		return "tls";
+	if (curl_status == 22 && http_code >= 400)
+		return "http_" + as_string(http_code);
+	if (http_code >= 400)
+		return "http_" + as_string(http_code);
+	if (curl_status == 0 && empty_body)
+		return "empty_body";
+	if (has_proxy && (curl_status == 56 || curl_status == 97))
+		return "proxy_error";
+	return curl_status == 0 ? "ok" : "network_error";
+}
+
+function download_route_label(proxy_address, download_section) {
+	if (as_string(download_section) != "")
+		return "via_section:" + as_string(download_section);
+	if (as_string(proxy_address) != "")
+		return "via_proxy";
+	return "direct";
+}
+
+function format_download_diag_summary(diag) {
+	if (type(diag) != "object")
+		return "";
+	let parts = [];
+	if (as_string(diag.host) != "")
+		push(parts, "host=" + as_string(diag.host));
+	if (as_string(diag.download_route) != "")
+		push(parts, "route=" + as_string(diag.download_route));
+	if (int_or_zero(diag.redirects) > 0) {
+		let r = "redirects=" + as_string(diag.redirects);
+		if (as_string(diag.redirect_host) != "" && as_string(diag.redirect_host) != as_string(diag.host))
+			r += "->" + as_string(diag.redirect_host);
+		push(parts, r);
+	}
+	if (as_string(diag.stage) != "")
+		push(parts, "stage=" + as_string(diag.stage));
+	if (int_or_zero(diag.http_code) > 0)
+		push(parts, "http=" + as_string(diag.http_code));
+	return join(", ", parts);
+}
+
+function active_core_binary() {
+	let variant_marker = trim(as_string(fs.readfile(SB_VARIANT_STATE_FILE)));
+	let engine = trim(as_string(uci_core.get(CONFIG_NAME + ".settings.core_engine")));
+	let has_tachyon = command_success_from_args([ "sh", "-c", "command -v tachyon-core" ]);
+	let has_singbox = command_success_from_args([ "sh", "-c", "command -v sing-box" ]);
+	let is_tachyon = has_tachyon && (
+		engine == "tachyon-core" ||
+		(engine != "" && engine != "tachyon-core" ? variant_marker == "tachyon-core" : (variant_marker == "tachyon-core" || !has_singbox))
+	);
+	if (is_tachyon)
+		return "/usr/bin/tachyon-core";
+	if (has_singbox)
+		return "/usr/bin/sing-box";
+	if (has_tachyon)
+		return "/usr/bin/tachyon-core";
+	return "";
+}
+
+function classify_core_check_error(output) {
+	let text = lc(as_string(output));
+	if (index(text, "encryption") >= 0 || index(text, "unknown method") >= 0 ||
+		index(text, "unsupported method") >= 0 || index(text, "cipher") >= 0)
+		return "incompatible_encryption";
+	if (index(text, "reality") >= 0 || index(text, "public_key") >= 0 || index(text, "short_id") >= 0)
+		return "invalid_reality_config";
+	if (index(text, "routing_mark") >= 0)
+		return "invalid_routing_mark";
+	if (index(text, "transport") >= 0 || index(text, "xhttp") >= 0)
+		return "incompatible_transport";
+	if (index(text, "tls") >= 0 || index(text, "utls") >= 0 || index(text, "ech") >= 0)
+		return "incompatible_tls";
+	if (index(text, "unknown field") >= 0)
+		return "unsupported_outbound_field";
+	if (index(text, "unknown outbound") >= 0 || index(text, "unsupported") >= 0)
+		return "unsupported_outbound_type";
+	return "core_rejected_outbound";
+}
+
+function sanitize_outbound_for_core_check(outbound, forced_tag) {
+	let copy = {};
+	for (let key, value in outbound) {
+		if (key != "remark" && key != "share_link" &&
+			key != "__routex_hidden" && key != "__routex_allow_group" && value != null)
+			copy[key] = common.strip_null_fields(value);
+	}
+	if (lc(as_string(copy.type || "")) == "vless" && ("encryption" in copy)) {
+		let enc = lc(trim(as_string(copy.encryption)));
+		if (enc == "" || enc == "none")
+			delete copy.encryption;
+	}
+	if ("routing_mark" in copy) {
+		let parsed_mark = common.parse_routing_mark(copy.routing_mark);
+		if (parsed_mark != null)
+			copy.routing_mark = parsed_mark;
+	}
+	if (as_string(forced_tag) != "")
+		copy.tag = as_string(forced_tag);
+	return copy;
+}
+
+function core_check_outbounds(core_bin, outbounds, tmp_cfg_path) {
+	let cfg_outbounds = [
+		{ type: "direct", tag: "direct" },
+		{ type: "direct", tag: "direct-out" },
+		{ type: "direct", tag: "bypass-out" },
+		{ type: "block", tag: "block" }
+	];
+	let seen = { direct: true, "direct-out": true, "bypass-out": true, block: true };
+	for (let i = 0; i < length(outbounds); i++) {
+		let ob = outbounds[i];
+		if (type(ob) != "object")
+			continue;
+		let tag = as_string(ob.tag || ("node-" + i));
+		if (seen[tag]) {
+			if (tag == "direct" || tag == "direct-out" || tag == "bypass-out" || tag == "block")
+				continue;
+			tag = tag + "-" + i;
+		}
+		seen[tag] = true;
+		push(cfg_outbounds, sanitize_outbound_for_core_check(ob, tag));
+	}
+	if (!write_json(tmp_cfg_path, { log: { level: "error" }, outbounds: cfg_outbounds }))
+		return { ok: false, output: "failed to write check config" };
+
+	let pipe = fs.popen(command_from_args([ core_bin, "-c", tmp_cfg_path, "check" ]) + " 2>&1", "r");
+	if (!pipe) {
+		unlink_path(tmp_cfg_path);
+		return { ok: false, output: "failed to run core check" };
+	}
+	let out = as_string(pipe.read("all") || "");
+	let status = int(pipe.close());
+	if (status > 255)
+		status = int(status / 256);
+	unlink_path(tmp_cfg_path);
+	return { ok: status == 0, output: out };
+}
+
+function is_group_outbound_obj(ob) {
+	let t = type(ob) == "object" ? lc(as_string(ob.type || "")) : "";
+	return t == "urltest" || t == "selector";
+}
+
+function is_builtin_outbound_tag(tag_name) {
+	tag_name = as_string(tag_name);
+	return tag_name == "" || tag_name == "direct" || tag_name == "direct-out" ||
+		tag_name == "bypass-out" || tag_name == "block";
+}
+
+function is_builtin_only_outbound(ob) {
+	let t = type(ob) == "object" ? lc(as_string(ob.type || "")) : "";
+	return t == "direct" || t == "block" || t == "dns";
+}
+
+function isolate_outbounds_for_active_core(normalized_path, section_label) {
+	let doc = read_json(normalized_path);
+	if (type(doc) != "object" || type(doc.outbounds) != "array")
+		return { ok: false, usable: 0, skipped: 0, skipped_reasons: {} };
+
+	let core_bin = active_core_binary();
+	let skipped = int_or_zero(doc.skipped);
+	let skipped_reasons = type(doc.skipped_reasons) == "object" ? doc.skipped_reasons : {};
+	let outbounds = doc.outbounds;
+
+	if (core_bin == "" || length(outbounds) == 0) {
+		return {
+			ok: length(outbounds) > 0,
+			usable: length(outbounds),
+			skipped,
+			skipped_reasons
+		};
+	}
+
+	let tmp_cfg = temp_path(TMP_SUBSCRIPTION_FOLDER, "corecheck", "cfg");
+	let core_checks = 0;
+	function run_core_check(subset) {
+		core_checks++;
+		return core_check_outbounds(core_bin, subset, tmp_cfg);
+	}
+
+	let batch = run_core_check(outbounds);
+	if (batch.ok) {
+		return {
+			ok: true,
+			usable: length(outbounds),
+			skipped,
+			skipped_reasons,
+			core_checks
+		};
+	}
+
+	let working_outbounds = outbounds;
+	let kept = [];
+	let isolated_here = 0;
+
+	// Fast class-based bulk pruning: when the active core rejects an entire
+	// transport type (e.g. xhttp on sing-box) or outbound type, quarantine all
+	// matching nodes in one pass instead of binary-searching every leaf.
+	let pruned_classes = {};
+	while (!batch.ok && length(working_outbounds) > 0) {
+		let m_tr = match(as_string(batch.output || ""), /unknown transport type:\s*([a-zA-Z0-9_-]+)/i);
+		let m_ob = !m_tr ? match(as_string(batch.output || ""), /unknown outbound type:\s*([a-zA-Z0-9_-]+)/i) : null;
+		let next_working = [];
+		let removed = 0;
+		if (m_tr && m_tr[1]) {
+			let bad_tr = lc(m_tr[1]);
+			if (pruned_classes["tr:" + bad_tr])
+				break;
+			pruned_classes["tr:" + bad_tr] = true;
+			for (let ob in working_outbounds) {
+				if (type(ob) == "object" && type(ob.transport) == "object" && lc(as_string(ob.transport.type || "")) == bad_tr) {
+					skipped++;
+					isolated_here++;
+					removed++;
+					skipped_reasons["incompatible_transport"] = (skipped_reasons["incompatible_transport"] || 0) + 1;
+				}
+				else {
+					push(next_working, ob);
+				}
+			}
+		}
+		else if (m_ob && m_ob[1]) {
+			let bad_type = lc(m_ob[1]);
+			if (pruned_classes["ob:" + bad_type])
+				break;
+			pruned_classes["ob:" + bad_type] = true;
+			for (let ob in working_outbounds) {
+				if (type(ob) == "object" && lc(as_string(ob.type || "")) == bad_type) {
+					skipped++;
+					isolated_here++;
+					removed++;
+					skipped_reasons["unsupported_protocol"] = (skipped_reasons["unsupported_protocol"] || 0) + 1;
+				}
+				else {
+					push(next_working, ob);
+				}
+			}
+		}
+		else {
+			break;
+		}
+		if (removed == 0)
+			break;
+		working_outbounds = next_working;
+		if (length(working_outbounds) == 0)
+			break;
+		batch = run_core_check(working_outbounds);
+	}
+
+	if (batch.ok && length(working_outbounds) > 0) {
+		kept = working_outbounds;
+	}
+	else if (length(working_outbounds) > 0) {
+		// Batch check failed: isolate incompatible outbounds via divide-and-conquer
+		// binary search so large subscriptions (hundreds of nodes) isolate a handful
+		// of bad entries in O(k log N) core invocations instead of O(N).
+		let by_tag = {};
+		for (let i = 0; i < length(working_outbounds); i++) {
+			let ob = working_outbounds[i];
+			if (type(ob) == "object") {
+				let t = as_string(ob.tag || "");
+				if (t != "" && by_tag[t] == null)
+					by_tag[t] = i;
+			}
+		}
+
+		function collect_chain(idx, visiting, acc, acc_set) {
+			if (visiting[idx] || acc_set[idx])
+				return !visiting[idx];
+			let ob = working_outbounds[idx];
+			if (type(ob) != "object")
+				return false;
+			visiting[idx] = true;
+			let detour = as_string(ob.detour || "");
+			if (detour != "" && !is_builtin_outbound_tag(detour)) {
+				let dep_idx = by_tag[detour];
+				if (dep_idx == null || !collect_chain(dep_idx, visiting, acc, acc_set)) {
+					delete visiting[idx];
+					return false;
+				}
+			}
+			delete visiting[idx];
+			acc_set[idx] = true;
+			push(acc, ob);
+			return true;
+		}
+
+		let independent_leaves = [];
+		let deferred_detours = [];
+		let surviving_tags = {};
+
+		// Pass 1: partition leaf outbounds without non-builtin detours so dependent
+		// detour chains are accurately reported as broken_detour rather than
+		// inheriting their broken target's error reason.
+		for (let i = 0; i < length(working_outbounds); i++) {
+			let ob = working_outbounds[i];
+			if (type(ob) != "object") {
+				skipped++;
+				isolated_here++;
+				skipped_reasons["invalid_outbound"] = (skipped_reasons["invalid_outbound"] || 0) + 1;
+				continue;
+			}
+			if (is_group_outbound_obj(ob)) {
+				push(kept, ob);
+				continue;
+			}
+			let detour = as_string(ob.detour || "");
+			if (detour != "" && !is_builtin_outbound_tag(detour)) {
+				push(deferred_detours, i);
+				continue;
+			}
+			push(independent_leaves, ob);
+		}
+
+		function isolate_leaf_slice(items, known_failed) {
+			let n = length(items);
+			if (n == 0)
+				return;
+			if (!known_failed) {
+				let sc = run_core_check(items);
+				if (sc.ok) {
+					for (let ob in items) {
+						push(kept, ob);
+						let t = as_string(ob.tag || "");
+						if (t != "")
+							surviving_tags[t] = true;
+					}
+					return;
+				}
+				if (n == 1) {
+					let reason = classify_core_check_error(sc.output);
+					skipped++;
+					isolated_here++;
+					skipped_reasons[reason] = (skipped_reasons[reason] || 0) + 1;
+					return;
+				}
+			}
+			else if (n == 1) {
+				let sc = run_core_check(items);
+				if (sc.ok) {
+					push(kept, items[0]);
+					let t = as_string(items[0].tag || "");
+					if (t != "")
+						surviving_tags[t] = true;
+				}
+				else {
+					let reason = classify_core_check_error(sc.output);
+					skipped++;
+					isolated_here++;
+					skipped_reasons[reason] = (skipped_reasons[reason] || 0) + 1;
+				}
+				return;
+			}
+			let mid = int(n / 2);
+			let left = [];
+			let right = [];
+			for (let i = 0; i < mid; i++)
+				push(left, items[i]);
+			for (let i = mid; i < n; i++)
+				push(right, items[i]);
+			isolate_leaf_slice(left, false);
+			isolate_leaf_slice(right, false);
+		}
+
+		let leaves_known_failed = length(independent_leaves) == length(working_outbounds) && length(independent_leaves) > 1;
+		isolate_leaf_slice(independent_leaves, leaves_known_failed);
+
+		// Pass 2: validate outbounds with detour chains only if every target in the chain survived.
+		let pending_detours = deferred_detours;
+		while (length(pending_detours) > 0) {
+			let next_pending = [];
+			let resolved_any = false;
+			for (let idx in pending_detours) {
+				let ob = working_outbounds[idx];
+				let detour = as_string(ob.detour || "");
+				if (!surviving_tags[detour]) {
+					let dep_idx = by_tag[detour];
+					let dep_still_pending = false;
+					if (dep_idx != null) {
+						for (let p in pending_detours) {
+							if (p == dep_idx && p != idx) {
+								dep_still_pending = true;
+								break;
+							}
+						}
+					}
+					if (dep_still_pending) {
+						push(next_pending, idx);
+						continue;
+					}
+					skipped++;
+					isolated_here++;
+					skipped_reasons["broken_detour"] = (skipped_reasons["broken_detour"] || 0) + 1;
+					resolved_any = true;
+					continue;
+				}
+				let chain = [];
+				if (!collect_chain(idx, {}, chain, {})) {
+					skipped++;
+					isolated_here++;
+					skipped_reasons["broken_detour"] = (skipped_reasons["broken_detour"] || 0) + 1;
+					resolved_any = true;
+					continue;
+				}
+				let sc = run_core_check(chain);
+				if (sc.ok) {
+					push(kept, ob);
+					let t = as_string(ob.tag || "");
+					if (t != "")
+						surviving_tags[t] = true;
+				}
+				else {
+					let reason = classify_core_check_error(sc.output);
+					skipped++;
+					isolated_here++;
+					skipped_reasons[reason] = (skipped_reasons[reason] || 0) + 1;
+				}
+				resolved_any = true;
+			}
+			if (!resolved_any) {
+				for (let idx in next_pending) {
+					skipped++;
+					isolated_here++;
+					skipped_reasons["broken_detour"] = (skipped_reasons["broken_detour"] || 0) + 1;
+				}
+				break;
+			}
+			pending_detours = next_pending;
+		}
+	}
+
+	// Cascade-prune detours and groups referencing any isolated outbound.
+	while (true) {
+		let retained_tags = {};
+		for (let ob in kept) {
+			let t = as_string(ob.tag || "");
+			if (t != "")
+				retained_tags[t] = true;
+		}
+		let next = [];
+		let changed = false;
+		for (let ob in kept) {
+			let detour = as_string(ob.detour || "");
+			if (detour != "" && !is_builtin_outbound_tag(detour) && !retained_tags[detour]) {
+				skipped++;
+				isolated_here++;
+				skipped_reasons["broken_detour"] = (skipped_reasons["broken_detour"] || 0) + 1;
+				changed = true;
+				continue;
+			}
+			if (is_group_outbound_obj(ob) && type(ob.outbounds) == "array") {
+				let members = [];
+				for (let m in ob.outbounds) {
+					m = as_string(m);
+					if (m != "" && (retained_tags[m] || is_builtin_outbound_tag(m)))
+						push(members, m);
+				}
+				if (length(members) == 0) {
+					skipped++;
+					isolated_here++;
+					skipped_reasons["empty_group"] = (skipped_reasons["empty_group"] || 0) + 1;
+					changed = true;
+					continue;
+				}
+				ob.outbounds = members;
+				if (lc(as_string(ob.type || "")) == "selector" && ob.default != null) {
+					let def = as_string(ob.default);
+					let found = false;
+					for (let m in members) {
+						if (m == def) { found = true; break; }
+					}
+					if (!found)
+						ob.default = members[0];
+				}
+			}
+			push(next, ob);
+		}
+		kept = next;
+		if (!changed)
+			break;
+	}
+
+	// Ensure at least one real proxy outbound (not just direct/block/dns) remains.
+	let usable_proxy_count = 0;
+	for (let ob in kept) {
+		if (!is_builtin_only_outbound(ob) && !is_group_outbound_obj(ob))
+			usable_proxy_count++;
+	}
+
+	if (usable_proxy_count == 0) {
+		log_message("Subscription for '" + as_string(section_label) + "' has no usable proxy outbounds for active core (skipped " + skipped + ", core_checks=" + core_checks + ": " + format_skipped_reasons(skipped_reasons) + ")", "warn");
+		return { ok: false, usable: 0, skipped, skipped_reasons, core_checks };
+	}
+
+	let final_check = run_core_check(kept);
+	if (!final_check.ok) {
+		// Drop any group that itself failed core check while keeping valid leaf proxies.
+		let leaves = [];
+		let groups = [];
+		for (let ob in kept) {
+			if (is_group_outbound_obj(ob))
+				push(groups, ob);
+			else
+				push(leaves, ob);
+		}
+		let valid_kept = [];
+		for (let ob in leaves)
+			push(valid_kept, ob);
+		for (let g in groups) {
+			let test_set = [];
+			for (let ob in leaves)
+				push(test_set, ob);
+			push(test_set, g);
+			let gc = run_core_check(test_set);
+			if (gc.ok) {
+				push(valid_kept, g);
+			}
+			else {
+				skipped++;
+				isolated_here++;
+				skipped_reasons["incompatible_group"] = (skipped_reasons["incompatible_group"] || 0) + 1;
+			}
+		}
+		kept = valid_kept;
+		final_check = run_core_check(kept);
+		if (!final_check.ok) {
+			return { ok: false, usable: 0, skipped, skipped_reasons, core_checks };
+		}
+	}
+
+	doc.outbounds = kept;
+	doc.skipped = skipped;
+	if (length(keys(skipped_reasons)) > 0)
+		doc.skipped_reasons = skipped_reasons;
+	if (!write_json(normalized_path, doc))
+		return { ok: false, usable: 0, skipped, skipped_reasons, core_checks };
+
+	if (isolated_here > 0) {
+		log_message("Isolated " + isolated_here + " incompatible node(s) for '" + as_string(section_label) +
+			"' (kept " + usable_proxy_count + " valid, core_checks=" + core_checks + "): " + format_skipped_reasons(skipped_reasons), "warn");
+	}
+
+	return {
+		ok: true,
+		usable: usable_proxy_count,
+		skipped,
+		skipped_reasons,
+		core_checks
+	};
+}
+
+function download_subscription(url, filepath, http_proxy_address, headers_filepath, effective_user_agent, effective_hwid, device_headers, deadline, minimal_headers) {
 	let retries = 3;
 	let wait_seconds = 2;
 	let timeout = 15;
 	let stamp = clock();
 	let suffix = sprintf(".part.%d.%d", stamp[0], stamp[1]);
 	let tmpfile = filepath + suffix;
-	let headers_tmpfile = headers_filepath != "" ? headers_filepath + suffix : "";
-	let resolution_failed = false;
-	let timed_out = false;
+	let headers_tmpfile = (headers_filepath != "" ? headers_filepath : filepath + ".hdr") + suffix;
+	let host = sanitize_url_host(url);
+	let last_diag = {
+		status: 1,
+		curl_code: 1,
+		http_code: 0,
+		redirects: 0,
+		host,
+		redirect_host: "",
+		stage: "network_error"
+	};
 
 	unlink_path(tmpfile);
-	if (headers_tmpfile != "")
-		unlink_path(headers_tmpfile);
+	unlink_path(headers_tmpfile);
 
 	for (let attempt = 1; attempt <= retries; attempt++) {
 		let remaining = deadline - int(clock(true)[0]);
-		if (remaining <= 0)
-			return 28;
+		if (remaining <= 0) {
+			last_diag.status = 28;
+			last_diag.curl_code = 28;
+			last_diag.stage = "timeout";
+			return last_diag;
+		}
 		let args = [
 			"curl", "-fL", "-sS",
 			"--max-time", min(30, remaining),
 			"--max-filesize", subscription_io.SOURCE_LIMIT,
-			"--max-redirs", "5",
+			"--max-redirs", "10",
 			"--connect-timeout", timeout,
 			"--speed-time", timeout,
 			"--speed-limit", "1"
@@ -1702,25 +2354,25 @@ function download_subscription(url, filepath, http_proxy_address, headers_filepa
 			push(args, "-x");
 			push(args, "http://" + http_proxy_address);
 		}
-		if (headers_tmpfile != "") {
-			push(args, "-D");
-			push(args, headers_tmpfile);
-		}
+		push(args, "-D");
+		push(args, headers_tmpfile);
 
 		let request_headers = [
-			"User-Agent: " + get_subscription_user_agent(effective_user_agent),
-			"X-HWID: " + get_subscription_hwid(effective_hwid)
+			"User-Agent: " + get_subscription_user_agent(effective_user_agent)
 		];
-		for (let header in device_request_headers(device_headers))
-			push(request_headers, header);
+		if (!minimal_headers) {
+			push(request_headers, "X-HWID: " + get_subscription_hwid(effective_hwid));
+			for (let header in device_request_headers(device_headers))
+				push(request_headers, header);
+		}
 		for (let header in request_headers) {
 			push(args, "-H");
 			push(args, header);
 		}
 		push(args, url);
 
-		let pipe = fs.popen(command_from_args(args), "r"), output = fs.open(tmpfile, "w");
-		let copied = { ok: false };
+		let pipe = fs.popen(command_from_args(args) + " 2>/dev/null", "r"), output = fs.open(tmpfile, "w");
+		let copied = { ok: false, bytes: 0, too_large: false };
 		if (pipe && output && fs.chmod(tmpfile, 384))
 			copied = subscription_io.copy_stream(pipe, output, subscription_io.SOURCE_LIMIT);
 		let closed = output ? output.close() : false;
@@ -1728,7 +2380,20 @@ function download_subscription(url, filepath, http_proxy_address, headers_filepa
 		if (status > 255)
 			status = int(status / 256);
 		let oversized = copied.too_large || status == 63 ||
-			(headers_tmpfile != "" && subscription_io.exceeds_limit(headers_tmpfile, subscription_io.HEADER_LIMIT));
+			subscription_io.exceeds_limit(headers_tmpfile, subscription_io.HEADER_LIMIT);
+		let hdr_diag = parse_http_headers_diag(headers_tmpfile, host);
+		let empty_body = status == 0 && (!copied.bytes || copied.bytes <= 0);
+
+		last_diag = {
+			status: status,
+			curl_code: status,
+			http_code: hdr_diag.http_code,
+			redirects: hdr_diag.redirects,
+			host: host,
+			redirect_host: hdr_diag.final_host != host ? hdr_diag.final_host : "",
+			stage: classify_download_stage(status, hdr_diag.http_code, http_proxy_address != "", oversized, empty_body)
+		};
+
 		if (status == 0 && copied.ok && closed && !oversized && copied.bytes > 0 &&
 			subscription_io.complete_file(tmpfile, copied.bytes) && move_file(tmpfile, filepath)) {
 			if (headers_filepath != "") {
@@ -1739,20 +2404,36 @@ function download_subscription(url, filepath, http_proxy_address, headers_filepa
 					unlink_path(headers_tmpfile);
 				}
 			}
-			return 0;
+			else {
+				unlink_path(headers_tmpfile);
+			}
+			last_diag.status = 0;
+			last_diag.stage = "ok";
+			return last_diag;
 		}
 
 		unlink_path(tmpfile);
 		unlink_path(headers_tmpfile);
 
-		if (oversized)
-			return 63;
-		timed_out = status == 28;
-		if (int(clock(true)[0]) >= deadline)
-			return 28;
+		if (oversized) {
+			last_diag.status = 63;
+			last_diag.stage = "oversize";
+			return last_diag;
+		}
+		if (int(clock(true)[0]) >= deadline) {
+			last_diag.status = 28;
+			last_diag.stage = "timeout";
+			return last_diag;
+		}
 
 		if (status == 5 || status == 6) {
-			resolution_failed = true;
+			last_diag.status = 6;
+			break;
+		}
+		if (hdr_diag.http_code == 400 || hdr_diag.http_code == 401 || hdr_diag.http_code == 403 ||
+			hdr_diag.http_code == 404 || hdr_diag.http_code == 406 || hdr_diag.http_code == 410) {
+			// Deterministic client/auth/not-found response: do not waste retries on same profile.
+			last_diag.status = 1;
 			break;
 		}
 
@@ -1762,7 +2443,9 @@ function download_subscription(url, filepath, http_proxy_address, headers_filepa
 
 	unlink_path(tmpfile);
 	unlink_path(headers_tmpfile);
-	return resolution_failed ? 6 : (timed_out ? 28 : 1);
+	if (last_diag.status != 6 && last_diag.status != 28 && last_diag.status != 63)
+		last_diag.status = 1;
+	return last_diag;
 }
 
 function copy_valid_metadata_output(metadata_tmpfile, metadata_output_path) {
@@ -1847,7 +2530,7 @@ function get_subscription_download_proxy_address(section_name_value, sections, p
 	return address;
 }
 
-function download_subscription_into_cache(section_name_value, subscription_url, subscription_json_path, subscription_url_cache_path, service_proxy_address_value, subscription_user_agent, subscription_hwid, source_index, cache_section, metadata_output_path, sections, subscription_device_headers) {
+function download_subscription_into_cache(section_name_value, subscription_url, subscription_json_path, subscription_url_cache_path, service_proxy_address_value, subscription_user_agent, subscription_hwid, source_index, cache_section, metadata_output_path, sections, subscription_device_headers, download_section_name) {
 	ensure_dir(TMP_SUBSCRIPTION_FOLDER);
 	let subscription_user_agent_cache_path = source_user_agent_path(TMP_SUBSCRIPTION_FOLDER, cache_section);
 	let subscription_hwid_cache_path = source_hwid_path(TMP_SUBSCRIPTION_FOLDER, cache_section);
@@ -1860,6 +2543,18 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 	let default_user_agent = get_subscription_user_agent("");
 	let subscription_device_headers_signature = connections.device_headers_signature(subscription_device_headers);
 	let parser = subscription_parser();
+	let host = sanitize_url_host(subscription_url);
+	let route_label = download_route_label(service_proxy_address_value, download_section_name);
+	last_download_diag = {
+		host,
+		redirect_host: "",
+		redirects: 0,
+		download_route: route_label,
+		stage: "init",
+		http_code: 0,
+		skipped_count: 0,
+		skipped_reasons: {}
+	};
 	// One budget spans every retry and automatic request-profile fallback.
 	let budget = int(getenv("ROUTEX_SUBSCRIPTION_DOWNLOAD_BUDGET") || "90");
 	if (budget < 1 || budget > 90)
@@ -1875,32 +2570,56 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 		unlink_path(metadata_tmpfile);
 
 		let effective_hwid = get_subscription_hwid(subscription_hwid);
-		let download_status = download_subscription(subscription_url, raw_tmpfile, service_proxy_address_value, headers_tmpfile, effective_user_agent, effective_hwid, subscription_device_headers, deadline);
+		let minimal_headers = subscription_user_agent == "" && effective_user_agent == "curl/8.0";
+		let dl = download_subscription(subscription_url, raw_tmpfile, service_proxy_address_value, headers_tmpfile, effective_user_agent, effective_hwid, subscription_device_headers, deadline, minimal_headers);
+		let download_status = dl.status;
+		last_download_diag = {
+			host: dl.host || host,
+			redirect_host: dl.redirect_host || "",
+			redirects: int_or_zero(dl.redirects),
+			download_route: route_label,
+			stage: dl.stage || "network_error",
+			http_code: int_or_zero(dl.http_code),
+			skipped_count: 0,
+			skipped_reasons: {}
+		};
+		let diag_text = format_download_diag_summary(last_download_diag);
+
 		if (download_status != 0) {
 			if (metadata_output_path != "")
 				unlink_path(metadata_output_path);
 			if (download_status == 63) {
-				log_message("Subscription response exceeds size limit for rule '" + section_name_value + "'; keeping the working cache", "error");
+				log_message("Subscription response exceeds size limit for rule '" + section_name_value + "' [" + diag_text + "]; keeping the working cache", "error");
 				break;
 			}
 			if (int(clock(true)[0]) >= deadline) {
-				log_message("Subscription download time budget exhausted for rule '" + section_name_value + "'; keeping the working cache", "error");
+				last_download_diag.stage = "timeout";
+				log_message("Subscription download time budget exhausted for rule '" + section_name_value + "' [" + format_download_diag_summary(last_download_diag) + "]; keeping the working cache", "error");
 				break;
 			}
 			if (download_status == 6) {
-				log_message("Subscription download failed for rule '" + section_name_value + "' because the subscription host could not be resolved; compatibility retries skipped", "warn");
+				log_message("Subscription download failed for rule '" + section_name_value + "' [" + diag_text + "]; compatibility retries skipped", "warn");
+				break;
+			}
+			if (dl.http_code == 404 || dl.http_code == 410) {
+				log_message("Subscription download failed for rule '" + section_name_value + "' [" + diag_text + "]; resource not found", "warn");
+				break;
+			}
+			if (dl.stage == "connect" || dl.stage == "proxy_connect" || dl.stage == "tls") {
+				log_message("Subscription download failed for rule '" + section_name_value + "' [" + diag_text + "]; skipping UA compatibility retries", "warn");
 				break;
 			}
 			else if (subscription_user_agent != "")
-				log_message("Subscription download failed for rule '" + section_name_value + "' with the configured request profile", "warn");
+				log_message("Subscription download failed for rule '" + section_name_value + "' with the configured request profile [" + diag_text + "]", "warn");
 			else
-				log_message("Subscription download attempt " + attempt_index + " failed for rule '" + section_name_value + "'; trying another compatibility profile", "warn");
+				log_message("Subscription download attempt " + attempt_index + " failed for rule '" + section_name_value + "' [" + diag_text + "]; trying another compatibility profile", "warn");
 			continue;
 		}
 
 		if (parser.content_is_gzip(raw_tmpfile)) {
 			if (!parser.try_decode_gzip_content_file(raw_tmpfile)) {
-				log_message("Cannot decode subscription within size limit for rule '" + section_name_value + "'; keeping the working cache", "error");
+				last_download_diag.stage = "gzip_decode";
+				log_message("Cannot decode subscription within size limit for rule '" + section_name_value + "' [" + format_download_diag_summary(last_download_diag) + "]; keeping the working cache", "error");
 				break;
 			}
 			log_message("Decoded gzip-compressed subscription body for rule '" + section_name_value + "'", "info");
@@ -1910,18 +2629,32 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 		copy_valid_metadata_output(metadata_tmpfile, metadata_output_path);
 
 		if (!parser.normalize_content_validated(raw_tmpfile, normalized_tmpfile)) {
+			last_download_diag.stage = "parse_invalid";
 			if (metadata_output_path != "")
 				unlink_path(metadata_output_path);
 			if (subscription_user_agent != "")
-				log_message("Downloaded subscription for rule '" + section_name_value + "' is invalid with the configured request profile", "error");
+				log_message("Downloaded subscription for rule '" + section_name_value + "' is invalid with the configured request profile [" + format_download_diag_summary(last_download_diag) + "]", "error");
 			else
-				log_message("Downloaded subscription for rule '" + section_name_value + "' is invalid; trying another compatibility profile", "warn");
+				log_message("Downloaded subscription for rule '" + section_name_value + "' is invalid [" + format_download_diag_summary(last_download_diag) + "]; trying another compatibility profile", "warn");
 			continue;
+		}
+
+		let iso = isolate_outbounds_for_active_core(normalized_tmpfile, section_name_value);
+		last_download_diag.skipped_count = int_or_zero(iso.skipped);
+		last_download_diag.skipped_reasons = type(iso.skipped_reasons) == "object" ? iso.skipped_reasons : {};
+		last_download_diag.core_checks = int_or_zero(iso.core_checks);
+		if (!iso.ok || iso.usable <= 0) {
+			last_download_diag.stage = "no_usable_outbounds";
+			if (metadata_output_path != "")
+				unlink_path(metadata_output_path);
+			log_message("No usable outbounds remained after core compatibility isolation for rule '" + section_name_value + "' [" + format_download_diag_summary(last_download_diag) + "]; keeping the working cache", "error");
+			break;
 		}
 
 		if (!subscription_share_link.populate_subscription_file(normalized_tmpfile))
 			log_message("Failed to cache direct proxy links for subscription rule '" + section_name_value + "'", "warn");
 		if (subscription_io.exceeds_limit(normalized_tmpfile, subscription_io.CACHE_LIMIT)) {
+			last_download_diag.stage = "oversize";
 			log_message("Normalized subscription exceeds size limit for rule '" + section_name_value + "'; keeping the working cache", "error");
 			break;
 		}
@@ -1949,6 +2682,7 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 		let unchanged = file_nonempty(subscription_json_path) &&
 			parser.runtime_outbounds_equal(normalized_tmpfile, subscription_json_path);
 		if (!publish_source(TMP_SUBSCRIPTION_FOLDER, cache_section, normalized_tmpfile, record)) {
+			last_download_diag.stage = "commit_failed";
 			log_message("Failed to commit subscription source for rule '" + section_name_value + "'; keeping the working cache", "error");
 			if (metadata_output_path != "")
 				unlink_path(metadata_output_path);
@@ -1967,6 +2701,7 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 		unlink_path(headers_tmpfile);
 		unlink_path(normalized_tmpfile);
 		unlink_path(metadata_tmpfile);
+		last_download_diag.stage = "ok";
 		log_subscription_source_summary(section_name_value, source_index, subscription_json_path, unchanged ? "runtime-unchanged" : "imported");
 		return unchanged ? 2 : 0;
 	}
@@ -1977,10 +2712,11 @@ function download_subscription_into_cache(section_name_value, subscription_url, 
 	unlink_path(headers_tmpfile);
 	unlink_path(normalized_tmpfile);
 	unlink_path(metadata_tmpfile);
+	let final_diag = format_download_diag_summary(last_download_diag);
 	if (subscription_user_agent != "")
-		log_message("Configured subscription request profile for rule '" + section_name_value + "' did not produce valid proxy entries", "error");
+		log_message("Configured subscription request profile for rule '" + section_name_value + "' did not produce valid proxy entries [" + final_diag + "]", "error");
 	else
-		log_message("No compatible subscription request profile produced valid proxy entries for rule '" + section_name_value + "'", "error");
+		log_message("No compatible subscription request profile produced valid proxy entries for rule '" + section_name_value + "' [" + final_diag + "]", "error");
 	return 1;
 }
 
@@ -2065,7 +2801,8 @@ function update_subscription_source(section_name_value, index_value, entry, phas
 		source_section,
 		as_string(metadata_output_path),
 		sections,
-		parsed.device_headers
+		parsed.device_headers,
+		parsed.download_section
 	);
 }
 
@@ -2328,21 +3065,28 @@ function catalog_status_path(sub_id) {
 	return ROUTEX_SUBSCRIPTION_UPDATE_STATE_DIR + "/catalog-" + as_string(sub_id) + ".status.json";
 }
 
-function write_catalog_subscription_status(sub_id, status_value, reason, detail) {
+function write_catalog_subscription_status(sub_id, status_value, reason, detail, extra) {
 	sub_id = as_string(sub_id);
 	if (sub_id == "" || !cache_section_is_safe("catalog-" + sub_id))
 		return;
 	ensure_dir(ROUTEX_SUBSCRIPTION_UPDATE_STATE_DIR);
-	write_json(catalog_status_path(sub_id), {
+	let payload = {
 		sub_id,
 		status: as_string(status_value),
 		reason: as_string(reason || ""),
 		detail: as_string(detail || ""),
 		updated_at: current_timestamp_value()
-	});
+	};
+	if (type(extra) == "object") {
+		for (let key, val in extra) {
+			if (val != null)
+				payload[key] = val;
+		}
+	}
+	write_json(catalog_status_path(sub_id), payload);
 }
 
-function read_catalog_cached_outbounds(sub_id, sub_section) {
+function read_catalog_cached_document(sub_id, sub_section) {
 	let source_section = "catalog-" + as_string(sub_id);
 	let candidates = [
 		source_json_path(TMP_SUBSCRIPTION_FOLDER, source_section),
@@ -2356,99 +3100,58 @@ function read_catalog_cached_outbounds(sub_id, sub_section) {
 	for (let p in candidates) {
 		let data = read_json(p);
 		if (type(data) == "object" && type(data.outbounds) == "array")
-			return data.outbounds;
+			return data;
 	}
-	return [];
+	return null;
 }
 
-function fnv1a_32(str, seed) {
-	let h = seed != null ? seed : 2166136261;
+function read_catalog_cached_outbounds(sub_id, sub_section) {
+	let doc = read_catalog_cached_document(sub_id, sub_section);
+	return doc ? doc.outbounds : [];
+}
+
+function fnv1a_32_update(h, str) {
 	str = as_string(str);
 	for (let i = 0; i < length(str); i++) {
 		h = ((h ^ ord(str, i)) * 16777619) & 0xffffffff;
 	}
-	return sprintf("%08x", h);
+	return h;
+}
+
+function fnv1a_32(str, seed) {
+	let h = seed != null ? seed : 2166136261;
+	return sprintf("%08x", fnv1a_32_update(h, str));
 }
 
 function catalog_outbounds_snapshot_id(outbounds) {
 	if (type(outbounds) != "array" || length(outbounds) == 0)
 		return "empty";
-	let parts = [ "" + length(outbounds) ];
+	let h1 = 2166136261;
+	let h2 = 2166136261 ^ 0x5bd1e995;
+	let header = "" + length(outbounds);
+	h1 = fnv1a_32_update(h1, header);
+	h2 = fnv1a_32_update(h2, header);
 	for (let i = 0; i < length(outbounds); i++) {
 		let ob = outbounds[i];
 		if (type(ob) != "object")
 			continue;
-		push(parts, join("|", [
+		let line = "\n" + join("|", [
 			"n" + i,
 			as_string(ob.remark || ob.tag || ""),
 			lc(as_string(ob.type || "")),
 			as_string(ob.server || ""),
 			as_string(ob.server_port || ""),
 			as_string(ob.detour || "")
-		]));
+		]);
+		h1 = fnv1a_32_update(h1, line);
+		h2 = fnv1a_32_update(h2, line);
 	}
-	let raw = join("\n", parts);
-	return fnv1a_32(raw, 2166136261) + fnv1a_32(raw, 2166136261 ^ 0x5bd1e995);
+	return sprintf("%08x%08x", h1, h2);
 }
 
-function catalog_filter_preview_eval(outbounds, filter_obj, node_prefix) {
-	let urltest_mod = require("singbox.urltest");
-	let prefix = trim(as_string(node_prefix));
-	let keys_list = [];
-	let names = {};
-	let nodes = [];
-	for (let i = 0; i < length(outbounds); i++) {
-		let ob = outbounds[i];
-		if (type(ob) != "object")
-			continue;
-		let key = "n" + i;
-		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
-		let disp_name = prefix != "" ? (prefix + " " + raw_name) : raw_name;
-		push(keys_list, key);
-		names[key] = disp_name;
-		push(nodes, {
-			key,
-			tag: as_string(ob.tag || raw_name),
-			display_name: disp_name,
-			protocol: lc(as_string(ob.type || ""))
-		});
-	}
-	let countries = urltest_mod.countries_from_flag_names(names);
-	for (let n in nodes)
-		n.country = as_string(countries[n.key] || "");
-
-	if (type(filter_obj) != "object") {
-		let all_names = map(nodes, n => n.display_name);
-		return { total: length(nodes), matched_count: length(all_names), matched: all_names, nodes };
-	}
-
-	let mode = as_string(filter_obj.filter_mode || "disabled");
-	if (mode == "" || mode == "disabled") {
-		let all_names = map(nodes, n => n.display_name);
-		return { total: length(nodes), matched_count: length(all_names), matched: all_names, nodes };
-	}
-
-	let detect = as_string(filter_obj.detect_server_country || "flag_emoji");
-	let eff_countries = detect != "disabled" ? countries : {};
-	let list_or_arr = function(v) {
-		if (type(v) == "array") return v;
-		if (v == null || as_string(v) == "") return [];
-		return [ as_string(v) ];
-	};
-	let kept_keys = urltest_mod.filter_mode(
-		mode,
-		keys_list,
-		names,
-		eff_countries,
-		list_or_arr(filter_obj.include_outbounds),
-		list_or_arr(filter_obj.include_regex),
-		list_or_arr(filter_obj.include_countries),
-		list_or_arr(filter_obj.exclude_outbounds),
-		list_or_arr(filter_obj.exclude_regex),
-		list_or_arr(filter_obj.exclude_countries)
-	);
-	let matched = map(kept_keys, k => as_string(names[k] || k));
-	return { total: length(nodes), matched_count: length(matched), matched, nodes };
+function catalog_filter_preview_eval(outbounds, filter_obj, node_prefix, prepared) {
+	let selection = require("singbox.selection");
+	return selection.filter_catalog_subscription_outbounds(outbounds, filter_obj, node_prefix, prepared);
 }
 
 function inspect_catalog_subscriptions(req_arg) {
@@ -2475,6 +3178,8 @@ function inspect_catalog_subscriptions(req_arg) {
 			total: preview.total,
 			matched_count: preview.matched_count,
 			matched: preview.matched,
+			matched_keys: preview.matched_keys,
+			protocols: preview.protocols,
 			nodes: preview.nodes
 		});
 		return;
@@ -2482,27 +3187,30 @@ function inspect_catalog_subscriptions(req_arg) {
 
 	let subs_out = {};
 	let all_filters = connections.subscription_filters();
+	let selection = require("singbox.selection");
 	for (let sub in connections.catalog_subscriptions()) {
 		let sub_id = section_name(sub);
 		if (sub_id == "" || (req_arg != "" && req_arg != sub_id))
 			continue;
-		let outbounds = read_catalog_cached_outbounds(sub_id, sub);
+		let doc = read_catalog_cached_document(sub_id, sub);
+		let outbounds = doc ? doc.outbounds : [];
 		let prefix = connections.subscription_node_prefix({}, sub);
-		let all_eval = catalog_filter_preview_eval(outbounds, null, prefix);
+		let prepared = selection.prepare_catalog_subscription_index(outbounds, prefix);
+		let all_eval = catalog_filter_preview_eval(outbounds, null, prefix, prepared);
 		let st = read_json(catalog_status_path(sub_id));
 		if (type(st) != "object")
 			st = { sub_id, status: length(all_eval.nodes) > 0 ? "cached" : "never", reason: "", detail: "", updated_at: "" };
 
 		let flt_previews = {
-			all: { count: all_eval.matched_count, matched: all_eval.matched }
+			all: { count: all_eval.matched_count, matched: all_eval.matched, keys: all_eval.matched_keys }
 		};
 		for (let flt in all_filters) {
 			let fid = section_name(flt);
 			let fsub = option(flt, "subscription", "");
-			if (fid == "" || (fsub != "" && fsub != sub_id))
+			if (fid == "" || fsub != sub_id)
 				continue;
-			let ev = catalog_filter_preview_eval(outbounds, flt, prefix);
-			flt_previews[fid] = { count: ev.matched_count, matched: ev.matched };
+			let ev = catalog_filter_preview_eval(outbounds, flt, prefix, prepared);
+			flt_previews[fid] = { count: ev.matched_count, matched: ev.matched, keys: ev.matched_keys };
 		}
 
 		subs_out[sub_id] = {
@@ -2510,6 +3218,9 @@ function inspect_catalog_subscriptions(req_arg) {
 			snapshot_id: catalog_outbounds_snapshot_id(outbounds),
 			status: st,
 			node_count: all_eval.total,
+			skipped_count: doc ? int_or_zero(doc.skipped) : int_or_zero(st.skipped_count),
+			skipped_reasons: (doc && type(doc.skipped_reasons) == "object") ? doc.skipped_reasons : object_or_empty(st.skipped_reasons),
+			protocols: all_eval.protocols,
 			nodes: all_eval.nodes,
 			filters: flt_previews
 		};
@@ -2715,8 +3426,22 @@ function subscription_update_catalog_entry(sections, sub_id, force) {
 		source_section,
 		metadata_output_path,
 		sections,
-		parsed.device_headers
+		parsed.device_headers,
+		parsed.download_section
 	);
+
+	let diag = object_or_empty(last_download_diag);
+	let diag_extra = {
+		host: as_string(diag.host || sanitize_url_host(parsed.url)),
+		redirect_host: as_string(diag.redirect_host || ""),
+		redirects: int_or_zero(diag.redirects),
+		download_route: as_string(diag.download_route || download_route_label(proxy, parsed.download_section)),
+		stage: as_string(diag.stage || ""),
+		http_code: int_or_zero(diag.http_code),
+		skipped_count: int_or_zero(diag.skipped_count),
+		skipped_reasons: type(diag.skipped_reasons) == "object" ? diag.skipped_reasons : {},
+		core_checks: int_or_zero(diag.core_checks)
+	};
 
 	if (update_result == 0 || update_result == 2) {
 		write_subscription_update_timestamp("catalog-" + sub_id);
@@ -2732,20 +3457,34 @@ function subscription_update_catalog_entry(sections, sub_id, force) {
 				ROUTEX_SUBSCRIPTION_METADATA_DIR + "/" + ref.name + ".json"
 			);
 		}
+		let base_msg = update_result == 0 ? "Updated successfully" : "No changes";
+		if (diag_extra.skipped_count > 0) {
+			let reasons_txt = format_skipped_reasons(diag_extra.skipped_reasons);
+			base_msg += " (skipped " + diag_extra.skipped_count + (reasons_txt != "" ? (": " + reasons_txt) : "") + ")";
+		}
 		write_catalog_subscription_status(
 			sub_id,
 			update_result == 0 ? "ok" : "unchanged",
 			"",
-			update_result == 0 ? "Updated successfully" : "No changes"
+			base_msg,
+			diag_extra
 		);
 	}
 	else if (update_result != 4) {
 		let preserved = status.usable && status.current;
+		let diag_summary = format_download_diag_summary(diag_extra);
+		let skip_txt = diag_extra.skipped_count > 0 ? (", skipped " + diag_extra.skipped_count + ": " + format_skipped_reasons(diag_extra.skipped_reasons)) : "";
 		let detail = preserved
-			? "Download failed; keeping last successful cache"
-			: "Download failed and no usable cache is available";
+			? ("Update failed [" + diag_summary + skip_txt + "]; keeping last successful cache")
+			: ("Update failed [" + diag_summary + skip_txt + "] and no usable cache is available");
 		log_message("Catalog subscription '" + sub_id + "': " + detail, "warn");
-		write_catalog_subscription_status(sub_id, "error", "download_failed", detail);
+		write_catalog_subscription_status(
+			sub_id,
+			"error",
+			diag_extra.stage != "" ? diag_extra.stage : "download_failed",
+			detail,
+			diag_extra
+		);
 	}
 
 	unlink_path(metadata_output_path);
@@ -2875,14 +3614,33 @@ function ensure_subscription_source_for_prepare(state, section, source_index, en
 		source_section,
 		metadata_output_path,
 		state.sections,
-		parsed.device_headers
+		parsed.device_headers,
+		parsed.download_section
 	);
+
+	let diag = object_or_empty(last_download_diag);
+	let diag_extra = {
+		host: as_string(diag.host || sanitize_url_host(parsed.url)),
+		redirect_host: as_string(diag.redirect_host || ""),
+		redirects: int_or_zero(diag.redirects),
+		download_route: as_string(diag.download_route || download_route_label(proxy, parsed.download_section)),
+		stage: as_string(diag.stage || ""),
+		http_code: int_or_zero(diag.http_code),
+		skipped_count: int_or_zero(diag.skipped_count),
+		skipped_reasons: type(diag.skipped_reasons) == "object" ? diag.skipped_reasons : {},
+		core_checks: int_or_zero(diag.core_checks)
+	};
 
 	if (update_result == 0 || update_result == 2) {
 		append_metadata_file(metadata_tmpfile, metadata_output_path, source_index, source_section);
 		unlink_path(metadata_output_path);
 		if (sub_id != "") {
-			write_catalog_subscription_status(sub_id, update_result == 0 ? "ok" : "unchanged", "", "Prepared during startup");
+			let msg = "Prepared during startup";
+			if (diag_extra.skipped_count > 0) {
+				let rtxt = format_skipped_reasons(diag_extra.skipped_reasons);
+				msg += " (skipped " + diag_extra.skipped_count + (rtxt != "" ? (": " + rtxt) : "") + ")";
+			}
+			write_catalog_subscription_status(sub_id, update_result == 0 ? "ok" : "unchanged", "", msg, diag_extra);
 			if (type(state.prepared_catalog) == "object")
 				state.prepared_catalog[sub_id] = true;
 		}
@@ -2900,7 +3658,14 @@ function ensure_subscription_source_for_prepare(state, section, source_index, en
 	}
 
 	if (sub_id != "") {
-		write_catalog_subscription_status(sub_id, "error", "download_failed", "Download failed and no usable cache is available");
+		let diag_summary = format_download_diag_summary(diag_extra);
+		write_catalog_subscription_status(
+			sub_id,
+			"error",
+			diag_extra.stage != "" ? diag_extra.stage : "download_failed",
+			"Update failed [" + diag_summary + "] and no usable cache is available",
+			diag_extra
+		);
 		if (type(state.prepared_catalog) == "object")
 			state.prepared_catalog[sub_id] = false;
 	}
@@ -3361,6 +4126,28 @@ else if (mode == "update-request") {
 }
 else if (mode == "catalog-status") {
 	read_catalog_subscription_status(ARGV[1] || "");
+}
+else if (mode == "mark-catalog-queued") {
+	let target = as_string(ARGV[1] || "");
+	let reason = as_string(ARGV[2] || "waiting_for_reload");
+	let detail = as_string(ARGV[3] || "Waiting for RouteX reload to finish");
+	if (target != "" && connections.catalog_subscription(target) != null) {
+		write_catalog_subscription_status(target, "queued", reason, detail);
+	}
+	else if (target != "") {
+		let sec = find_section(uci_sections(), target);
+		for (let b in connections.subscription_bindings(sec)) {
+			if (b.sub_id != "")
+				write_catalog_subscription_status(b.sub_id, "queued", reason, detail);
+		}
+	}
+	else {
+		for (let sub in connections.catalog_subscriptions()) {
+			let id = section_name(sub);
+			if (id != "")
+				write_catalog_subscription_status(id, "queued", reason, detail);
+		}
+	}
 }
 else if (mode == "catalog-inspect") {
 	inspect_catalog_subscriptions(ARGV[1] || "");

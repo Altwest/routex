@@ -24,6 +24,7 @@ const CONFIG_FILE = getenv("ROUTEX_CONFIG_FILE") || "/etc/config/" + CONFIG_NAME
 const RELOAD_LOCK_DIR = getenv("ROUTEX_RELOAD_LOCK_DIR") || "/var/run/routex.reload.lock";
 const RUNTIME_STATE_DIR = getenv("ROUTEX_RUNTIME_STATE_DIR") || "/var/run/routex";
 const PENDING_RELOAD_FILE = getenv("ROUTEX_PENDING_RELOAD_FILE") || RUNTIME_STATE_DIR + "/reload.pending";
+const SUBSCRIPTION_UPDATE_QUEUE_DIR = getenv("ROUTEX_SUBSCRIPTION_UPDATE_QUEUE_DIR") || RUNTIME_STATE_DIR + "/subscription-update-queue";
 const START_RETRY_FILE = getenv("ROUTEX_START_RETRY_FILE") || RUNTIME_STATE_DIR + "/start.retry";
 const START_RETRY_PID_FILE = getenv("ROUTEX_START_RETRY_PID_FILE") || RUNTIME_STATE_DIR + "/start-retry.pid";
 const START_RETRY_DELAY_SECONDS = getenv("ROUTEX_START_RETRY_DELAY_SECONDS") || "30";
@@ -680,6 +681,23 @@ function reload_begin(reason, owner_pid, runtime_running_value, service_enabled_
 	return 0;
 }
 
+function has_queued_subscription_updates() {
+	if (fs.stat(SUBSCRIPTION_UPDATE_QUEUE_DIR) == null)
+		return false;
+	for (let name in fs.lsdir(SUBSCRIPTION_UPDATE_QUEUE_DIR) || []) {
+		if (length(name) > 9 && substr(name, length(name) - 9) == ".req.json")
+			return true;
+	}
+	return false;
+}
+
+function drain_queued_subscription_updates_async() {
+	if (!has_queued_subscription_updates())
+		return;
+	let cmd = command_from_args([ "ucode", "-L", LIB_DIR, LIB_DIR + "/components/updates.uc", "drain-subscription-update-queue" ]);
+	system(cmd + " </dev/null >/dev/null 2>&1 1000>&- &");
+}
+
 function reload_finish_value(reason, job_id, status) {
 	status = int(status || 0);
 	finish_external_service_action("reload", job_id, status);
@@ -687,6 +705,7 @@ function reload_finish_value(reason, job_id, status) {
 	release_runtime_dir_lock(RELOAD_LOCK_DIR);
 	if (active_service_action_value() == "")
 		run_pending_reload_if_requested(PENDING_RELOAD_FILE, SERVICE_INIT);
+	drain_queued_subscription_updates_async();
 	return { status, sync };
 }
 

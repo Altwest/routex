@@ -4490,3 +4490,42 @@ msgstr "Этот URL подписки уже привязан из катало�
 
 msgid "This network interface is already linked from the catalog"
 msgstr "Этот сетевой интерфейс уже привязан из каталога"
+
+msgid "Check external IP"
+msgstr "Проверить внешний IP"
+
+msgid "External IP check failed"
+msgstr "Не удалось проверить внешний IP"
+
+msgid "Include protocols"
+msgstr "Включить протоколы"
+
+msgid "Exclude protocols"
+msgstr "Исключить протоколы"
+
+msgid "Display name (optional, used as node prefix)"
+msgstr "Имя подписки (необязательно, префикс имён узлов)"
+
+msgid "Optional — used as prefix for node names"
+msgstr "Необязательно — будет префиксом к именам узлов"
+
+msgid "Check all (%d)"
+msgstr "Проверить все (%d)"
+
+msgid "Shown: %d of %d"
+msgstr "Показано: %d из %d"
+
+msgid "Select all shown"
+msgstr "Выбрать все показанные"
+
+msgid "Search servers..."
+msgstr "Поиск по имени, стране, протоколу..."
+
+msgid "All servers"
+msgstr "Все серверы"
+
+msgid "Unnamed"
+msgstr "Без имени"
+
+msgid "Stale data"
+msgstr "Устаревшие данные"

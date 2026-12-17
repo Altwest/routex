@@ -1482,13 +1482,20 @@ function disable_service() {
 let mode = ARGV[0] || "";
 let status = 1;
 let operation_lock=null;
+let own_reload_lock=false;
 if(index(["main","start","stop","reload","dns-failover-apply","restart","enable","disable","dnsmasq-restore","restore-dnsmasq","uninstall"],mode)>=0) {
 	operation_lock=require("service.operation_lock").acquire("lifecycle");
 	if(!operation_lock) {
 		warn("Another configuration operation is already running\n");
 		exit(1);
 	}
+	if(mode=="reload" && as_string(getenv("ROUTEX_UI_ACTION_TRACKED") || "0") != "1") {
+		if(module_success(STATE_UC, [ "acquire-runtime-dir-lock", RELOAD_LOCK_DIR, owner_pid() ]))
+			own_reload_lock=true;
+	}
 	if(index(["main","start","restart","reload"],mode)>=0 && !require("service.config_transaction").before_start().success) {
+		if(own_reload_lock) release_reload_lock();
+		require("service.operation_lock").release(operation_lock);
 		warn("Configuration recovery failed; startup stopped\n");
 		exit(1);
 	}
@@ -1545,5 +1552,20 @@ if(status==0 && index(["main","start","restart","reload"],mode)>=0) {
 if(mode=="stop" && !require("service.config_transaction").status().recovery_pending)
 	require("service.runtime_apply").clear();
 release_start_subscription_update_lock();
+if(own_reload_lock) release_reload_lock();
 require("service.operation_lock").release(operation_lock);
+if(index(["main","start","restart","reload"],mode)>=0) {
+	let sub_q_dir = getenv("ROUTEX_SUBSCRIPTION_UPDATE_QUEUE_DIR") || (RUNTIME_STATE_DIR + "/subscription-update-queue");
+	if(fs.stat(sub_q_dir) != null) {
+		let has_q = false;
+		for(let entry in fs.lsdir(sub_q_dir) || []) {
+			if(length(entry) > 9 && substr(entry, length(entry) - 9) == ".req.json") {
+				has_q = true;
+				break;
+			}
+		}
+		if(has_q)
+			system(command_from_args([ "ucode", "-L", LIB_DIR, UPDATES_UC, "drain-subscription-update-queue" ]) + " </dev/null >/dev/null 2>&1 1000>&- &");
+	}
+}
 exit(status);

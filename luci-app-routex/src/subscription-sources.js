@@ -1,4 +1,6 @@
 const RX_DASHBOARD_FILTERS = new Map();
+const RX_SECTION_IP_STATE = new Map();
+const RX_SINGLE_NODE_TESTING = new Set();
 
 const RX_COUNTRY_NAMES_RU = {
 	DE: "Германия", NL: "Нидерланды", FI: "Финляндия", US: "США", GB: "Великобритания",
@@ -211,6 +213,9 @@ function rxBuildSubscriptionLabelByCode({
 			? getMetadataSourceIndex(sectionName, Math.max(sourceCount, metaItems.length), meta)
 			: void 0;
 		const idx = parsedIdx || order + 1;
+		if (infoByIndex.has(idx)) {
+			return;
+		}
 		const title = `${meta.title || meta.fileName || ""}`.trim();
 		const label = rxSubscriptionShortLabel(title);
 		if (idx > 0 && label) {
@@ -247,6 +252,30 @@ function rxApplySubscriptionLabel(item, labelByCode, outboundMetadata) {
 		item.subscriptionLabel = info.label;
 		item.subscriptionTitle = info.title;
 		item.subscriptionSourceIndex = info.index;
+		item.sourceKind = "subscription";
+	}
+	const metaLabel = `${outboundMetadata?.sourceLabels?.[item.code] || ""}`.trim();
+	const metaKind = `${outboundMetadata?.sourceKinds?.[item.code] || ""}`.trim();
+	if (!item.subscriptionLabel && metaLabel) {
+		item.subscriptionLabel = rxSubscriptionShortLabel(metaLabel) || metaLabel;
+		item.subscriptionTitle = metaLabel;
+		item.sourceKind = metaKind || "source";
+	} else if (!item.subscriptionLabel) {
+		if (item.interfaceName) {
+			item.subscriptionLabel = item.interfaceName;
+			item.subscriptionTitle = item.interfaceName;
+			item.sourceKind = "tunnel";
+		} else if (item.urlTestInfo) {
+			item.subscriptionLabel = "URLTest";
+			item.subscriptionTitle = "URLTest";
+			item.sourceKind = "urltest";
+		} else if (item.priorityInfo) {
+			item.subscriptionLabel = "Priority";
+			item.subscriptionTitle = "Priority";
+			item.sourceKind = "priority";
+		}
+	} else if (metaKind && !item.sourceKind) {
+		item.sourceKind = metaKind;
 	}
 	const metaCountry = outboundMetadata?.countries?.[item.code] || item.country || "";
 	const cc = rxDetectCountryCode(item.displayName || item.code, metaCountry);
@@ -284,16 +313,164 @@ function rxRenderSubscriptionSourceBadge(item) {
 		return void 0;
 	}
 	const idx = Number(item?.subscriptionSourceIndex || 0);
-	const toneClass = idx > 0 ? ` fkp_dashboard-page__subscription-source--c${((idx - 1) % 6) + 1}` : "";
-	const tipPrefix = rxIsRuLocale() ? "Подписка: " : "Subscription: ";
+	const kind = `${item?.sourceKind || (idx > 0 ? "subscription" : "")}`.trim();
+	let toneClass = "";
+	if (idx > 0) {
+		toneClass = ` fkp_dashboard-page__subscription-source--c${((idx - 1) % 6) + 1}`;
+	} else if (kind === "tunnel") {
+		toneClass = " fkp_dashboard-page__subscription-source--tunnel";
+	} else if (kind === "urltest" || kind === "priority") {
+		toneClass = " fkp_dashboard-page__subscription-source--group";
+	} else if (kind === "manual" || kind === "json") {
+		toneClass = " fkp_dashboard-page__subscription-source--manual";
+	}
+	const isRu = rxIsRuLocale();
+	const kindPrefixMap = isRu
+		? { subscription: "Подписка: ", tunnel: "Туннель: ", manual: "Источник: ", json: "Источник: ", urltest: "Группа: ", priority: "Группа: " }
+		: { subscription: "Subscription: ", tunnel: "Tunnel: ", manual: "Source: ", json: "Source: ", urltest: "Group: ", priority: "Group: " };
+	const tipPrefix = kindPrefixMap[kind] || (isRu ? "Источник: " : "Source: ");
 	return E(
 		"span",
 		{
 			class: `fkp_dashboard-page__subscription-source${toneClass}`,
+			"data-rx-node-source": label,
+			"data-rx-node-source-kind": kind || "source",
 			title: `${tipPrefix}${item.subscriptionTitle || label}`
 		},
 		label
 	);
+}
+
+function rxFormatExternalIpError(errCode, errMsg) {
+	const isRu = rxIsRuLocale();
+	const mapRu = {
+		timeout: "Превышено время ожидания через выбранный выход",
+		dns_failed: "Ошибка разрешения DNS через выбранный выход",
+		connect_failed: "Не удалось подключиться через выбранный выход",
+		tls_error: "Ошибка TLS-рукопожатия через выбранный выход",
+		empty_reply: "Пустой ответ от сервера через выбранный выход",
+		recv_error: "Соединение сброшено через выбранный выход",
+		invalid_ip_response: "Сервис проверки IP вернул некорректный ответ",
+		config_missing: "Активная конфигурация ядра не найдена (запустите RouteX)",
+		outbound_not_found: "Текущий выход секции не найден в активной конфигурации",
+		core_start_failed: "Не удалось запустить временную проверку выбранного выхода"
+	};
+	if (isRu && mapRu[errCode]) {
+		return mapRu[errCode];
+	}
+	return errMsg || (isRu ? "Не удалось выполнить запрос через выбранный выход" : "Failed to check external IP through selected exit");
+}
+
+function rxRenderSingleNodeTestButton(sectionName, item, onTestSingle) {
+	if (!item || !item.code || item.runtimeAvailable === false) {
+		return void 0;
+	}
+	const key = `${sectionName}:${item.code}`;
+	const busy = RX_SINGLE_NODE_TESTING.has(key);
+	const isRu = rxIsRuLocale();
+	const label = isRu ? "Тест" : "Test";
+	return E("button", {
+		type: "button",
+		class: `btn fkp_dashboard-page__outbound-grid__item__test-button${busy ? " is-busy" : ""}`,
+		"data-rx-dashboard-node-test": item.code,
+		"data-rx-dashboard-node-section": sectionName,
+		disabled: busy ? true : void 0,
+		title: isRu ? "Проверить задержку этого сервера" : "Test latency for this server",
+		"aria-label": isRu ? "Проверить задержку этого сервера" : "Test latency for this server",
+		click: (ev) => {
+			ev.preventDefault();
+			ev.stopPropagation();
+			if (!busy && typeof onTestSingle === "function") {
+				onTestSingle(sectionName, item.code, item);
+			}
+		}
+	}, busy ? "…" : label);
+}
+
+function rxRenderCheckIpButton(sectionName, onCheckIp) {
+	const st = RX_SECTION_IP_STATE.get(sectionName);
+	const busy = !!(st && st.loading);
+	const isRu = rxIsRuLocale();
+	const label = busy
+		? (isRu ? "Проверка IP..." : "Checking IP...")
+		: (isRu ? "Проверить внешний IP" : "Check external IP");
+	return E("button", {
+		type: "button",
+		class: "btn dashboard-sections-grid-item-check-ip",
+		"data-rx-check-ip-section": sectionName,
+		disabled: busy ? true : void 0,
+		click: (ev) => {
+			ev.preventDefault();
+			ev.stopPropagation();
+			if (!busy && typeof onCheckIp === "function") {
+				onCheckIp(sectionName);
+			}
+		}
+	}, label);
+}
+
+function rxRenderSectionIpBanner(sectionName, onDismiss) {
+	const st = RX_SECTION_IP_STATE.get(sectionName);
+	if (!st || (!st.loading && !st.data)) {
+		return void 0;
+	}
+	const isRu = rxIsRuLocale();
+	if (st.loading) {
+		return E("div", {
+			class: "fkp_dashboard-page__section-ip fkp_dashboard-page__section-ip--loading",
+			"data-rx-section-ip-result": sectionName,
+			"data-rx-section-ip-status": "loading"
+		}, [
+			E("span", { class: "fkp_dashboard-page__section-ip__dot" }),
+			E("span", {}, isRu ? "Определение внешнего IP через текущий выход секции..." : "Checking external IP through current section exit...")
+		]);
+	}
+	const d = st.data || {};
+	const exitName = d.display_name || d.outbound || "";
+	const dismissBtn = E("button", {
+		type: "button",
+		class: "btn fkp_dashboard-page__section-ip__close",
+		title: isRu ? "Скрыть" : "Dismiss",
+		click: (ev) => {
+			ev.preventDefault();
+			ev.stopPropagation();
+			RX_SECTION_IP_STATE.delete(sectionName);
+			if (typeof onDismiss === "function") onDismiss();
+		}
+	}, "×");
+
+	if (d.success && d.ip) {
+		return E("div", {
+			class: "fkp_dashboard-page__section-ip fkp_dashboard-page__section-ip--ok",
+			"data-rx-section-ip-result": sectionName,
+			"data-rx-section-ip-status": "ok",
+			"data-rx-section-ip-value": d.ip,
+			"data-rx-section-ip-outbound": d.outbound || ""
+		}, [
+			E("span", { class: "fkp_dashboard-page__section-ip__dot" }),
+			E("span", { class: "fkp_dashboard-page__section-ip__main" }, [
+				E("span", {}, isRu ? "Внешний IP: " : "External IP: "),
+				E("strong", { "data-rx-section-ip-addr": sectionName }, d.ip),
+				exitName ? E("span", { class: "fkp_dashboard-page__section-ip__meta" }, ` (${isRu ? "выход" : "exit"}: ${exitName}${d.latency_ms ? `, ${d.latency_ms} ms` : ""})`) : ""
+			]),
+			dismissBtn
+		]);
+	}
+
+	const errText = rxFormatExternalIpError(d.error_code || "", d.error || "");
+	return E("div", {
+		class: "fkp_dashboard-page__section-ip fkp_dashboard-page__section-ip--error",
+		"data-rx-section-ip-result": sectionName,
+		"data-rx-section-ip-status": "error",
+		"data-rx-section-ip-outbound": d.outbound || ""
+	}, [
+		E("span", { class: "fkp_dashboard-page__section-ip__dot" }),
+		E("span", { class: "fkp_dashboard-page__section-ip__main", "data-rx-section-ip-error": sectionName }, [
+			exitName ? E("strong", {}, `${exitName}: `) : "",
+			errText
+		]),
+		dismissBtn
+	]);
 }
 
 function rxGetSectionFilterState(sectionName) {

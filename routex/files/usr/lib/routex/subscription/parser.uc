@@ -319,6 +319,88 @@ function reality_public_key_valid(value) {
 	return match(as_string(value), /^[A-Za-z0-9_-]{43}$/) != null;
 }
 
+function strip_null_fields(value) {
+	if (type(value) == "array") {
+		let result = [];
+		for (let item in value) {
+			if (item == null)
+				continue;
+			push(result, strip_null_fields(item));
+		}
+		return result;
+	}
+	if (type(value) == "object") {
+		let result = {};
+		for (let key, item in value) {
+			if (item == null)
+				continue;
+			result[key] = strip_null_fields(item);
+		}
+		return result;
+	}
+	return value;
+}
+
+function parse_routing_mark(value) {
+	if (type(value) == "int")
+		return value >= 0 && value <= 4294967295 ? value : null;
+	let text = lc(trim(as_string(value)));
+	if (text == "")
+		return null;
+	if (substr(text, 0, 2) == "0x") {
+		let hex_digits = substr(text, 2);
+		if (hex_digits == "" || match(hex_digits, /^[0-9a-f]+$/) == null)
+			return null;
+		let result = 0;
+		for (let i = 0; i < length(hex_digits); i++) {
+			let digit = index("0123456789abcdef", substr(hex_digits, i, 1));
+			if (digit < 0)
+				return null;
+			result = result * 16 + digit;
+			if (result > 4294967295)
+				return null;
+		}
+		return result;
+	}
+	if (match(text, /^[0-9]+$/) == null)
+		return null;
+	let parsed = int(text, 10);
+	return parsed >= 0 && parsed <= 4294967295 ? parsed : null;
+}
+
+function record_skip_reason(reasons, reason) {
+	reason = as_string(reason || "invalid_outbound");
+	reasons[reason] = (reasons[reason] || 0) + 1;
+}
+
+function outbound_validation_reason(outbound) {
+	if (type(outbound) != "object")
+		return "invalid_outbound";
+	if (as_string(outbound.__routex_invalid_reason || "") != "")
+		return as_string(outbound.__routex_invalid_reason);
+	let t = lc(as_string(outbound.type || ""));
+	if (t == "")
+		return "missing_outbound_type";
+
+	let tls = type(outbound.tls) == "object" ? outbound.tls : null;
+	let reality = tls && type(tls.reality) == "object" ? tls.reality : null;
+	if (reality && reality.enabled !== false && !reality_public_key_valid(reality.public_key))
+		return "invalid_reality_public_key";
+
+	if (t == "vless") {
+		let flow = as_string(outbound.flow || "");
+		if (flow != "" && flow != "xtls-rprx-vision")
+			return "unsupported_flow";
+	}
+	else if (t == "shadowsocks") {
+		let method = lc(as_string(outbound.method || ""));
+		if (method == "" || method == "none" || method == "plain")
+			return "incompatible_encryption";
+	}
+
+	return "";
+}
+
 function validate_subscription(path) {
 	let snapshot = subscription_bundle.snapshot(path);
 	let value = snapshot.valid ? snapshot.document : null;
@@ -1561,13 +1643,25 @@ function parse_clash_record(record) {
 function normalize_clash_yaml(input_file, output_file) {
 	let outbounds = [];
 	let skipped = 0;
+	let skipped_reasons = {};
 
 	for (let record in clash_yaml_records(input_file)) {
 		let outbound = parse_clash_record(record);
-		if (outbound)
-			push(outbounds, outbound);
-		else
+		if (outbound) {
+			outbound = strip_null_fields(outbound);
+			let reason = outbound_validation_reason(outbound);
+			if (reason == "") {
+				push(outbounds, outbound);
+			}
+			else {
+				skipped++;
+				record_skip_reason(skipped_reasons, reason);
+			}
+		}
+		else {
 			skipped++;
+			record_skip_reason(skipped_reasons, "invalid_or_unsupported_clash_entry");
+		}
 	}
 
 	if (length(outbounds) == 0) {
@@ -1575,12 +1669,16 @@ function normalize_clash_yaml(input_file, output_file) {
 		return false;
 	}
 
-	return write_json_file(output_file, {
+	let payload = {
 		version: 1,
 		format: "clash-yaml",
 		skipped: skipped,
 		outbounds: outbounds
-	});
+	};
+	if (length(keys(skipped_reasons)) > 0)
+		payload.skipped_reasons = skipped_reasons;
+
+	return write_json_file(output_file, payload);
 }
 
 function normalize_uri_list_data(data, output_file) {
@@ -1594,6 +1692,7 @@ function normalize_uri_list_data(data, output_file) {
 
 	let added = 0;
 	let skipped = 0;
+	let skipped_reasons = {};
 	let prefix = "{\"version\":1,\"format\":\"uri-list\",\"outbounds\":[";
 	let bytes = length(prefix), ok = output.write(prefix) == bytes;
 
@@ -1603,21 +1702,24 @@ function normalize_uri_list_data(data, output_file) {
 		line = trim(line);
 		if (line != "" && !starts_with(line, "#")) {
 			let outbound = parse_share_link(line);
-			if (outbound) {
+			let reason = outbound ? outbound_validation_reason(outbound) : "invalid_or_unsupported_uri";
+			if (outbound && reason == "") {
+				outbound = strip_null_fields(outbound);
 				let piece = (added > 0 ? "," : "") + sprintf("%J", outbound);
 				bytes += length(piece);
-				ok = ok && bytes + 128 <= subscription_io.CACHE_LIMIT && output.write(piece) == length(piece);
+				ok = ok && bytes + 512 <= subscription_io.CACHE_LIMIT && output.write(piece) == length(piece);
 				if (!ok)
 					break;
 				added++;
 			}
 			else {
 				skipped++;
+				record_skip_reason(skipped_reasons, reason);
 			}
 		}
 	}
 
-	let final = "],\"skipped\":" + skipped + "}\n";
+	let final = "],\"skipped\":" + skipped + (length(keys(skipped_reasons)) > 0 ? (",\"skipped_reasons\":" + sprintf("%J", skipped_reasons)) : "") + "}\n";
 	bytes += length(final);
 	ok = ok && output.write(final) == length(final);
 	output.close();
@@ -1749,11 +1851,18 @@ function metadata_body_json(input_file) {
 }
 
 function metadata_trim_text(value) {
-	return trim(as_string(value));
+	if (value == null)
+		return "";
+	let text = trim(as_string(value));
+	return lc(text) == "null" ? "" : text;
 }
 
 function metadata_clean_text(value, max, decode_base64) {
+	if (value == null)
+		return null;
 	value = as_string(value);
+	if (lc(trim(value)) == "null")
+		return null;
 	if (decode_base64 && lc(substr(value, 0, 7)) == "base64:") {
 		let decoded = base64_decode(substr(value, 7));
 		value = decoded == null ? "" : decoded;
@@ -1971,6 +2080,7 @@ function normalize_uri_list_stream(input, output_file, strip_metadata) {
 
 	let added = 0;
 	let skipped = 0;
+	let skipped_reasons = {};
 	let line_no = 0;
 	let prefix = "{\"version\":1,\"format\":\"uri-list\",\"outbounds\":[";
 	let bytes = length(prefix), ok = output.write(prefix) == bytes;
@@ -1985,21 +2095,24 @@ function normalize_uri_list_stream(input, output_file, strip_metadata) {
 			continue;
 		if (line != "" && !starts_with(line, "#")) {
 			let outbound = parse_share_link(line);
-			if (outbound) {
+			let reason = outbound ? outbound_validation_reason(outbound) : "invalid_or_unsupported_uri";
+			if (outbound && reason == "") {
+				outbound = strip_null_fields(outbound);
 				let piece = (added > 0 ? "," : "") + sprintf("%J", outbound);
 				bytes += length(piece);
-				ok = ok && bytes + 128 <= subscription_io.CACHE_LIMIT && output.write(piece) == length(piece);
+				ok = ok && bytes + 512 <= subscription_io.CACHE_LIMIT && output.write(piece) == length(piece);
 				if (!ok)
 					break;
 				added++;
 			}
 			else {
 				skipped++;
+				record_skip_reason(skipped_reasons, reason);
 			}
 		}
 	}
 
-	let final = "],\"skipped\":" + skipped + "}\n";
+	let final = "],\"skipped\":" + skipped + (length(keys(skipped_reasons)) > 0 ? (",\"skipped_reasons\":" + sprintf("%J", skipped_reasons)) : "") + "}\n";
 	bytes += length(final);
 	ok = ok && output.write(final) == length(final);
 	output.close();
@@ -2189,10 +2302,29 @@ function xray_transport_from_stream(stream) {
 	if (network == "ws") {
 		let settings = object_or_empty(stream.wsSettings);
 		let headers = object_or_empty(settings.headers);
-		let result = { type: "ws", path: as_string(settings.path || "/") };
-		let host = as_string(headers.Host || headers.host || "");
-		if (host != "")
-			result.headers = { Host: host };
+		let raw_path = as_string(settings.path || "/");
+		let result = { type: "ws", path: raw_path };
+		let ed_match = match(raw_path, /^(.*)\?ed=([0-9]+)$/);
+		if (ed_match) {
+			let ed = int(ed_match[2], 10);
+			result.path = ed_match[1] != "" ? ed_match[1] : "/";
+			if (ed > 0) {
+				result.max_early_data = ed;
+				result.early_data_header_name = "Sec-WebSocket-Protocol";
+			}
+		}
+		let out_headers = {};
+		for (let k, v in headers) {
+			if (type(v) == "string" && v != "")
+				out_headers[k] = v;
+		}
+		let host = as_string(headers.Host || headers.host || settings.host || "");
+		if (host != "") {
+			delete out_headers.host;
+			out_headers.Host = host;
+		}
+		if (length(keys(out_headers)) > 0)
+			result.headers = out_headers;
 		return result;
 	}
 
@@ -2392,10 +2524,34 @@ function convert_xray_hysteria2(outbound, tag) {
 	return result;
 }
 
+function convert_xray_shadowsocks(outbound, tag) {
+	let server_config = xray_first_array_object(object_or_empty(outbound.settings).servers);
+	let server = as_string(server_config.address || server_config.server || "");
+	let port = xray_valid_port_value(server_config.port);
+	let method = as_string(server_config.method || "");
+	let password = as_string(server_config.password || "");
+	if (server == "" || port == null || method == "" || password == "")
+		return null;
+
+	let result = {
+		type: "shadowsocks",
+		tag: tag,
+		server: server,
+		server_port: port,
+		method: method,
+		password: password
+	};
+	if (is_true(server_config.uot))
+		result.udp_over_tcp = true;
+	return result;
+}
+
 function convert_xray_outbound(outbound, tag) {
 	let protocol = lc(as_string(outbound.protocol || ""));
 	if (protocol == "vless")
 		return convert_xray_vless(outbound, tag);
+	if (protocol == "shadowsocks")
+		return convert_xray_shadowsocks(outbound, tag);
 	if (protocol == "socks")
 		return convert_xray_socks(outbound, tag);
 	if (protocol == "hysteria")
@@ -2737,17 +2893,135 @@ function sing_box_outbound_tag(outbound) {
 	return type(outbound) == "object" ? as_string(outbound.tag || "") : "";
 }
 
-function normalize_sing_box_json_outbounds(candidates) {
+function sing_box_group_outbound(outbound) {
+	let t = type(outbound) == "object" ? lc(as_string(outbound.type || "")) : "";
+	return t == "urltest" || t == "selector";
+}
+
+function sing_box_builtin_reference(tag_name) {
+	tag_name = as_string(tag_name);
+	return tag_name == "" || tag_name == "direct" || tag_name == "direct-out" ||
+		tag_name == "block" || tag_name == "bypass-out";
+}
+
+function normalize_sing_box_outbound_fields(outbound) {
+	outbound = strip_null_fields(outbound);
+	if (type(outbound) != "object")
+		return null;
+
+	let t = lc(as_string(outbound.type || ""));
+	if (t == "vless" && ("encryption" in outbound)) {
+		let enc = lc(trim(as_string(outbound.encryption)));
+		if (enc == "" || enc == "none")
+			delete outbound.encryption;
+	}
+
+	if ("routing_mark" in outbound) {
+		let raw_mark = outbound.routing_mark;
+		if (raw_mark == null || trim(as_string(raw_mark)) == "") {
+			delete outbound.routing_mark;
+		}
+		else {
+			let parsed_mark = parse_routing_mark(raw_mark);
+			if (parsed_mark != null)
+				outbound.routing_mark = parsed_mark;
+			else
+				outbound.__routex_invalid_reason = "invalid_routing_mark";
+		}
+	}
+
+	outbound = normalize_sing_box_hysteria2_outbound(outbound);
+	outbound = normalize_sing_box_xhttp_transport(outbound);
+	return outbound;
+}
+
+function normalize_sing_box_json_outbounds_detailed(candidates) {
 	let outbounds = [];
+	let skipped = 0;
+	let skipped_reasons = {};
+	let all_source_tags = {};
+
+	for (let raw in array_or_empty(candidates)) {
+		if (type(raw) == "object") {
+			let tag_name = as_string(raw.tag || "");
+			if (tag_name != "")
+				all_source_tags[tag_name] = true;
+		}
+	}
+
+	for (let raw in array_or_empty(candidates)) {
+		if (type(raw) != "object") {
+			skipped++;
+			record_skip_reason(skipped_reasons, "invalid_outbound");
+			continue;
+		}
+		let outbound = normalize_sing_box_outbound_fields(raw);
+		let reason = outbound_validation_reason(outbound);
+		if (reason != "") {
+			skipped++;
+			record_skip_reason(skipped_reasons, reason);
+			continue;
+		}
+		delete outbound.__routex_invalid_reason;
+		push(outbounds, outbound);
+	}
+
+	while (true) {
+		let retained_tags = {};
+		for (let outbound in outbounds) {
+			let tag_name = sing_box_outbound_tag(outbound);
+			if (tag_name != "")
+				retained_tags[tag_name] = true;
+		}
+
+		let next = [];
+		let changed = false;
+		for (let outbound in outbounds) {
+			let detour = as_string(outbound.detour || "");
+			if (detour != "" && !sing_box_builtin_reference(detour) && !retained_tags[detour]) {
+				skipped++;
+				record_skip_reason(skipped_reasons, "broken_detour");
+				changed = true;
+				continue;
+			}
+			if (sing_box_group_outbound(outbound) && type(outbound.outbounds) == "array") {
+				let kept_members = [];
+				for (let member in outbound.outbounds) {
+					member = as_string(member);
+					if (member == "")
+						continue;
+					if (retained_tags[member] || sing_box_builtin_reference(member))
+						push(kept_members, member);
+				}
+				if (length(kept_members) == 0) {
+					skipped++;
+					record_skip_reason(skipped_reasons, "empty_group");
+					changed = true;
+					continue;
+				}
+				outbound.outbounds = kept_members;
+				if (lc(as_string(outbound.type || "")) == "selector" && outbound.default != null) {
+					let def = as_string(outbound.default);
+					let found = false;
+					for (let m in kept_members) {
+						if (m == def) {
+							found = true;
+							break;
+						}
+					}
+					if (!found)
+						outbound.default = kept_members[0];
+				}
+			}
+			push(next, outbound);
+		}
+		outbounds = next;
+		if (!changed)
+			break;
+	}
+
 	let urltest_refs = {};
 	let detour_refs = {};
-
-	for (let outbound in candidates) {
-		if (type(outbound) != "object")
-			continue;
-		outbound = normalize_sing_box_hysteria2_outbound(outbound);
-		push(outbounds, normalize_sing_box_xhttp_transport(outbound));
-	}
 
 	for (let outbound in outbounds) {
 		if (sing_box_urltest_group(outbound)) {
@@ -2773,12 +3047,18 @@ function normalize_sing_box_json_outbounds(candidates) {
 			outbound.__routex_hidden = true;
 	}
 
-	return outbounds;
+	return { outbounds, skipped, skipped_reasons };
+}
+
+function normalize_sing_box_json_outbounds(candidates) {
+	return normalize_sing_box_json_outbounds_detailed(candidates).outbounds;
 }
 
 function normalize_sing_box_json_value(value, output_file) {
 	let candidates = [];
 	let outbounds = [];
+	let skipped = 0;
+	let skipped_reasons = {};
 
 	if (is_xray_config(value))
 		outbounds = normalize_xray_configs([value]);
@@ -2786,11 +3066,20 @@ function normalize_sing_box_json_value(value, output_file) {
 		outbounds = normalize_xray_configs(value);
 
 	if (length(outbounds) > 0) {
-		return write_json_file(output_file, {
+		let cleaned = normalize_sing_box_json_outbounds_detailed(outbounds);
+		if (length(cleaned.outbounds) == 0) {
+			fs.unlink(output_file);
+			return false;
+		}
+		let payload = {
 			version: 1,
 			format: "sing-box-json",
-			outbounds: outbounds
-		});
+			skipped: cleaned.skipped,
+			outbounds: cleaned.outbounds
+		};
+		if (length(keys(cleaned.skipped_reasons)) > 0)
+			payload.skipped_reasons = cleaned.skipped_reasons;
+		return write_json_file(output_file, payload);
 	}
 
 	if (type(value) == "object" && type(value.outbounds) == "array")
@@ -2800,18 +3089,26 @@ function normalize_sing_box_json_value(value, output_file) {
 	else if (type(value) == "object" && type(value.type) == "string")
 		candidates = [value];
 
-	outbounds = normalize_sing_box_json_outbounds(candidates);
+	let detailed = normalize_sing_box_json_outbounds_detailed(candidates);
+	outbounds = detailed.outbounds;
+	skipped = detailed.skipped;
+	skipped_reasons = detailed.skipped_reasons;
 
 	if (length(outbounds) == 0) {
 		fs.unlink(output_file);
 		return false;
 	}
 
-	return write_json_file(output_file, {
+	let payload = {
 		version: 1,
 		format: "sing-box-json",
+		skipped: skipped,
 		outbounds: outbounds
-	});
+	};
+	if (length(keys(skipped_reasons)) > 0)
+		payload.skipped_reasons = skipped_reasons;
+
+	return write_json_file(output_file, payload);
 }
 
 function temp_path(prefix) {
@@ -2873,6 +3170,18 @@ function try_decode_gzip_content_file(input_file) {
 	return true;
 }
 
+function format_skipped_reasons(reasons) {
+	if (type(reasons) != "object")
+		return "";
+	let parts = [];
+	for (let key in sort(keys(reasons))) {
+		let cnt = int(reasons[key] || 0);
+		if (cnt > 0)
+			push(parts, cnt + "x " + key);
+	}
+	return join(", ", parts);
+}
+
 function normalized_skipped_message(path) {
 	let value = read_json_file(path);
 	if (type(value) != "object")
@@ -2882,10 +3191,15 @@ function normalized_skipped_message(path) {
 	if (match(skipped, /^[0-9]+$/) == null || int(skipped) <= 0)
 		return "";
 
-	if (as_string(value.format != null ? value.format : "") == "clash-yaml")
-		return "Skipped " + skipped + " invalid or unsupported Clash proxy entries";
+	let detail = format_skipped_reasons(value.skipped_reasons);
+	let suffix = detail != "" ? (" (" + detail + ")") : "";
 
-	return "Skipped " + skipped + " invalid or unsupported subscription links";
+	if (as_string(value.format != null ? value.format : "") == "clash-yaml")
+		return "Skipped " + skipped + " invalid or unsupported Clash proxy entries" + suffix;
+	if (as_string(value.format != null ? value.format : "") == "sing-box-json")
+		return "Skipped " + skipped + " invalid or incompatible subscription outbounds" + suffix;
+
+	return "Skipped " + skipped + " invalid or unsupported subscription links" + suffix;
 }
 
 function extract_ui_metadata_file(headers_file, body_file, output_file) {

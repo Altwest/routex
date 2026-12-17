@@ -194,4 +194,253 @@ function filter_candidate_outbounds(filter_mode, urltest_candidate_tags, names, 
 	return all_outbounds;
 }
 
-return { filter_candidate_outbounds, unique_string_array, array_contains };
+function catalog_list_value(value) {
+	if (type(value) == "array") {
+		let res = [];
+		for (let v in value) {
+			let s = trim(as_string(v));
+			if (s != "")
+				push(res, s);
+		}
+		return res;
+	}
+	let s = trim(as_string(value));
+	return s != "" ? [ s ] : [];
+}
+
+function catalog_format_display_name(raw_name, node_prefix) {
+	raw_name = as_string(raw_name);
+	let prefix = trim(as_string(node_prefix));
+	if (prefix == "")
+		return raw_name;
+	if (substr(raw_name, 0, length(prefix) + 1) == (prefix + " "))
+		return raw_name;
+	return prefix + " " + raw_name;
+}
+
+function catalog_match_names_or_regex(tags, raw_names, display_names, name_filter, regexes) {
+	let matched = {};
+	let name_list = catalog_list_value(name_filter);
+	let regex_list = catalog_list_value(regexes);
+	if (length(name_list) > 0) {
+		for (let tag in array_or_empty(tags)) {
+			let rn = as_string(raw_names[tag] || "");
+			let dn = as_string(display_names[tag] || "");
+			if (array_contains(name_list, dn) || array_contains(name_list, rn))
+				matched[tag] = true;
+		}
+	}
+	if (length(regex_list) > 0) {
+		for (let tag in runtime_urltest.regex_matching_tag_array(tags, display_names, regex_list))
+			matched[tag] = true;
+		for (let tag in runtime_urltest.regex_matching_tag_array(tags, raw_names, regex_list))
+			matched[tag] = true;
+	}
+	return matched;
+}
+
+function prepare_catalog_subscription_index(outbounds, node_prefix) {
+	let keys_list = [];
+	let raw_names = {};
+	let display_names = {};
+	let protocols_map = {};
+	let transports_map = {};
+	let securities_map = {};
+	let by_key = {};
+	let nodes = [];
+	let proto_seen = {};
+	let protocols_list = [];
+
+	for (let i = 0; i < length(array_or_empty(outbounds)); i++) {
+		let ob = outbounds[i];
+		if (type(ob) != "object")
+			continue;
+		let key = "n" + i;
+		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
+		let disp_name = catalog_format_display_name(raw_name, node_prefix);
+		let proto = lc(as_string(ob.type || ""));
+		let tr = lc(as_string(object_or_empty(ob.transport).type || ""));
+		if (tr == "" || tr == "raw") tr = "tcp";
+		else if (tr == "h2") tr = "http";
+		let tls = type(ob.tls) == "object" ? ob.tls : null;
+		let sec = "none";
+		if (tls != null && tls.enabled !== false) {
+			let reality = type(tls.reality) == "object" ? tls.reality : null;
+			sec = reality != null && reality.enabled !== false ? "reality" : "tls";
+		}
+
+		push(keys_list, key);
+		raw_names[key] = raw_name;
+		display_names[key] = disp_name;
+		protocols_map[key] = proto;
+		transports_map[key] = tr;
+		securities_map[key] = sec;
+		by_key[key] = ob;
+		if (proto != "" && !proto_seen[proto]) {
+			proto_seen[proto] = true;
+			push(protocols_list, proto);
+		}
+		push(nodes, {
+			key,
+			tag: as_string(ob.tag || raw_name),
+			raw_name,
+			display_name: disp_name,
+			protocol: proto
+		});
+	}
+	sort(protocols_list);
+
+	let countries = runtime_urltest.countries_from_flag_names(raw_names);
+	for (let n in nodes)
+		n.country = as_string(countries[n.key] || "");
+
+	return {
+		keys_list,
+		raw_names,
+		display_names,
+		protocols_map,
+		transports_map,
+		securities_map,
+		by_key,
+		nodes,
+		protocols_list,
+		countries
+	};
+}
+
+// Single source of truth for catalog subscription filtering shared by:
+// - filter preview & catalog inspect (subscription/cache.uc)
+// - filter probe modal (catalog.js via inspect keys)
+// - runtime sing-box config generation (singbox/generator.uc)
+function filter_catalog_subscription_outbounds(outbounds, filter_obj, node_prefix, prepared) {
+	let idx = type(prepared) == "object" ? prepared : prepare_catalog_subscription_index(outbounds, node_prefix);
+	let keys_list = idx.keys_list;
+	let raw_names = idx.raw_names;
+	let display_names = idx.display_names;
+	let protocols_map = idx.protocols_map;
+	let transports_map = idx.transports_map;
+	let securities_map = idx.securities_map;
+	let by_key = idx.by_key;
+	let nodes = idx.nodes;
+	let protocols_list = idx.protocols_list;
+	let countries = idx.countries;
+
+	if (type(filter_obj) != "object") {
+		let all_names = map(nodes, n => n.display_name);
+		let kept_all = map(keys_list, k => by_key[k]);
+		return {
+			total: length(nodes),
+			matched_count: length(all_names),
+			matched: all_names,
+			matched_keys: keys_list,
+			kept_outbounds: kept_all,
+			nodes,
+			protocols: protocols_list
+		};
+	}
+
+	let mode = as_string(filter_obj.filter_mode || "disabled");
+	if (mode == "" || mode == "disabled") {
+		let all_names = map(nodes, n => n.display_name);
+		let kept_all = map(keys_list, k => by_key[k]);
+		return {
+			total: length(nodes),
+			matched_count: length(all_names),
+			matched: all_names,
+			matched_keys: keys_list,
+			kept_outbounds: kept_all,
+			nodes,
+			protocols: protocols_list
+		};
+	}
+
+	let detect = as_string(filter_obj.detect_server_country || "flag_emoji");
+	let eff_countries = detect != "disabled" ? countries : {};
+	let metadata = {
+		protocols: protocols_map,
+		transports: transports_map,
+		securities: securities_map
+	};
+
+	let inc_out = catalog_list_value(filter_obj.include_outbounds);
+	let inc_rx = catalog_list_value(filter_obj.include_regex);
+	let inc_cc = catalog_list_value(filter_obj.include_countries);
+	let inc_proto = catalog_list_value(filter_obj.include_protocols);
+	let inc_tr = catalog_list_value(filter_obj.include_transports);
+	let inc_sec = catalog_list_value(filter_obj.include_securities);
+	let inc_params = (length(inc_proto) > 0 || length(inc_tr) > 0 || length(inc_sec) > 0);
+
+	let exc_out = catalog_list_value(filter_obj.exclude_outbounds);
+	let exc_rx = catalog_list_value(filter_obj.exclude_regex);
+	let exc_cc = catalog_list_value(filter_obj.exclude_countries);
+	let exc_proto = catalog_list_value(filter_obj.exclude_protocols);
+	let exc_tr = catalog_list_value(filter_obj.exclude_transports);
+	let exc_sec = catalog_list_value(filter_obj.exclude_securities);
+	let exc_params = (length(exc_proto) > 0 || length(exc_tr) > 0 || length(exc_sec) > 0);
+
+	// Match names and regexes against both raw_name and display_name so renaming
+	// a subscription display name never breaks existing filters.
+	let inc_name_rx = catalog_match_names_or_regex(keys_list, raw_names, display_names, inc_out, inc_rx);
+	let exc_name_rx = catalog_match_names_or_regex(keys_list, raw_names, display_names, exc_out, exc_rx);
+	let inc_cc_norm = runtime_urltest.normalized_country_list(inc_cc);
+	let exc_cc_norm = runtime_urltest.normalized_country_list(exc_cc);
+	let inc_base_configured = length(inc_out) > 0 || length(inc_rx) > 0 || length(inc_cc_norm) > 0;
+
+	let include_set = {};
+	let exclude_set = {};
+	for (let k in keys_list) {
+		let inc_base = !!inc_name_rx[k] || tag_country_filter_matches(k, eff_countries, inc_cc_norm);
+		let inc_match = inc_base;
+		if (inc_params) {
+			if (!inc_base_configured)
+				inc_base = true;
+			inc_match = inc_base && proxy_parameter_filter_matches_all(k, metadata, inc_proto, inc_tr, inc_sec);
+		}
+		if (inc_match)
+			include_set[k] = true;
+
+		let exc_base = !!exc_name_rx[k] || tag_country_filter_matches(k, eff_countries, exc_cc_norm);
+		let exc_match = exc_base;
+		if (exc_params) {
+			exc_match = exc_base || proxy_parameter_filter_matches_any(k, metadata, exc_proto, exc_tr, exc_sec);
+		}
+		if (exc_match)
+			exclude_set[k] = true;
+	}
+
+	let kept_keys = [];
+	for (let k in keys_list) {
+		let keep = false;
+		if (mode == "include")
+			keep = !!include_set[k];
+		else if (mode == "exclude")
+			keep = !exclude_set[k];
+		else if (mode == "mixed")
+			keep = !!include_set[k] && !exclude_set[k];
+		else
+			keep = true;
+		if (keep)
+			push(kept_keys, k);
+	}
+
+	let matched = map(kept_keys, k => as_string(display_names[k] || k));
+	let kept_outbounds = map(kept_keys, k => by_key[k]);
+	return {
+		total: length(nodes),
+		matched_count: length(matched),
+		matched,
+		matched_keys: kept_keys,
+		kept_outbounds,
+		nodes,
+		protocols: protocols_list
+	};
+}
+
+return {
+	filter_candidate_outbounds,
+	prepare_catalog_subscription_index,
+	filter_catalog_subscription_outbounds,
+	catalog_format_display_name,
+	unique_string_array,
+	array_contains
+};

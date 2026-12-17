@@ -104,7 +104,18 @@ echo "[*] Checking cached subscription fallback with unreachable upstream..."
 TMP_SUB=$(mktemp -d "${TMPDIR:-/tmp}/routex-sub-cache.XXXXXX")
 trap 'rm -rf "$TMP_SUB"' EXIT
 
-mkdir -p "$TMP_SUB/persistent" "$TMP_SUB/tmp" "$TMP_SUB/section-cache" "$TMP_SUB/links" "$TMP_SUB/meta" "$TMP_SUB/out-meta"
+# Isolate test logger invocations from OpenWrt's system logd/LuCI log view
+# while keeping all real signature and SHA256 checks active.
+mkdir -p "$TMP_SUB/bin" "$TMP_SUB/persistent" "$TMP_SUB/tmp" "$TMP_SUB/section-cache" "$TMP_SUB/links" "$TMP_SUB/meta" "$TMP_SUB/out-meta"
+TEST_LOGGER_FILE="$TMP_SUB/test-logger.log"
+: >"$TEST_LOGGER_FILE"
+cat >"$TMP_SUB/bin/logger" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$TEST_LOGGER_FILE"
+EOF
+chmod 0755 "$TMP_SUB/bin/logger"
+PATH="$TMP_SUB/bin:$PATH"
+export PATH
 
 # Pre-populate a valid cached subscription payload and identity metadata, then simulate unreachable URL
 cat >"$TMP_SUB/check_cache.uc" <<'EOF'
@@ -420,7 +431,11 @@ if grep -Fq "UNZIP_CALLED" "$EXT_DL_DIR/unzip.events"; then
 	echo "[FAIL] unzip was called on tampered/unverified zip bundle" >&2
 	exit 1
 fi
-echo "[PASS] LuCI action.uc accepts valid artifact and rejects tampered/unverified downloads before unzip/install"
+if ! grep -Fq "SHA256 mismatch for tampered.ipk" "$TEST_LOGGER_FILE"; then
+	echo "[FAIL] expected isolated test logger to capture SHA256 mismatch warning" >&2
+	exit 1
+fi
+echo "[PASS] LuCI action.uc accepts valid artifact and rejects tampered/unverified downloads before unzip/install (test logger isolated)"
 
 echo "[*] Checking LuCI action.uc package DB merge functions under real ucode..."
 DB_TEST_DIR="$TMP_SUB/luci-db-merge"

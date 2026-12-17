@@ -1006,16 +1006,30 @@ function subscription_hide_detour_outbounds(section, value) {
 
 function subscription_prefix_nodes(section, value) {
 	let child = resolve_subscription_child(section, value);
-	if (child != null)
+	if (child != null) {
+		if (child[".type"] == "catalog_subscription") {
+			let explicit_label = trim(as_string(child_option(child, "label", "")));
+			if (explicit_label != "")
+				return true;
+		}
 		return child_bool(child, "prefix_nodes", false);
+	}
 	return item_bool(section, "subscription_url_settings", subscription_entry_key(value), "prefix_nodes", false);
 }
 
 function subscription_node_prefix(section, value) {
+	let child = resolve_subscription_child(section, value);
+	if (child != null && child[".type"] == "catalog_subscription") {
+		let explicit_label = trim(as_string(child_option(child, "label", "")));
+		if (explicit_label != "")
+			return explicit_label;
+		if (child_bool(child, "prefix_nodes", false))
+			return trim(as_string(child_option(child, "node_prefix", "")));
+		return "";
+	}
 	if (!subscription_prefix_nodes(section, value))
 		return "";
 
-	let child = resolve_subscription_child(section, value);
 	let prefix = child != null
 		? child_option(child, "node_prefix", "")
 		: item_option(section, "subscription_url_settings", subscription_entry_key(value), "node_prefix", "");

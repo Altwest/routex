@@ -1,6 +1,7 @@
 #!/usr/bin/env ucode
 
 let fs = require("fs");
+let common = require("core.common");
 let uci_core = require("core.uci");
 let connections = require("config.connections");
 let urltest_mod = require("singbox.urltest");
@@ -164,34 +165,43 @@ function kill_pid(pid, sig) {
 	system("kill -" + as_string(sig || "TERM") + " " + pid + " 2>/dev/null");
 }
 
-function fnv1a_32(str, seed) {
-	let h = seed != null ? seed : 2166136261;
+function fnv1a_32_update(h, str) {
 	str = as_string(str);
 	for (let i = 0; i < length(str); i++) {
 		h = ((h ^ ord(str, i)) * 16777619) & 0xffffffff;
 	}
-	return sprintf("%08x", h);
+	return h;
+}
+
+function fnv1a_32(str, seed) {
+	let h = seed != null ? seed : 2166136261;
+	return sprintf("%08x", fnv1a_32_update(h, str));
 }
 
 function catalog_outbounds_snapshot_id(outbounds) {
 	if (type(outbounds) != "array" || length(outbounds) == 0)
 		return "empty";
-	let parts = [ "" + length(outbounds) ];
+	let h1 = 2166136261;
+	let h2 = 2166136261 ^ 0x5bd1e995;
+	let header = "" + length(outbounds);
+	h1 = fnv1a_32_update(h1, header);
+	h2 = fnv1a_32_update(h2, header);
 	for (let i = 0; i < length(outbounds); i++) {
 		let ob = outbounds[i];
 		if (type(ob) != "object")
 			continue;
-		push(parts, join("|", [
+		let line = "\n" + join("|", [
 			"n" + i,
 			as_string(ob.remark || ob.tag || ""),
 			lc(as_string(ob.type || "")),
 			as_string(ob.server || ""),
 			as_string(ob.server_port || ""),
 			as_string(ob.detour || "")
-		]));
+		]);
+		h1 = fnv1a_32_update(h1, line);
+		h2 = fnv1a_32_update(h2, line);
 	}
-	let raw = join("\n", parts);
-	return fnv1a_32(raw, 2166136261) + fnv1a_32(raw, 2166136261 ^ 0x5bd1e995);
+	return sprintf("%08x%08x", h1, h2);
 }
 
 function random_hex(bytes) {
@@ -347,8 +357,20 @@ function clean_outbound_for_probe(outbound, new_tag) {
 	let copy = {};
 	for (let key, value in outbound) {
 		if (key != "tag" && key != "remark" && key != "share_link" &&
-			key != "__routex_hidden" && key != "__routex_allow_group")
-			copy[key] = value;
+			key != "__routex_hidden" && key != "__routex_allow_group" && value != null)
+			copy[key] = common.strip_null_fields(value);
+	}
+	if (lc(as_string(copy.type || "")) == "vless" && ("encryption" in copy)) {
+		let enc = lc(trim(as_string(copy.encryption)));
+		if (enc == "" || enc == "none")
+			delete copy.encryption;
+	}
+	if ("routing_mark" in copy) {
+		let parsed_mark = common.parse_routing_mark(copy.routing_mark);
+		if (parsed_mark != null)
+			copy.routing_mark = parsed_mark;
+		else
+			delete copy.routing_mark;
 	}
 	if (as_string(copy.type || "") == "hysteria2" &&
 		type(copy.tls) == "object" &&
@@ -634,6 +656,7 @@ function start_probe_job(req_arg) {
 	}
 
 	let prefix = trim(as_string(connections.subscription_node_prefix({}, sub)));
+	let selection_mod = require("singbox.selection");
 	let names_map = {};
 	let all_meta = {};
 	for (let i = 0; i < length(outbounds); i++) {
@@ -641,7 +664,7 @@ function start_probe_job(req_arg) {
 		if (type(ob) != "object") continue;
 		let key = "n" + i;
 		let raw_name = as_string(ob.remark || ob.tag || ("server-" + (i + 1)));
-		let disp_name = prefix != "" ? (prefix + " " + raw_name) : raw_name;
+		let disp_name = selection_mod.catalog_format_display_name(raw_name, prefix);
 		names_map[key] = disp_name;
 		all_meta[key] = {
 			idx: i,

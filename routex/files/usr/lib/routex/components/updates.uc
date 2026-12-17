@@ -18,6 +18,8 @@ let list_update_queue = null;
 const SUBSCRIPTION_UPDATE_STATE_DIR = getenv("ROUTEX_SUBSCRIPTION_UPDATE_STATE_DIR") || RUNTIME_STATE_DIR + "/subscription-update";
 const SUBSCRIPTION_JOB_DIR = getenv("ROUTEX_SUBSCRIPTION_UPDATE_JOB_DIR") || "/var/run/routex/subscription-update-jobs";
 const SUBSCRIPTION_UPDATE_LOCK_DIR = getenv("ROUTEX_SUBSCRIPTION_UPDATE_LOCK_DIR") || RUNTIME_STATE_DIR + "/subscription-update.lock";
+const SUBSCRIPTION_UPDATE_QUEUE_DIR = getenv("ROUTEX_SUBSCRIPTION_UPDATE_QUEUE_DIR") || RUNTIME_STATE_DIR + "/subscription-update-queue";
+const SUBSCRIPTION_QUEUE_LOCK_DIR = getenv("ROUTEX_SUBSCRIPTION_QUEUE_LOCK_DIR") || RUNTIME_STATE_DIR + "/subscription-update-queue.lock";
 const SUBSCRIPTION_LINKS_DIR = getenv("ROUTEX_SUBSCRIPTION_LINKS_DIR") || RUNTIME_STATE_DIR + "/subscription-links";
 const SUBSCRIPTION_METADATA_DIR = getenv("ROUTEX_SUBSCRIPTION_METADATA_DIR") || RUNTIME_STATE_DIR + "/subscription-metadata";
 const OUTBOUND_METADATA_DIR = getenv("ROUTEX_OUTBOUND_METADATA_DIR") || RUNTIME_STATE_DIR + "/outbound-metadata";
@@ -1262,7 +1264,9 @@ function subscription_update_worker(state_file, output_file, section, source_ind
 	// after this job has finished and must not rewrite its terminal state.
 	if (!set_subscription_running_job_pid(state_file, fs.readlink("/proc/self")))
 		exit(1);
-	let status = command_status(command_from_args([
+	let status = command_status(command_env({
+		ROUTEX_SUBSCRIPTION_JOB_STATE_FILE: as_string(state_file)
+	}) + " " + command_from_args([
 		BIN_PATH,
 		"subscription_update",
 		as_string(section),
@@ -1272,6 +1276,26 @@ function subscription_update_worker(state_file, output_file, section, source_ind
 	finish_subscription_job(state_file, status, output_file);
 }
 
+function find_active_subscription_job_for_target(section, source_index) {
+	section = as_string(section);
+	source_index = as_string(source_index);
+	let entries = fs.lsdir(SUBSCRIPTION_JOB_DIR) || [];
+	for (let entry in entries) {
+		if (length(entry) <= 5 || substr(entry, length(entry) - 5) != ".json")
+			continue;
+		let path = SUBSCRIPTION_JOB_DIR + "/" + entry;
+		refresh_subscription_running_job_state(path);
+		let st = read_json_file(path);
+		if (type(st) != "object" || st.running !== true)
+			continue;
+		if (as_string(st.section || "") == section && as_string(st.source_index || "") == source_index) {
+			let jid = substr(entry, 0, length(entry) - 5);
+			return { job_id: jid, state: st };
+		}
+	}
+	return null;
+}
+
 function subscription_update_async(section, source_index) {
 	if (!ensure_subscription_runtime_dirs()) {
 		subscription_job_json_response(false, "", "Failed to create subscription update state directory");
@@ -1279,6 +1303,21 @@ function subscription_update_async(section, source_index) {
 	}
 
 	subscription_cleanup_jobs();
+
+	let existing = find_active_subscription_job_for_target(section, source_index);
+	if (existing != null) {
+		write_json({
+			success: true,
+			job_id: existing.job_id,
+			coalesced: true,
+			waiting: existing.state.waiting === true,
+			status: as_string(existing.state.status || "running"),
+			message: existing.state.waiting === true
+				? "Subscription update is already queued while waiting for reload"
+				: "Subscription update is already running"
+		});
+		return;
+	}
 
 	let job_id = subscription_job_id();
 	let state_file = subscription_job_state_path_value(SUBSCRIPTION_JOB_DIR, job_id);
@@ -3298,31 +3337,273 @@ function subscription_update_common_locked(force, target_section, target_source_
 	return true;
 }
 
+function sanitize_queue_part(value) {
+	value = replace(as_string(value), /[^A-Za-z0-9_.-]/g, "_");
+	return value != "" ? value : "default";
+}
+
+function subscription_queue_key(target_section, target_source_index) {
+	target_section = as_string(target_section);
+	target_source_index = as_string(target_source_index);
+	if (target_section == "")
+		return "all";
+	if (target_source_index != "")
+		return "sec-" + sanitize_queue_part(target_section) + "-" + sanitize_queue_part(target_source_index);
+	if (connections.catalog_subscription(target_section) != null)
+		return "sub-" + sanitize_queue_part(target_section);
+	return "sec-" + sanitize_queue_part(target_section);
+}
+
+function subscription_queue_req_path(key) {
+	return SUBSCRIPTION_UPDATE_QUEUE_DIR + "/" + as_string(key) + ".req.json";
+}
+
+function subscription_queue_done_path(key) {
+	return SUBSCRIPTION_UPDATE_QUEUE_DIR + "/" + as_string(key) + ".done.json";
+}
+
+function acquire_queue_mutex() {
+	ensure_dir(SUBSCRIPTION_UPDATE_QUEUE_DIR);
+	for (let i = 0; i < 50; i++) {
+		if (acquire_runtime_lock(SUBSCRIPTION_QUEUE_LOCK_DIR, false))
+			return true;
+		sleep(100);
+	}
+	return false;
+}
+
+function release_queue_mutex() {
+	release_runtime_lock(SUBSCRIPTION_QUEUE_LOCK_DIR);
+}
+
+function update_async_job_waiting_state(waiting, status_label, message) {
+	let state_file = as_string(getenv("ROUTEX_SUBSCRIPTION_JOB_STATE_FILE") || "");
+	if (state_file == "" || fs.stat(state_file) == null)
+		return;
+	let st = read_json_file(state_file);
+	if (type(st) != "object" || st.running !== true)
+		return;
+	st.waiting = !!waiting;
+	st.status = as_string(status_label || (waiting ? "queued" : "running"));
+	st.message = as_string(message || st.message || "");
+	st.updated_at = now_seconds();
+	write_state_file(state_file, st);
+}
+
+function enqueue_subscription_update(target_section, target_source_index, force, reason) {
+	let key = subscription_queue_key(target_section, target_source_index);
+	let req_path = subscription_queue_req_path(key);
+	let stamp = clock();
+	let fresh_token = sprintf("%d-%d-%s", stamp[0], stamp[1], owner_pid());
+	let entry = {
+		key,
+		target_section: as_string(target_section),
+		target_source_index: as_string(target_source_index),
+		force: !!force,
+		token: fresh_token,
+		queued_at: now_seconds(),
+		requests: 1
+	};
+	let coalesced = false;
+
+	if (acquire_queue_mutex()) {
+		let existing = read_json_file(req_path);
+		if (type(existing) == "object" && as_string(existing.token || "") != "") {
+			existing.requests = int(existing.requests || 1) + 1;
+			existing.force = existing.force || !!force;
+			existing.updated_at = now_seconds();
+			entry = existing;
+			coalesced = true;
+		}
+		write_state_file(req_path, entry);
+		release_queue_mutex();
+	}
+	else {
+		ensure_dir(SUBSCRIPTION_UPDATE_QUEUE_DIR);
+		write_state_file(req_path, entry);
+	}
+
+	let detail = reason == "waiting_for_reload"
+		? ("Waiting for RouteX reload to finish (queued requests: " + entry.requests + ")")
+		: ("Waiting for active subscription update to finish (queued requests: " + entry.requests + ")");
+	subscription_cache_success([
+		"mark-catalog-queued",
+		as_string(target_section),
+		as_string(reason || "waiting_for_reload"),
+		detail
+	]);
+	update_async_job_waiting_state(true, "queued", detail);
+
+	return { key, token: entry.token, requests: entry.requests, coalesced };
+}
+
+function pop_queued_subscription_request(key, expected_token) {
+	let req_path = subscription_queue_req_path(key);
+	let popped = null;
+	if (!acquire_queue_mutex())
+		return null;
+	let cur = read_json_file(req_path);
+	if (type(cur) == "object" && (as_string(expected_token) == "" || as_string(cur.token) == as_string(expected_token))) {
+		popped = cur;
+		remove_file(req_path);
+	}
+	release_queue_mutex();
+	return popped;
+}
+
+function write_queued_subscription_done(key, token, ok) {
+	if (as_string(key) == "" || as_string(token) == "")
+		return;
+	ensure_dir(SUBSCRIPTION_UPDATE_QUEUE_DIR);
+	write_state_file(subscription_queue_done_path(key), {
+		token: as_string(token),
+		ok: !!ok,
+		finished_at: now_seconds()
+	});
+}
+
+function list_pending_subscription_queue_keys() {
+	let keys_list = [];
+	if (fs.stat(SUBSCRIPTION_UPDATE_QUEUE_DIR) == null)
+		return keys_list;
+	for (let name in sort(fs.lsdir(SUBSCRIPTION_UPDATE_QUEUE_DIR) || [])) {
+		if (length(name) > 9 && substr(name, length(name) - 9) == ".req.json")
+			push(keys_list, substr(name, 0, length(name) - 9));
+	}
+	return keys_list;
+}
+
+function drain_queued_subscription_updates_locked() {
+	let drained = 0;
+	let all_ok = true;
+	while (true) {
+		let pending = list_pending_subscription_queue_keys();
+		if (length(pending) == 0)
+			break;
+		let progressed = false;
+		for (let key in pending) {
+			let req = pop_queued_subscription_request(key, "");
+			if (req == null)
+				continue;
+			progressed = true;
+			drained++;
+			log_message("Running queued subscription update '" + key + "' (coalesced requests: " + int(req.requests || 1) + ")", "info");
+			let ok = subscription_update_common_locked(req.force === true, req.target_section || "", req.target_source_index || "");
+			write_queued_subscription_done(key, req.token, ok);
+			if (!ok)
+				all_ok = false;
+		}
+		if (!progressed)
+			break;
+	}
+	return { drained, all_ok };
+}
+
+function try_acquire_subscription_locks() {
+	if (!acquire_runtime_lock(RELOAD_LOCK_DIR, false))
+		return { acquired: false, reason: "waiting_for_reload" };
+	if (!acquire_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR, false)) {
+		release_runtime_lock(RELOAD_LOCK_DIR);
+		return { acquired: false, reason: "waiting_for_update" };
+	}
+	return { acquired: true, reason: "" };
+}
+
 function subscription_update_common(force, target_section, target_source_index) {
 	if (!subscription_cache_success([ "ensure-runtime-dirs" ]))
 		exit(1);
 
 	force = !!force;
-	if (!acquire_runtime_lock(RELOAD_LOCK_DIR, force)) {
-		log_message("RouteX reload is already running; skipping subscription update", "info");
-		if (force)
-			mark_pending_reload("reload_busy");
-		return force ? 1 : 0;
-	}
+	let key = subscription_queue_key(target_section, target_source_index);
+	let attempt = try_acquire_subscription_locks();
 
-	if (!acquire_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR, force)) {
+	if (attempt.acquired) {
+		let stale = pop_queued_subscription_request(key, "");
+		update_async_job_waiting_state(false, "running", "Subscription update is running");
+		let ok = subscription_update_common_locked(force, target_section, target_source_index);
+		if (stale != null)
+			write_queued_subscription_done(key, stale.token, ok);
+		drain_queued_subscription_updates_locked();
+		release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
 		release_runtime_lock(RELOAD_LOCK_DIR);
-		log_message("Subscription update is already running", "info");
-		if (force)
-			mark_pending_reload("subscription_update_busy");
-		return force ? 1 : 0;
+		run_pending_reload_if_requested();
+		return ok ? 0 : 1;
 	}
 
-	let ok = subscription_update_common_locked(force, target_section, target_source_index);
+	let queued = enqueue_subscription_update(target_section, target_source_index, force, attempt.reason);
+	log_message("RouteX reload or update is busy (" + attempt.reason + "); queued subscription update '" + key +
+		"' (coalesced requests: " + queued.requests + ")", "info");
+
+	if (!force)
+		return 0;
+
+	let max_wait = int(getenv("ROUTEX_SUBSCRIPTION_QUEUE_WAIT") || "180");
+	if (max_wait < 5 || max_wait > 600)
+		max_wait = 180;
+	let deadline = now_seconds() + max_wait;
+
+	while (now_seconds() < deadline) {
+		let done = read_json_file(subscription_queue_done_path(key));
+		if (type(done) == "object" && as_string(done.token) == as_string(queued.token)) {
+			log_message("Queued subscription update '" + key + "' finished via coalesced execution", "info");
+			return done.ok === true ? 0 : 1;
+		}
+
+		let lock_try = try_acquire_subscription_locks();
+		if (lock_try.acquired) {
+			let claimed = pop_queued_subscription_request(key, queued.token);
+			if (claimed != null) {
+				log_message("Lock released; executing queued subscription update '" + key +
+					"' (coalesced requests: " + int(claimed.requests || 1) + ")", "info");
+				update_async_job_waiting_state(false, "running", "Subscription update is running");
+				let ok = subscription_update_common_locked(claimed.force === true, claimed.target_section || "", claimed.target_source_index || "");
+				write_queued_subscription_done(key, claimed.token, ok);
+				drain_queued_subscription_updates_locked();
+				release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
+				release_runtime_lock(RELOAD_LOCK_DIR);
+				run_pending_reload_if_requested();
+				return ok ? 0 : 1;
+			}
+			// Another worker or post-reload drainer already popped our request.
+			drain_queued_subscription_updates_locked();
+			release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
+			release_runtime_lock(RELOAD_LOCK_DIR);
+			run_pending_reload_if_requested();
+
+			let finished = read_json_file(subscription_queue_done_path(key));
+			if (type(finished) == "object" && as_string(finished.token) == as_string(queued.token))
+				return finished.ok === true ? 0 : 1;
+		}
+
+		sleep(500);
+	}
+
+	log_message("Timed out waiting for lock to run queued subscription update '" + key + "'", "warn");
+	return 1;
+}
+
+function drain_subscription_update_queue() {
+	if (!subscription_cache_success([ "ensure-runtime-dirs" ]))
+		exit(1);
+
+	if (length(list_pending_subscription_queue_keys()) == 0)
+		exit(0);
+
+	if (!acquire_runtime_lock(RELOAD_LOCK_DIR, true)) {
+		log_message("Could not acquire reload lock to drain queued subscription updates", "warn");
+		exit(1);
+	}
+	if (!acquire_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR, true)) {
+		release_runtime_lock(RELOAD_LOCK_DIR);
+		log_message("Could not acquire subscription update lock to drain queued updates", "warn");
+		exit(1);
+	}
+
+	let res = drain_queued_subscription_updates_locked();
 	release_runtime_lock(SUBSCRIPTION_UPDATE_LOCK_DIR);
 	release_runtime_lock(RELOAD_LOCK_DIR);
 	run_pending_reload_if_requested();
-	return ok ? 0 : 1;
+	exit(res.all_ok ? 0 : 1);
 }
 
 function subscription_update_if_due() {
@@ -3533,6 +3814,8 @@ else if (mode == "subscription-update")
 	subscription_update(ARGV[1], ARGV[2]);
 else if (mode == "subscription-update-if-due")
 	subscription_update_if_due();
+else if (mode == "drain-subscription-update-queue")
+	drain_subscription_update_queue();
 else if (mode == "subscription-update-async")
 	subscription_update_async(ARGV[1], ARGV[2]);
 else if (mode == "subscription-update-status")

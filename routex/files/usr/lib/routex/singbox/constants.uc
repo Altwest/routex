@@ -1,5 +1,15 @@
 #!/usr/bin/env ucode
 
+let common = require("core.common");
+
+function mark_env_or_default(env_name, fallback) {
+	let raw = getenv(env_name);
+	if (raw == null || trim(raw) == "")
+		return fallback;
+	let parsed = common.parse_routing_mark(raw);
+	return parsed != null ? parsed : fallback;
+}
+
 const DNS_SERVER_TAG = "dns-server";
 const FAKEIP_DNS_SERVER_TAG = "fakeip-server";
 const BOOTSTRAP_DNS_SERVER_TAG = "bootstrap-dns-server";
@@ -28,7 +38,7 @@ const SERVICE_MIXED_INBOUND_ADDRESS = "127.0.0.1";
 const SERVICE_MIXED_INBOUND_PORT = 4534;
 const DIRECT_OUTBOUND_TAG = "direct-out";
 const BYPASS_OUTBOUND_TAG = "bypass-out";
-const OUTBOUND_MARK = 134217728;
+const OUTBOUND_MARK = mark_env_or_default("NFT_OUTBOUND_MARK", 134217728);
 const FAKEIP_INET4_RANGE = "198.18.0.0/15";
 const FAKEIP_INET6_RANGE = "2001:2::/112";
 
@@ -38,8 +48,8 @@ const CHECK_PROXY_IP_DOMAIN = "ip.podkop.fyi";
 const FAKEIP_TEST_DOMAIN = "fakeip.podkop.fyi";
 const TMP_SING_BOX_FOLDER = "/tmp/sing-box";
 const TMP_RULESET_FOLDER = TMP_SING_BOX_FOLDER + "/rulesets";
-const ZAPRET_ROUTE_MARK_BASE = 0x01000000;
-const ZAPRET2_ROUTE_MARK_BASE = 0x02000000;
+const ZAPRET_ROUTE_MARK_BASE = mark_env_or_default("ZAPRET_ROUTE_MARK_BASE", 16777216);
+const ZAPRET2_ROUTE_MARK_BASE = mark_env_or_default("ZAPRET2_ROUTE_MARK_BASE", 33554432);
 const BYEDPI_LISTEN_ADDRESS = "127.0.0.1";
 const BYEDPI_PORT_BASE = 1080;
 

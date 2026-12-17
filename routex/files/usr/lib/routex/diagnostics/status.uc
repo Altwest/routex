@@ -841,8 +841,9 @@ function public_host_flags(public_host, public_host_ips, wan_ip, wan_public) {
 	print(resolved, " ", public_ip, " ", matches_wan, "\n");
 }
 
-function netstat_server_port_conflict_owner_list(data, listen, port, proto) {
+function netstat_server_port_conflict_owner_list(data, listen, port, proto, core_pid) {
 	let owners = [];
+	let own_process = match(as_string(core_pid), /^[1-9][0-9]*$/) ? core_pid + "/" : "";
 	let line_number = 0;
 	let owner_supported = false;
 
@@ -863,23 +864,23 @@ function netstat_server_port_conflict_owner_list(data, listen, port, proto) {
 		let owner = length(fields) > 0 ? as_string(fields[length(fields) - 1]) : "";
 		if (owner == "" || owner == "-" || owner == "LISTEN")
 			owner = "unknown";
-		if (!str_endswith(owner, "/sing-box"))
+		if (own_process == "" || !str_startswith(owner, own_process))
 			push(owners, owner);
 	}
 
 	return sorted_unique_strings(owners);
 }
 
-function netstat_server_port_conflict_owners(listen, port, proto) {
-	print(join(" ", netstat_server_port_conflict_owner_list(read_stdin(), listen, port, proto)), "\n");
+function netstat_server_port_conflict_owners(listen, port, proto, core_pid) {
+	print(join(" ", netstat_server_port_conflict_owner_list(read_stdin(), listen, port, proto, core_pid)), "\n");
 }
 
-function server_required_port_conflict_owners(listen, port, required_proto) {
+function server_required_port_conflict_owners(listen, port, required_proto, core_pid) {
 	let data = read_stdin();
 	let owners = [];
 
 	for (let proto in whitespace_values(required_proto))
-		for (let owner in netstat_server_port_conflict_owner_list(data, listen, port, proto))
+		for (let owner in netstat_server_port_conflict_owner_list(data, listen, port, proto, core_pid))
 			if (!contains(owners, owner))
 				push(owners, owner);
 
@@ -1875,6 +1876,7 @@ function clash_unknown_action() {
 			"get_proxies",
 			"get_latency_failures",
 			"get_connections",
+			"get_connections_summary",
 			"get_proxy_latency",
 			"get_proxy_latencies",
 			"get_group_latency",
@@ -1938,9 +1940,9 @@ else if (mode == "server-port-listening")
 else if (mode == "server-required-ports-listening")
 	exit(server_required_ports_listening(ARGV[1], ARGV[2], ARGV[3]) ? 0 : 1);
 else if (mode == "server-port-conflict-owners")
-	netstat_server_port_conflict_owners(ARGV[1], ARGV[2], ARGV[3]);
+	netstat_server_port_conflict_owners(ARGV[1], ARGV[2], ARGV[3], ARGV[4]);
 else if (mode == "server-required-port-conflict-owners")
-	server_required_port_conflict_owners(ARGV[1], ARGV[2], ARGV[3]);
+	server_required_port_conflict_owners(ARGV[1], ARGV[2], ARGV[3], ARGV[4]);
 else if (mode == "json-error")
 	json_error(ARGV[1]);
 else if (mode == "inbound-item-json")
