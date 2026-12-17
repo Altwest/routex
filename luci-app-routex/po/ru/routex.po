@@ -4521,9 +4521,6 @@ msgstr "Выбрать все показанные"
 msgid "Search servers..."
 msgstr "Поиск по имени, стране, протоколу..."
 
-msgid "All servers"
-msgstr "Все серверы"
-
 msgid "Unnamed"
 msgstr "Без имени"
 
