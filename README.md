@@ -191,10 +191,14 @@ sh /tmp/routex-install.sh --version "${VER}"
 
 Установщик поддерживает следующие источники.
 
-- GitHub напрямую — `--source github`.
-- jsDelivr — `--source jsdelivr`. [cdn.jsdelivr.net/gh](https://cdn.jsdelivr.net/gh/)
-- gh-proxy — `--source gh-proxy`. [gh-proxy.com](https://gh-proxy.com/)
-- ghfast — `--source ghfast`. [ghfast.top](https://ghfast.top/)
+- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.14](https://github.com/Altwest/routex/releases/download/3.2.14/install.sh)
+- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.14](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.14/install.sh)
+- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.14](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.14/install.sh)
+- ghfast (`--source ghfast`). [Скачать install.sh 3.2.14](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.14/install.sh)
+
+Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.14 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.14](https://github.com/Altwest/routex/releases/download/3.2.14/SHA256SUMS)
+
+Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.14 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект, а релиз 3.2.14 опубликован без `SHA256SUMS.sig`.
 
 В режиме `auto` без дополнительных настроек установщик перебирает jsDelivr, gh-proxy, ghfast и затем GitHub. Для загрузки через прокси требуется подписанный комплект. [Порядок переключения и требования](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
 
