@@ -353,6 +353,14 @@ BAD_DIGEST_OUT=$(printf '{"assets":[{"browser_download_url":"https://example/bad
 	| ucode -L "$LIB_DIR" "$LIB_DIR/components/updater.uc" release-asset-digest-by-url "https://example/bad.ipk")
 [ -z "$BAD_DIGEST_OUT" ] || { echo "[FAIL] updater.uc accepted malformed digest" >&2; exit 1; }
 echo "[PASS] updater.uc release-asset-digest-by-url validates 64-hex sha256 digests"
+manifest_digest() {
+	ucode -L "$LIB_DIR" "$LIB_DIR/components/updater.uc" checksum-manifest-digest "$1"
+}
+printf '%s *core.apk\r\n' "$VALID_COMP_SHA" | manifest_digest core.apk | grep -qx "$VALID_COMP_SHA"
+printf '%s  ./core.apk\n' "$VALID_COMP_SHA" | manifest_digest core.apk | grep -qx "$VALID_COMP_SHA"
+test -z "$(printf '%s  other-core.apk\n' "$VALID_COMP_SHA" | manifest_digest core.apk)"
+test -z "$(printf '%s  core.apk\n%064d  core.apk\n' "$VALID_COMP_SHA" 0 | manifest_digest core.apk)"
+echo "[PASS] Release manifest checksums require an exact asset name and reject conflicting entries"
 
 # 2. action.uc verify_downloaded_asset_sha256, download_release_package & download_and_extract_zip_package
 awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$EXT_DL_DIR/action_ext_dl_harness.uc"

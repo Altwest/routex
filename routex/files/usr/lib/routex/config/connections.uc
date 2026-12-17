@@ -468,16 +468,18 @@ function subscription_bindings(section) {
 }
 
 function tunnel_bindings(section) {
+	let result = [];
+	let seen_names = {};
 	let refs = tunnel_refs(section);
 	if (length(refs) > 0) {
-		let result = [];
 		for (let tun_id in refs) {
 			let tun = catalog_tunnel(tun_id);
 			if (type(tun) != "object")
 				continue;
 			let iface = option(tun, "name", "");
-			if (iface == "")
+			if (iface == "" || seen_names[iface])
 				continue;
+			seen_names[iface] = true;
 			push(result, {
 				ref: tun_id,
 				tun_id,
@@ -489,16 +491,15 @@ function tunnel_bindings(section) {
 				domain_resolver_dns_server: child_option(tun, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8"
 			});
 		}
-		return result;
 	}
 
 	let legacy_items = child_items(section, "section_interface");
 	if (length(legacy_items) > 0) {
-		let result = [];
 		for (let child in legacy_items) {
 			let iface = option(child, "name", "");
-			if (iface == "")
+			if (iface == "" || seen_names[iface])
 				continue;
+			seen_names[iface] = true;
 			push(result, {
 				ref: "",
 				tun_id: "",
@@ -510,19 +511,18 @@ function tunnel_bindings(section) {
 				domain_resolver_dns_server: child_option(child, "domain_resolver_dns_server", "8.8.8.8") || "8.8.8.8"
 			});
 		}
-		return result;
 	}
 
-	let legacy_names = list_value(section, "interfaces");
-	if (length(legacy_names) == 0) {
+	let direct_names = list_value(section, "interfaces");
+	if (length(direct_names) == 0) {
 		let value = option(section, "interface", "");
 		if (value != "")
-			push(legacy_names, value);
+			push(direct_names, value);
 	}
-	let result = [];
-	for (let iface in legacy_names) {
-		if (iface == "")
+	for (let iface in direct_names) {
+		if (iface == "" || seen_names[iface])
 			continue;
+		seen_names[iface] = true;
 		push(result, {
 			ref: "",
 			tun_id: "",

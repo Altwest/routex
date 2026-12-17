@@ -130,11 +130,17 @@ function rxCatalogTr(s){
 		"Subscriptions":"Подписки",
 		"Select subscriptions and filters from the catalog":"Выберите подписки и фильтры из каталога",
 		"Tunnels":"Туннели",
-		"Select tunnels from the catalog":"Выберите туннели из каталога",
+		"Select tunnels from the catalog":"Выберите сохранённые туннели из каталога или существующие интерфейсы OpenWrt",
 		"Link subscription":"Привязать подписку",
 		"New subscription":"Новая подписка",
-		"Link tunnel":"Привязать туннель",
+		"Link tunnel":"Добавить туннель",
+		"Add tunnel":"Добавить туннель",
 		"New tunnel":"Новый туннель",
+		"Select tunnel":"Выберите туннель",
+		"Select interface":"Выберите интерфейс",
+		"Catalog tunnels":"Туннели из каталога",
+		"OpenWrt interfaces":"Интерфейсы OpenWrt",
+		"device":"устройство",
 		"Subscription":"Подписка",
 		"Filter":"Фильтр",
 		"All":"Все",
@@ -156,6 +162,11 @@ function rxCatalogTr(s){
 function rxNextCatalogId(prefix){
 	const used=new Set();
 	for(const s of (uci.sections(UCI_PACKAGE)||[])){if(s&&s[".name"])used.add(s[".name"]);}
+	const st=uci.state||{};
+	for(const bucket of [st.values,st.creates,st.deletes]){
+		const pkg=bucket&&bucket[UCI_PACKAGE];
+		if(pkg&&typeof pkg==="object"){for(const sid of Object.keys(pkg))used.add(sid);}
+	}
 	for(let i=1;i<100000;i++){const id=prefix+i;if(!used.has(id))return id;}
 	return prefix+Date.now();
 }
@@ -321,25 +332,137 @@ const CatalogSubscriptionRefsValue=form.Value.extend({
 		return root;
 	}
 });
+const RX_BLOCKED_LOGICAL_INTERFACES=new Set(["loopback","lo","lan","wan","wan6","br-lan","eth0","eth1","phy0-ap0","phy1-ap0","pppoe-wan"]);
+function rxIsAllowedTunnelDevice(devName,devObj){
+	const name=`${devName||""}`.trim();
+	if(!name||name==="lo"||RX_BLOCKED_LOGICAL_INTERFACES.has(name)||CONNECTIONS_BLOCKED_INTERFACES.includes(name))return !1;
+	if(devObj&&typeof devObj.getType==="function"){
+		const t=`${devObj.getType()||""}`.toLowerCase();
+		if(t==="alias"||t==="wifi"||t==="wireless"||t.indexOf("wlan")>=0)return !1;
+	}
+	return !0;
+}
+function rxFormatInterfaceChoiceLabel(ifaceName,devName){
+	const iName=`${ifaceName||""}`.trim(),dName=`${devName||""}`.trim();
+	if(iName&&dName&&iName!==dName)return `${iName} (${rxCatalogTr("device")}: ${dName})`;
+	return dName||iName;
+}
+function rxLoadOpenWrtTunnelChoices(){
+	return Promise.all([
+		L.resolveDefault(network.getNetworks(),[]),
+		L.resolveDefault(network.getDevices(),[])
+	]).then(([nets,devs])=>{
+		const devByName=new Map();
+		for(const d of (devs||[])){
+			const dn=d&&typeof d.getName==="function"?`${d.getName()||""}`.trim():"";
+			if(dn)devByName.set(dn,d);
+		}
+		const choices=[],seenDevices=new Set();
+		for(const net of (nets||[])){
+			const ifaceName=net&&typeof net.getName==="function"?`${net.getName()||""}`.trim():"";
+			if(!ifaceName||RX_BLOCKED_LOGICAL_INTERFACES.has(ifaceName))continue;
+			const l3=(typeof net.getL3Device==="function"&&net.getL3Device())||(typeof net.getDevice==="function"&&net.getDevice())||null;
+			let devName=l3&&typeof l3.getName==="function"?`${l3.getName()||""}`.trim():"";
+			if(!devName){
+				const optDev=uci.get("network",ifaceName,"device")||uci.get("network",ifaceName,"ifname");
+				if(optDev&&!Array.isArray(optDev))devName=`${optDev}`.trim();
+			}
+			if(!devName)devName=ifaceName;
+			const devObj=l3||devByName.get(devName)||null;
+			if(!rxIsAllowedTunnelDevice(devName,devObj)||seenDevices.has(devName))continue;
+			seenDevices.add(devName);
+			choices.push({device:devName,ifaceName,label:rxFormatInterfaceChoiceLabel(ifaceName,devName)});
+		}
+		for(const d of (devs||[])){
+			const devName=d&&typeof d.getName==="function"?`${d.getName()||""}`.trim():"";
+			if(!rxIsAllowedTunnelDevice(devName,d)||seenDevices.has(devName))continue;
+			seenDevices.add(devName);
+			choices.push({device:devName,ifaceName:"",label:devName});
+		}
+		choices.sort((a,b)=>a.label.localeCompare(b.label));
+		return choices;
+	}).catch(()=>[]);
+}
+function rxParseTunnelToken(raw){
+	const s=`${raw||""}`.trim();
+	if(!s)return {kind:"",value:""};
+	if(s.startsWith("cat:"))return {kind:"cat",value:s.slice(4).trim()};
+	if(s.startsWith("dev:"))return {kind:"dev",value:s.slice(4).trim()};
+	const sec=uci.get(UCI_PACKAGE,s);
+	if(sec&&sec[".type"]==="catalog_tunnel")return {kind:"cat",value:s};
+	return {kind:"dev",value:s};
+}
+function rxResolveTokenDevice(token,tuns){
+	const p=rxParseTunnelToken(token);
+	if(!p.value)return "";
+	if(p.kind==="dev")return p.value;
+	const found=(tuns||[]).find(t=>t[".name"]===p.value);
+	return found?`${found.name||""}`.trim():"";
+}
 const CatalogTunnelRefsValue=form.Value.extend({
 	getUIElement(){return null;},
 	isValid(){return !0;},
 	triggerValidation(){},
+	load(sid){
+		return rxLoadOpenWrtTunnelChoices().then(choices=>{
+			this._openwrtChoices=choices||[];
+			return this.cfgvalue(sid);
+		});
+	},
 	cfgvalue(sid){
-		return L.toArray(uci.get(UCI_PACKAGE,sid,"tunnel_refs")).map(v=>`${v||""}`.trim()).filter(Boolean).join("\n");
+		const catRefs=L.toArray(uci.get(UCI_PACKAGE,sid,"tunnel_refs")).map(v=>`${v||""}`.trim()).filter(Boolean).map(v=>`cat:${v}`);
+		const devRefs=L.toArray(uci.get(UCI_PACKAGE,sid,"interfaces")).map(v=>`${v||""}`.trim()).filter(Boolean).map(v=>`dev:${v}`);
+		return [...catRefs,...devRefs].join("\n");
 	},
 	formvalue(sid){
-		const arr=this._state&&Array.isArray(this._state[sid])?this._state[sid]:L.toArray(uci.get(UCI_PACKAGE,sid,"tunnel_refs"));
-		return arr.map(v=>`${v||""}`.trim()).filter(Boolean).join("\n");
+		const rawList=this._state&&Array.isArray(this._state[sid])?this._state[sid]:`${this.cfgvalue(sid)||""}`.split("\n");
+		const tuns=uci.sections(UCI_PACKAGE,"catalog_tunnel")||[];
+		const out=[],seenTokens=new Set(),seenDevs=new Set();
+		for(const raw of rawList){
+			const tok=`${raw||""}`.trim();
+			if(!tok||seenTokens.has(tok))continue;
+			const p=rxParseTunnelToken(tok);
+			if(!p.value)continue;
+			const norm=`${p.kind}:${p.value}`;
+			const dev=rxResolveTokenDevice(norm,tuns);
+			if(seenTokens.has(norm)||(dev&&seenDevs.has(dev)))continue;
+			seenTokens.add(norm);
+			if(dev)seenDevs.add(dev);
+			out.push(norm);
+		}
+		return out.join("\n");
 	},
 	write(sid,val){
-		const arr=`${val||""}`.split("\n").map(v=>v.trim()).filter(Boolean);
-		if(arr.length)uci.set(UCI_PACKAGE,sid,"tunnel_refs",arr);
+		const tokens=`${val||""}`.split("\n").map(v=>v.trim()).filter(Boolean);
+		const tuns=uci.sections(UCI_PACKAGE,"catalog_tunnel")||[];
+		const catIds=[],devNames=[],seenCat=new Set(),seenDev=new Set();
+		for(const tok of tokens){
+			const p=rxParseTunnelToken(tok);
+			if(!p.value)continue;
+			if(p.kind==="cat"){
+				if(seenCat.has(p.value))continue;
+				seenCat.add(p.value);
+				catIds.push(p.value);
+				const dev=rxResolveTokenDevice(`cat:${p.value}`,tuns);
+				if(dev)seenDev.add(dev);
+			}
+		}
+		for(const tok of tokens){
+			const p=rxParseTunnelToken(tok);
+			if(p.kind==="dev"&&p.value&&!seenDev.has(p.value)){
+				seenDev.add(p.value);
+				devNames.push(p.value);
+			}
+		}
+		if(catIds.length)uci.set(UCI_PACKAGE,sid,"tunnel_refs",catIds);
 		else uci.unset(UCI_PACKAGE,sid,"tunnel_refs");
+		if(devNames.length)uci.set(UCI_PACKAGE,sid,"interfaces",devNames);
+		else uci.unset(UCI_PACKAGE,sid,"interfaces");
 		rxNotifyCatalogChanged();
 	},
 	remove(sid){
 		uci.unset(UCI_PACKAGE,sid,"tunnel_refs");
+		uci.unset(UCI_PACKAGE,sid,"interfaces");
 		rxNotifyCatalogChanged();
 	},
 	renderWidget(sid,option_index,cfgvalue){
@@ -350,19 +473,75 @@ const CatalogTunnelRefsValue=form.Value.extend({
 		const rowsWrap=E("div",{"data-rx-sec-tun-rows":sid,style:"display:flex;flex-direction:column;gap:6px;"});
 		const actionsWrap=E("div",{style:"display:flex;gap:8px;flex-wrap:wrap;"});
 		const newBox=E("div",{"data-rx-sec-tun-new-box":sid,style:"display:none;padding:10px;border:1px solid rgba(128,128,128,.35);border-radius:6px;background:rgba(128,128,128,.06);"});
+		const getChoices=()=>Array.isArray(this._openwrtChoices)?this._openwrtChoices:[];
+		const formatCatalogLabel=(t,choices)=>{
+			const dev=`${t.name||""}`.trim();
+			const lbl=`${t.label||dev||t[".name"]}`.trim();
+			const match=choices.find(c=>c.device===dev);
+			const devPart=match&&match.ifaceName&&match.ifaceName!==dev?`${match.ifaceName} (${rxCatalogTr("device")}: ${dev})`:dev;
+			return lbl&&devPart&&lbl!==devPart?`${lbl} — ${devPart} (${t[".name"]})`:`${lbl} (${t[".name"]})`;
+		};
 		const renderRows=()=>{
 			rowsWrap.innerHTML="";
 			const tuns=uci.sections(UCI_PACKAGE,"catalog_tunnel")||[];
+			const choices=getChoices();
 			const list=this._state[sid]||[];
 			if(!list.length){
 				rowsWrap.appendChild(E("div",{style:"font-size:12px;opacity:.7;font-style:italic;"},rxCatalogTr("No tunnels linked")));
 			}
-			list.forEach((tunId,idx)=>{
-				const sel=E("select",{class:"cbi-input-select","data-rx-sec-tun-select":String(idx),style:"min-width:200px;flex:1;"},
-					tuns.map(t=>E("option",{value:t[".name"],selected:t[".name"]===tunId?"":null},`${t.label||t.name||t[".name"]} — ${t.name||""} (${t[".name"]})`))
-				);
-				if(!tuns.some(t=>t[".name"]===tunId)&&tunId){
-					sel.appendChild(E("option",{value:tunId,selected:""},tunId));
+			const allSelectedTokens=new Set(),allSelectedDevices=new Set();
+			list.forEach(tok=>{
+				const t=`${tok||""}`.trim();
+				if(!t)return;
+				allSelectedTokens.add(t);
+				const d=rxResolveTokenDevice(t,tuns);
+				if(d)allSelectedDevices.add(d);
+			});
+			list.forEach((rawTok,idx)=>{
+				const curTok=`${rawTok||""}`.trim();
+				const otherTokens=new Set(),otherDevices=new Set();
+				list.forEach((t2,j)=>{
+					if(j===idx)return;
+					const s2=`${t2||""}`.trim();
+					if(!s2)return;
+					otherTokens.add(s2);
+					const d2=rxResolveTokenDevice(s2,tuns);
+					if(d2)otherDevices.add(d2);
+				});
+				const sel=E("select",{class:"cbi-input-select","data-rx-sec-tun-select":String(idx),style:"min-width:200px;flex:1;max-width:100%;"},[
+					E("option",{value:"",selected:curTok===""?"":null},rxCatalogTr("Select tunnel"))
+				]);
+				let curMatched=curTok==="";
+				const availCat=tuns.filter(t=>{
+					const v=`cat:${t[".name"]}`;
+					if(v===curTok)return !0;
+					const dev=`${t.name||""}`.trim();
+					return !otherTokens.has(v)&&(!dev||!otherDevices.has(dev));
+				});
+				if(availCat.length){
+					const grp=E("optgroup",{label:rxCatalogTr("Catalog tunnels")},availCat.map(t=>{
+						const v=`cat:${t[".name"]}`;
+						if(v===curTok)curMatched=!0;
+						return E("option",{value:v,selected:v===curTok?"":null},formatCatalogLabel(t,choices));
+					}));
+					sel.appendChild(grp);
+				}
+				const availDev=choices.filter(c=>{
+					const v=`dev:${c.device}`;
+					if(v===curTok)return !0;
+					return !otherTokens.has(v)&&!otherDevices.has(c.device);
+				});
+				if(availDev.length){
+					const grp=E("optgroup",{label:rxCatalogTr("OpenWrt interfaces")},availDev.map(c=>{
+						const v=`dev:${c.device}`;
+						if(v===curTok)curMatched=!0;
+						return E("option",{value:v,selected:v===curTok?"":null,"data-rx-iface-device":c.device},c.label);
+					}));
+					sel.appendChild(grp);
+				}
+				if(!curMatched&&curTok){
+					const p=rxParseTunnelToken(curTok);
+					sel.appendChild(E("option",{value:curTok,selected:""},p.value||curTok));
 				}
 				sel.addEventListener("change",()=>{
 					this._state[sid][idx]=sel.value;
@@ -372,23 +551,28 @@ const CatalogTunnelRefsValue=form.Value.extend({
 					this._state[sid].splice(idx,1);
 					renderRows();
 				}},"×");
-				rowsWrap.appendChild(E("div",{"data-rx-sec-tun-row":String(idx),"data-rx-sec-tun-ref":tunId,style:"display:flex;gap:6px;align-items:center;flex-wrap:wrap;"},[sel,rmBtn]));
+				const pCur=rxParseTunnelToken(curTok);
+				rowsWrap.appendChild(E("div",{"data-rx-sec-tun-row":String(idx),"data-rx-sec-tun-ref":pCur.kind==="cat"?pCur.value:(pCur.kind==="dev"?`dev:${pCur.value}`:""),style:"display:flex;gap:6px;align-items:center;flex-wrap:wrap;"},[sel,rmBtn]));
 			});
-			addBtn.disabled=tuns.length===0;
+			const hasRemainingCat=tuns.some(t=>!allSelectedTokens.has(`cat:${t[".name"]}`)&&(!t.name||!allSelectedDevices.has(`${t.name}`.trim())));
+			const hasRemainingDev=choices.some(c=>!allSelectedTokens.has(`dev:${c.device}`)&&!allSelectedDevices.has(c.device));
+			addBtn.disabled=!(hasRemainingCat||hasRemainingDev);
 		};
 		const addBtn=E("button",{type:"button",class:"btn cbi-button-add","data-rx-sec-tun-add-btn":sid,click:()=>{
-			const tuns=uci.sections(UCI_PACKAGE,"catalog_tunnel")||[];
-			if(!tuns.length)return;
-			this._state[sid].push(tuns[0][".name"]);
+			this._state[sid].push("");
 			renderRows();
-		}},"+ "+rxCatalogTr("Link tunnel"));
+		}},"+ "+rxCatalogTr("Add tunnel"));
 		const newBtn=E("button",{type:"button",class:"btn cbi-button-positive","data-rx-sec-tun-new-btn":sid,click:()=>{
 			newBox.style.display=newBox.style.display==="none"?"block":"none";
 		}},"+ "+rxCatalogTr("New tunnel"));
 		const buildNewBox=()=>{
 			newBox.innerHTML="";
+			const choices=getChoices();
 			const lblIn=E("input",{type:"text",class:"cbi-input-text",style:"width:100%;margin-bottom:6px;",placeholder:rxCatalogTr("Display name"),"data-rx-sec-new-tun-label":"1"});
-			const ifaceIn=E("input",{type:"text",class:"cbi-input-text",style:"width:100%;margin-bottom:6px;",placeholder:"wg0","data-rx-sec-new-tun-name":"1"});
+			const ifaceSel=E("select",{class:"cbi-input-select",style:"width:100%;margin-bottom:6px;","data-rx-sec-new-tun-name":"1"},[
+				E("option",{value:""},rxCatalogTr("Select interface")),
+				...choices.map(c=>E("option",{value:c.device},c.label))
+			]);
 			const dnsCb=E("input",{type:"checkbox","data-rx-sec-new-tun-dns-en":"1"});
 			const dnsType=E("select",{class:"cbi-input-select",style:"width:100%;margin-bottom:6px;","data-rx-sec-new-tun-dns-type":"1"},[
 				E("option",{value:"udp"},"udp"),E("option",{value:"tcp"},"tcp"),E("option",{value:"tls"},"tls"),E("option",{value:"https"},"https")
@@ -396,7 +580,7 @@ const CatalogTunnelRefsValue=form.Value.extend({
 			const dnsSrv=E("input",{type:"text",class:"cbi-input-text",style:"width:100%;margin-bottom:6px;",value:"8.8.8.8","data-rx-sec-new-tun-dns-srv":"1"});
 			const errEl=E("div",{style:"color:#c62828;font-size:12px;margin-bottom:6px;display:none;"});
 			const subBtn=E("button",{type:"button",class:"btn cbi-button-positive","data-rx-sec-new-tun-submit":"1",click:()=>{
-				const iface=ifaceIn.value.trim();
+				const iface=ifaceSel.value.trim();
 				if(!iface){errEl.textContent="Interface is required";errEl.style.display="block";return;}
 				const newId=rxNextCatalogId("tun_");
 				uci.add(UCI_PACKAGE,"catalog_tunnel",newId);
@@ -405,9 +589,9 @@ const CatalogTunnelRefsValue=form.Value.extend({
 				uci.set(UCI_PACKAGE,newId,"domain_resolver_enabled",dnsCb.checked?"1":"0");
 				uci.set(UCI_PACKAGE,newId,"domain_resolver_dns_type",dnsType.value||"udp");
 				uci.set(UCI_PACKAGE,newId,"domain_resolver_dns_server",dnsSrv.value.trim()||"8.8.8.8");
-				this._state[sid].push(newId);
+				this._state[sid].push(`cat:${newId}`);
 				rxNotifyCatalogChanged();
-				lblIn.value="";ifaceIn.value="";dnsCb.checked=!1;errEl.style.display="none";
+				lblIn.value="";ifaceSel.value="";dnsCb.checked=!1;errEl.style.display="none";
 				newBox.style.display="none";
 				renderRows();
 			}},rxCatalogTr("Create and link"));
@@ -415,7 +599,7 @@ const CatalogTunnelRefsValue=form.Value.extend({
 			newBox.appendChild(E("div",{style:"display:flex;flex-direction:column;gap:4px;"},[
 				errEl,
 				E("label",{style:"font-size:12px;font-weight:600;"},rxCatalogTr("Display name")),lblIn,
-				E("label",{style:"font-size:12px;font-weight:600;"},rxCatalogTr("Network interface")),ifaceIn,
+				E("label",{style:"font-size:12px;font-weight:600;"},rxCatalogTr("Network interface")),ifaceSel,
 				E("label",{style:"font-size:12px;display:flex;align-items:center;gap:6px;margin-top:2px;"},[dnsCb,rxCatalogTr("Enable DNS resolver")]),
 				dnsType,dnsSrv,
 				E("div",{style:"display:flex;gap:6px;margin-top:4px;"},[subBtn,canBtn])
@@ -428,6 +612,12 @@ const CatalogTunnelRefsValue=form.Value.extend({
 		root.appendChild(actionsWrap);
 		root.appendChild(newBox);
 		renderRows();
+		if(!Array.isArray(this._openwrtChoices)){
+			rxLoadOpenWrtTunnelChoices().then(choices=>{
+				this._openwrtChoices=choices||[];
+				if(root.isConnected){buildNewBox();renderRows();}
+			});
+		}
 		return root;
 	}
 });

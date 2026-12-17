@@ -226,6 +226,21 @@ function release_asset_digest_by_url(url) {
 	}
 }
 
+function checksum_manifest_digest(name) {
+	let digest = "";
+	for (let line in split(read_stdin(), "\n")) {
+		let fields = match(trim(line), /^([a-fA-F0-9]{64})[ \t]+\*?(.+)$/);
+		if (!fields || replace(fields[2], /^\.\//, "") != name)
+			continue;
+		let current = lc(fields[1]);
+		if (digest != "" && digest != current)
+			return;
+		digest = current;
+	}
+	if (digest != "")
+		print(digest, "\n");
+}
+
 function release_asset_name_by_suffix(suffix) {
 	let release = object_or_empty(read_stdin_json());
 	for (let asset in array_or_empty(release.assets)) {
@@ -1343,6 +1358,8 @@ else if (mode == "release-asset-size-by-url")
 	release_asset_size_by_url(ARGV[1]);
 else if (mode == "release-asset-digest-by-url")
 	release_asset_digest_by_url(ARGV[1]);
+else if (mode == "checksum-manifest-digest")
+	checksum_manifest_digest(ARGV[1]);
 else if (mode == "release-asset-name-by-suffix")
 	release_asset_name_by_suffix(ARGV[1]);
 else if (mode == "release-asset-url-by-suffix")

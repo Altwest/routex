@@ -152,11 +152,16 @@ function server_from_options(tag_name, dns_type, dns_server, detour, settings) {
 		if (port != "")
 			result.server_port = int(port, 10);
 	}
-	else if (dns_type == "dot") {
+	else if (dns_type == "tcp") {
+		result.type = "tcp";
+		if (port != "")
+			result.server_port = int(port, 10);
+	}
+	else if (dns_type == "dot" || dns_type == "tls") {
 		result.type = "tls";
 		result.server_port = port != "" ? int(port, 10) : 853;
 	}
-	else if (dns_type == "doh") {
+	else if (dns_type == "doh" || dns_type == "https") {
 		result.type = "https";
 		result.server_port = port != "" ? int(port, 10) : 443;
 		let path = runtime_url.path(dns_server);

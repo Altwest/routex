@@ -44,7 +44,7 @@ function current_action(request,work){
 			if(section.outbound_detour_section)item.connection=section.outbound_detour_section;
 			item.edited=item.edited || g.fingerprint(section)!=section.preset_original_digest;owners[item.owner]=item;
 		}
-		return {success:true,digest,enabled:common.bool_option(filter(current.sections,(s)=>s[".type"]=="settings")[0]||{},"gaming_presets_enabled",true),presets:catalog.presets,devices:map(current.devices,(d)=>({name:d.name||"",interface:d.interface,mac:d.mac,ips:d.ips})),
+		return {success:true,digest,enabled:common.bool_option(filter(current.sections,(s)=>s[".type"]=="settings")[0]||{},"gaming_presets_enabled",g.default_enabled(current.sections)),presets:catalog.presets,devices:map(current.devices,(d)=>({name:d.name||"",interface:d.interface,mac:d.mac,ips:d.ips})),
 			proxies:map(filter(current.sections,(s)=>s[".type"]=="section" && !s.preset_owner && common.bool_option(s,"enabled",true) && index(["connection","proxy","vpn","outbound"],s.action)>=0),(s)=>({id:s[".name"],label:s.label||s[".name"]})),owners:values(owners)};
 	}
 	if(request.expected_digest!=digest)return fail("conflict");

@@ -58,6 +58,8 @@ function tr(s) {
 		"Auto-update enabled": "Автообновление",
 		"Update interval": "Интервал обновления",
 		"Network interface": "Сетевой интерфейс",
+		"Select interface": "Выберите интерфейс",
+		"device": "устройство",
 		"Enable DNS resolver": "Включить DNS-резолвер",
 		"DNS type": "Тип DNS",
 		"DNS server": "DNS-сервер",
@@ -194,6 +196,7 @@ function injectCatalogStyles() {
 		"  .rxcat-filters-wrap{padding:4px 8px 6px 12px;}",
 		"  .rxcat-url{max-width:100%;}",
 		"  #modal_overlay .rxcat-field-row{grid-template-columns:1fr;gap:3px;}",
+		"  #modal_overlay .rxcat-field-row select.cbi-input-select{min-height:38px;font-size:14px;width:100%;}",
 		"  #modal_overlay .rxcat-node-row{flex-direction:column;align-items:stretch;gap:5px;}",
 		"  #modal_overlay .rxcat-node-left{flex:0 0 auto;width:100%;}",
 		"  #modal_overlay .rxcat-node-right{justify-content:flex-end;}",
@@ -232,6 +235,13 @@ function nextCatalogId(prefix) {
 	const existing = new Set();
 	for (const sec of uci.sections(UCI_PACKAGE)) {
 		if (sec && sec[".name"]) existing.add(sec[".name"]);
+	}
+	const st = uci.state || {};
+	for (const bucket of [st.values, st.creates, st.deletes]) {
+		const pkg = bucket && bucket[UCI_PACKAGE];
+		if (pkg && typeof pkg === "object") {
+			for (const sid of Object.keys(pkg)) existing.add(sid);
+		}
 	}
 	for (let i = 1; i < 100000; i++) {
 		const id = `${prefix}${i}`;
@@ -299,6 +309,40 @@ function findFilterUsage(filterId) {
 		}
 	}
 	return used;
+}
+
+function findOwnedSubscriptionFilters(subId) {
+	const sid = `${subId || ""}`.trim();
+	if (!sid) return [];
+	return (uci.sections(UCI_PACKAGE, "subscription_filter") || [])
+		.filter(f => f && f[".name"] && `${f.subscription || ""}`.trim() === sid);
+}
+
+function findSubscriptionDeleteUsages(subId) {
+	const seen = new Set();
+	const usages = [];
+	const pushUnique = (u) => {
+		const key = `${u.sectionId || ""}:${u.filterId || ""}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		usages.push(u);
+	};
+	for (const u of findSubscriptionUsage(subId)) {
+		pushUnique(u);
+	}
+	for (const flt of findOwnedSubscriptionFilters(subId)) {
+		const fid = flt[".name"];
+		const fltLabel = `${flt.label || fid}`.trim();
+		for (const u of findFilterUsage(fid)) {
+			pushUnique({
+				sectionId: u.sectionId,
+				sectionLabel: u.sectionLabel,
+				filterId: fid,
+				filterLabel: fltLabel
+			});
+		}
+	}
+	return usages;
 }
 
 function findTunnelUsage(tunId) {
@@ -734,27 +778,107 @@ function showFilterModal(subId, existingId, subInfo, onSaved) {
 	runPreview();
 }
 
-function showTunnelModal(existingId, deviceNames, onSaved) {
+const CATALOG_BLOCKED_INTERFACES = new Set([
+	"loopback", "lo", "lan", "wan", "wan6", "br-lan", "eth0", "eth1", "phy0-ap0", "phy1-ap0", "pppoe-wan"
+]);
+
+function isCatalogTunnelDeviceAllowed(devName, devObj) {
+	const name = `${devName || ""}`.trim();
+	if (!name || name === "lo" || CATALOG_BLOCKED_INTERFACES.has(name)) return false;
+	if (devObj && typeof devObj.getType === "function") {
+		const t = `${devObj.getType() || ""}`.toLowerCase();
+		if (t === "alias" || t === "wifi" || t === "wireless" || t.indexOf("wlan") >= 0) return false;
+	}
+	return true;
+}
+
+function formatCatalogInterfaceLabel(ifaceName, devName) {
+	const iName = `${ifaceName || ""}`.trim();
+	const dName = `${devName || ""}`.trim();
+	if (iName && dName && iName !== dName) return `${iName} (${tr("device")}: ${dName})`;
+	return dName || iName;
+}
+
+function loadCatalogInterfaceChoices() {
+	return Promise.all([
+		L.resolveDefault(network.getNetworks(), []),
+		L.resolveDefault(network.getDevices(), [])
+	]).then(([nets, devs]) => {
+		const devByName = new Map();
+		for (const d of (devs || [])) {
+			const dn = d && typeof d.getName === "function" ? `${d.getName() || ""}`.trim() : "";
+			if (dn) devByName.set(dn, d);
+		}
+		const choices = [];
+		const seenDevices = new Set();
+		for (const net of (nets || [])) {
+			const ifaceName = net && typeof net.getName === "function" ? `${net.getName() || ""}`.trim() : "";
+			if (!ifaceName || CATALOG_BLOCKED_INTERFACES.has(ifaceName)) continue;
+			const l3 = (typeof net.getL3Device === "function" && net.getL3Device())
+				|| (typeof net.getDevice === "function" && net.getDevice())
+				|| null;
+			let devName = l3 && typeof l3.getName === "function" ? `${l3.getName() || ""}`.trim() : "";
+			if (!devName) {
+				const optDev = uci.get("network", ifaceName, "device") || uci.get("network", ifaceName, "ifname");
+				if (optDev && !Array.isArray(optDev)) devName = `${optDev}`.trim();
+			}
+			if (!devName) devName = ifaceName;
+			const devObj = l3 || devByName.get(devName) || null;
+			if (!isCatalogTunnelDeviceAllowed(devName, devObj) || seenDevices.has(devName)) continue;
+			seenDevices.add(devName);
+			choices.push({ device: devName, ifaceName, label: formatCatalogInterfaceLabel(ifaceName, devName) });
+		}
+		for (const d of (devs || [])) {
+			const devName = d && typeof d.getName === "function" ? `${d.getName() || ""}`.trim() : "";
+			if (!isCatalogTunnelDeviceAllowed(devName, d) || seenDevices.has(devName)) continue;
+			seenDevices.add(devName);
+			choices.push({ device: devName, ifaceName: "", label: devName });
+		}
+		choices.sort((a, b) => a.label.localeCompare(b.label));
+		return choices;
+	}).catch(() => []);
+}
+
+function showTunnelModal(existingId, ifaceChoices, onSaved) {
 	injectCatalogStyles();
 	const existing = existingId ? (uci.get(UCI_PACKAGE, existingId) || {}) : {};
+	const currentDev = `${existing.name || ""}`.trim();
+	const normalizeChoices = (raw) => (Array.isArray(raw) ? raw : []).map(item => {
+		if (typeof item === "string") return { device: item, ifaceName: "", label: item };
+		return item && item.device ? item : null;
+	}).filter(Boolean);
+	const populateIfaceSelect = (sel, choicesList, selectedVal) => {
+		sel.innerHTML = "";
+		sel.appendChild(E("option", { value: "", selected: !selectedVal ? "" : null }, tr("Select interface")));
+		let matched = !selectedVal;
+		for (const c of choicesList) {
+			const isSel = c.device === selectedVal;
+			if (isSel) matched = true;
+			sel.appendChild(E("option", { value: c.device, selected: isSel ? "" : null, "data-rx-iface-device": c.device }, c.label));
+		}
+		if (!matched && selectedVal) {
+			sel.appendChild(E("option", { value: selectedVal, selected: "" }, selectedVal));
+		}
+	};
 	const labelIn = E("input", { type: "text", class: "cbi-input-text", style: "width:100%;", value: existing.label || "", "data-rx-field": "tunnel_label" });
-	const ifaceIn = E("input", { type: "text", class: "cbi-input-text", style: "width:100%;", value: existing.name || "", placeholder: "wg0", list: "rx-catalog-iface-list", "data-rx-field": "tunnel_name" });
-	const datalist = E("datalist", { id: "rx-catalog-iface-list" }, (deviceNames || []).map(n => E("option", { value: n })));
+	const ifaceSel = E("select", { class: "cbi-input-select", style: "width:100%;", "data-rx-field": "tunnel_name" });
+	populateIfaceSelect(ifaceSel, normalizeChoices(ifaceChoices), currentDev);
 	const dnsEnCb = E("input", { type: "checkbox", checked: `${existing.domain_resolver_enabled || "0"}` === "1" ? "" : null, "data-rx-field": "domain_resolver_enabled" });
+	const curDnsType = `${existing.domain_resolver_dns_type || "udp"}`.trim().toLowerCase();
+	const normDnsType = curDnsType === "dot" ? "tls" : (curDnsType === "doh" ? "https" : curDnsType);
 	const dnsTypeSel = E("select", { class: "cbi-input-select", style: "width:100%;", "data-rx-field": "domain_resolver_dns_type" }, [
-		E("option", { value: "udp", selected: (existing.domain_resolver_dns_type || "udp") === "udp" ? "" : null }, "udp"),
-		E("option", { value: "tcp", selected: existing.domain_resolver_dns_type === "tcp" ? "" : null }, "tcp"),
-		E("option", { value: "tls", selected: existing.domain_resolver_dns_type === "tls" ? "" : null }, "tls"),
-		E("option", { value: "https", selected: existing.domain_resolver_dns_type === "https" ? "" : null }, "https")
+		E("option", { value: "udp", selected: normDnsType === "udp" ? "" : null }, "udp"),
+		E("option", { value: "tcp", selected: normDnsType === "tcp" ? "" : null }, "tcp"),
+		E("option", { value: "tls", selected: normDnsType === "tls" ? "" : null }, "tls"),
+		E("option", { value: "https", selected: normDnsType === "https" ? "" : null }, "https")
 	]);
 	const dnsSrvIn = E("input", { type: "text", class: "cbi-input-text", style: "width:100%;", value: existing.domain_resolver_dns_server || "8.8.8.8", "data-rx-field": "domain_resolver_dns_server" });
 	const errBox = E("div", { class: "rxcat-banner rxcat-banner-err", style: "display:none;" });
 
 	ui.showModal(tr("Tunnel settings"), [
 		errBox,
-		datalist,
 		fieldRow(tr("Display name"), labelIn),
-		fieldRow(tr("Network interface"), ifaceIn),
+		fieldRow(tr("Network interface"), ifaceSel),
 		fieldRow(tr("Enable DNS resolver"), dnsEnCb),
 		fieldRow(tr("DNS type"), dnsTypeSel),
 		fieldRow(tr("DNS server"), dnsSrvIn),
@@ -765,7 +889,7 @@ function showTunnelModal(existingId, deviceNames, onSaved) {
 				class: "btn cbi-button-positive",
 				"data-rx-modal-save": "tunnel",
 				click: () => {
-					const iface = ifaceIn.value.trim();
+					const iface = ifaceSel.value.trim();
 					if (!iface) {
 						errBox.textContent = "Network interface is required";
 						errBox.style.display = "block";
@@ -785,6 +909,11 @@ function showTunnelModal(existingId, deviceNames, onSaved) {
 			}, tr("Save"))
 		])
 	]);
+	loadCatalogInterfaceChoices().then(fresh => {
+		if (ifaceSel.isConnected && fresh && fresh.length) {
+			populateIfaceSelect(ifaceSel, fresh, ifaceSel.value || currentDev);
+		}
+	}).catch(() => {});
 }
 
 function summarizeFilterRules(flt) {
@@ -1359,9 +1488,17 @@ function createCatalogContent(section) {
 										showBlockedDeleteModal(`${flt.label || fid} (${fid})`, fu);
 										return;
 									}
+									delete localFilterPreviews[`${subId}:${fid}`];
+									if (inspectData[subId] && inspectData[subId].filters) {
+										delete inspectData[subId].filters[fid];
+									}
+									if (activeModal && activeModal.subId === subId && activeModal.filterId === fid) {
+										activeModal = null;
+										ui.hideModal();
+									}
 									uci.remove(UCI_PACKAGE, fid);
 									notifyCatalogChanged();
-									renderAll();
+									if (typeof window === "undefined") renderAll();
 								}
 							}, tr("Delete"))
 						])
@@ -1423,14 +1560,35 @@ function createCatalogContent(section) {
 								class: "btn cbi-button-remove rxcat-btn-sm",
 								"data-rx-sub-delete": subId,
 								click: () => {
-									const u = findSubscriptionUsage(subId);
+									const u = findSubscriptionDeleteUsages(subId);
 									if (u.length > 0) {
 										showBlockedDeleteModal(`${displayTitle} (${subId})`, u);
 										return;
 									}
+									const ownedFilters = findOwnedSubscriptionFilters(subId);
+									for (const flt of ownedFilters) {
+										const fid = flt[".name"];
+										if (fid) {
+											uci.remove(UCI_PACKAGE, fid);
+											delete localFilterPreviews[`${subId}:${fid}`];
+										}
+									}
+									for (const key of Object.keys(localFilterPreviews)) {
+										if (key.startsWith(`${subId}:`)) delete localFilterPreviews[key];
+									}
+									stopProbePoll(subId);
+									delete inspectData[subId];
+									delete subErrors[subId];
+									delete probeJobs[subId];
+									delete probeBanners[subId];
+									delete updatingSubs[subId];
+									if (activeModal && activeModal.subId === subId) {
+										activeModal = null;
+										ui.hideModal();
+									}
 									uci.remove(UCI_PACKAGE, subId);
 									notifyCatalogChanged();
-									renderAll();
+									if (typeof window === "undefined") renderAll();
 								}
 							}, tr("Delete"))
 						])
@@ -1444,7 +1602,7 @@ function createCatalogContent(section) {
 				E("div", { class: "rxcat-block-head" }, [
 					E("div", { class: "rxcat-block-title" }, [
 						E("span", {}, tr("Subscriptions")),
-						softPill(String(subs.length), "#3b82f6")
+						softPill(String(subs.length), "#3b82f6", { "data-rx-subs-count": String(subs.length) })
 					]),
 					E("div", { class: "rxcat-block-actions" }, [
 						E("button", {
@@ -1515,7 +1673,7 @@ function createCatalogContent(section) {
 									}
 									uci.remove(UCI_PACKAGE, tunId);
 									notifyCatalogChanged();
-									renderAll();
+									if (typeof window === "undefined") renderAll();
 								}
 							}, tr("Delete"))
 						])
@@ -1527,7 +1685,7 @@ function createCatalogContent(section) {
 				E("div", { class: "rxcat-block-head" }, [
 					E("div", { class: "rxcat-block-title" }, [
 						E("span", {}, tr("Tunnels")),
-						softPill(String(tunnels.length), "#0ea5e9")
+						softPill(String(tunnels.length), "#0ea5e9", { "data-rx-tuns-count": String(tunnels.length) })
 					]),
 					E("div", { class: "rxcat-block-actions" }, [
 						E("button", {
@@ -1685,12 +1843,22 @@ function createCatalogContent(section) {
 			}
 		};
 
-		L.resolveDefault(network.getDevices(), []).then(devs => {
-			deviceNames = (devs || []).map(d => d.getName ? d.getName() : "").filter(Boolean);
+		loadCatalogInterfaceChoices().then(choices => {
+			deviceNames = choices || [];
 		}).catch(() => {});
 
 		if (typeof window !== "undefined") {
-			window.addEventListener("routex:catalog-changed", () => repaintAll());
+			if (typeof window.__rxCatalogChangedHandler === "function") {
+				window.removeEventListener("routex:catalog-changed", window.__rxCatalogChangedHandler);
+			}
+			window.__rxCatalogChangedHandler = () => {
+				if (!root.isConnected) {
+					window.removeEventListener("routex:catalog-changed", window.__rxCatalogChangedHandler);
+					return;
+				}
+				repaintAll();
+			};
+			window.addEventListener("routex:catalog-changed", window.__rxCatalogChangedHandler);
 		}
 
 		renderAll();

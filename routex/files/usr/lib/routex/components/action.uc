@@ -1599,6 +1599,16 @@ function restore_sing_box_service_from_marker(marker) {
 	return true;
 }
 
+function core_release_asset_digest(release_json, asset_url) {
+	let digest = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
+	if (digest != "")
+		return digest;
+	if (!match(asset_url, /^https:\/\/github\.com\/(Dushnilin\/tachyon-core|shtorm-7\/sing-box-extended)\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/))
+		return "";
+	let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
+	return trim(helper_output_input(http_get(manifest_url), "checksum-manifest-digest", [ path_basename(asset_url) ]));
+}
+
 function resolve_sing_box_extended_arch_suffix() {
 	let host_arch = trim(command_output_from_args([ "uname", "-m" ]));
 	let distrib_arch = read_openwrt_release_value("DISTRIB_ARCH");
@@ -1640,11 +1650,7 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		"release-asset-size-by-url",
 		[ asset_url ]
 	)) || "0");
-	let asset_sha256 = trim(helper_output_input(
-		release_json,
-		"release-asset-digest-by-url",
-		[ asset_url ]
-	));
+	let asset_sha256 = core_release_asset_digest(release_json, asset_url);
 
 	return {
 		tag,
@@ -3849,7 +3855,11 @@ function prepare_selected_core(action) {
 			let file=downloads+"/"+release.asset_name;
 			return sources.download(release.asset_url,file,release.asset_size,120)?file:null;
 		},
-		stage:(archive,release)=>candidate.stage(archive,release,staged),
+		stage:function(archive, release) {
+			if (!release.repository_package && !release.sha256)
+				release.sha256 = core_release_asset_digest("", release.asset_url);
+			return candidate.stage(archive, release, staged);
+		},
 		check:function(core) {
 			let read=profile.read_document(CONFIG_FILE,configuration,"Core preflight");
 			if (!read.success) return false;
@@ -3920,7 +3930,7 @@ function resolve_tachyon_core_release() {
 				if (asset_url != "") {
 					let asset_name = path_basename(asset_url);
 					let asset_size = int(trim(helper_output_input(release_json, "release-asset-size-by-url", [ asset_url ])) || "0", 10) || 0;
-					let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
+					let asset_sha256 = core_release_asset_digest(release_json, asset_url);
 					let release_url = trim(helper_output_input(release_json, "json-file-field", [ "-", "html_url", "" ]));
 					if (release_url == "")
 						release_url = "https://github.com/Dushnilin/tachyon-core/releases/tag/" + tag;
@@ -3952,7 +3962,7 @@ function resolve_tachyon_core_release() {
 		asset_name,
 		asset_url,
 		asset_size: 8388608,
-		asset_sha256: ""
+		asset_sha256: core_release_asset_digest(fetch_github_release_tag_json("Dushnilin", "tachyon-core", fallback_tag), asset_url)
 	};
 }
 

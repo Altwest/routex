@@ -509,26 +509,93 @@ var ServiceCheckApp = {
 		});
 	},
 
+	isScreenVisible: function() {
+		if (!this.root || !this.root.isConnected || document.hidden) return false;
+		if (this.root.closest && this.root.closest('[data-tab-active="false"]')) return false;
+		return this.root.offsetParent !== null;
+	},
+
+	stopPollJob: function(kind) {
+		this._pollTimers = this._pollTimers || {};
+		var kinds = kind ? [kind] : ['check', 'dns'];
+		for (var i = 0; i < kinds.length; i++) {
+			var k = kinds[i];
+			if (this._pollTimers[k]) {
+				clearTimeout(this._pollTimers[k]);
+				this._pollTimers[k] = null;
+			}
+		}
+		if (this.root) {
+			var active = !!(this._pollTimers.check || this._pollTimers.dns);
+			this.root.setAttribute('data-rx-screen-polling', active ? '1' : '0');
+		}
+	},
+
+	ensureLifecycleBound: function() {
+		if (this._lifecycleBound || typeof window === 'undefined') return;
+		this._lifecycleBound = true;
+		var self = this;
+		if (typeof window.__rxSvcCheckLifecycle === 'function') {
+			window.removeEventListener('routex:screen-changed', window.__rxSvcCheckLifecycle);
+			document.removeEventListener('visibilitychange', window.__rxSvcCheckLifecycle);
+		}
+		window.__rxSvcCheckLifecycle = function() {
+			if (!self.isScreenVisible()) {
+				self.stopPollJob();
+				return;
+			}
+			var cs = self.state.checkState;
+			if (self.state.checkJobId && cs && (cs.status === 'running' || cs.status === 'queued')) {
+				self.pollJob('check');
+			}
+			var ds = self.state.dnsState;
+			if (self.state.dnsJobId && ds && (ds.status === 'running' || ds.status === 'queued')) {
+				self.pollJob('dns');
+			}
+		};
+		window.addEventListener('routex:screen-changed', window.__rxSvcCheckLifecycle);
+		document.addEventListener('visibilitychange', window.__rxSvcCheckLifecycle);
+	},
+
 	pollJob: function(kind) {
 		var self = this;
+		self.ensureLifecycleBound();
+		self._pollTimers = self._pollTimers || {};
 		var jobId = kind === 'dns' ? this.state.dnsJobId : this.state.checkJobId;
-		if (!jobId) return;
-		setTimeout(function() {
+		if (!jobId) {
+			self.stopPollJob(kind);
+			return;
+		}
+		if (self._pollTimers[kind]) {
+			clearTimeout(self._pollTimers[kind]);
+			self._pollTimers[kind] = null;
+		}
+		if (!self.isScreenVisible()) {
+			self.stopPollJob(kind);
+			return;
+		}
+		if (self.root) self.root.setAttribute('data-rx-screen-polling', '1');
+		self._pollTimers[kind] = setTimeout(function() {
+			self._pollTimers[kind] = null;
+			if (!self.isScreenVisible()) { self.stopPollJob(kind); return; }
 			callRead({ action: 'job_status', job_id: jobId }).then(function(r) {
-				if (!r.success || !r.state) return;
+				if (!r.success || !r.state) { self.stopPollJob(kind); return; }
 				if (kind === 'dns') self.state.dnsState = r.state;
 				else self.state.checkState = r.state;
 				self.redraw();
 				if (r.state.status === 'running' || r.state.status === 'queued') {
 					self.pollJob(kind);
-				} else if (kind === 'check') {
-					callRead({ action: 'history_list' }).then(function(h) {
-						if (h.success) {
-							self.state.history = h.history || [];
-							self.state.historyDiff = h.diff || null;
-							self.redraw();
-						}
-					});
+				} else {
+					self.stopPollJob(kind);
+					if (kind === 'check') {
+						callRead({ action: 'history_list' }).then(function(h) {
+							if (h.success) {
+								self.state.history = h.history || [];
+								self.state.historyDiff = h.diff || null;
+								self.redraw();
+							}
+						});
+					}
 				}
 			});
 		}, 1500);

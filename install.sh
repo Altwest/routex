@@ -1687,6 +1687,19 @@ run_service_cmd_safe() {
 	return "$rc"
 }
 
+tachyon_release_manifest_digest() {
+	local lib="$1" url="$2" sums
+	case "$url" in
+		"https://github.com/$TACHYON_CORE_REPO/releases/download/"*) ;;
+		*) return 1 ;;
+	esac
+	sums=$(mktemp "$WORK/tachyon-sha256.XXXXXX") || return 1
+	if download_retry "${url%/*}/SHA256SUMS" "$sums"; then
+		ucode -L "$lib" "$lib/components/updater.uc" checksum-manifest-digest "${url##*/}" <"$sums" 2>/dev/null || true
+	fi
+	rm -f "$sums"
+}
+
 stage_preflight_tachyon_core() {
 	local migrator_lib="$1"
 	local updater="$migrator_lib/components/updater.uc"
@@ -1726,6 +1739,9 @@ stage_preflight_tachyon_core() {
 	fi
 	if [ -n "$tc_expected" ] && ! printf '%s\n' "$tc_expected" | grep -Eq '^[0-9a-f]{64}$'; then
 		tc_expected=""
+	fi
+	if [ -z "$tc_expected" ]; then
+		tc_expected=$(tachyon_release_manifest_digest "$migrator_lib" "$url" || true)
 	fi
 	if [ -n "$tc_expected" ]; then
 		tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)
@@ -4320,6 +4336,9 @@ install_tachyon_core_binary() {
 		fi
 		if [ -n "$tc_expected" ] && ! printf '%s\n' "$tc_expected" | grep -Eq '^[0-9a-f]{64}$'; then
 			tc_expected=""
+		fi
+		if [ -z "$tc_expected" ]; then
+			tc_expected=$(tachyon_release_manifest_digest "$ROUTEX_ROOT/usr/lib/routex" "$url" || true)
 		fi
 		if [ -n "$tc_expected" ]; then
 			tc_actual=$(compute_sha256 "$file" 2>/dev/null | tr 'A-F' 'a-f' || true)

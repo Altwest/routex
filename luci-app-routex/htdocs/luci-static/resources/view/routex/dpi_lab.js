@@ -136,7 +136,10 @@ function createDpiLabContent(section) {
 		};
 
 		function isPageVisible() {
-			return !state.pageLeft && !document.hidden && (!document.visibilityState || document.visibilityState === 'visible');
+			if (state.pageLeft || document.hidden || (document.visibilityState && document.visibilityState !== 'visible')) return false;
+			if (!root || !root.isConnected) return false;
+			if (root.closest && root.closest('[data-tab-active="false"]')) return false;
+			return root.offsetParent !== null;
 		}
 
 		function stopPolling() {
@@ -145,19 +148,21 @@ function createDpiLabContent(section) {
 				window.clearInterval(state.pollTimer);
 				state.pollTimer = null;
 			}
+			root.setAttribute('data-rx-screen-polling', '0');
 		}
 
 		function startPolling() {
 			stopPolling();
-			if (!root.isConnected || !isPageVisible()) return;
+			if (!isPageVisible()) return;
 			var gen = state.pollGen;
+			root.setAttribute('data-rx-screen-polling', '1');
 			state.pollTimer = window.setInterval(function() {
-				if (!root.isConnected || !isPageVisible() || gen !== state.pollGen) {
+				if (!isPageVisible() || gen !== state.pollGen) {
 					stopPolling();
 					return;
 				}
 				callRead({ action: 'overview' }).then(function(res) {
-					if (!root.isConnected || !isPageVisible() || gen !== state.pollGen) return;
+					if (!isPageVisible() || gen !== state.pollGen) return;
 					if (res && res.success) {
 						state.overview = res;
 						renderAll();
@@ -169,9 +174,13 @@ function createDpiLabContent(section) {
 		}
 
 		var onVisibilityChange = function() {
+			if (!root.isConnected) {
+				stopPolling();
+				return;
+			}
 			if (!isPageVisible()) {
 				stopPolling();
-			} else if (root.isConnected && state.overview && state.overview.active_job &&
+			} else if (state.overview && state.overview.active_job &&
 				(state.overview.active_job.status === 'running' || state.overview.active_job.status === 'queued')) {
 				startPolling();
 			}
@@ -180,9 +189,21 @@ function createDpiLabContent(section) {
 			state.pageLeft = true;
 			stopPolling();
 		};
+		if (typeof window.__rxDpiLabVisHandler === 'function') {
+			document.removeEventListener('visibilitychange', window.__rxDpiLabVisHandler);
+			window.removeEventListener('routex:screen-changed', window.__rxDpiLabVisHandler);
+		}
+		if (typeof window.__rxDpiLabLeaveHandler === 'function') {
+			window.removeEventListener('pagehide', window.__rxDpiLabLeaveHandler);
+			window.removeEventListener('beforeunload', window.__rxDpiLabLeaveHandler);
+		}
+		window.__rxDpiLabVisHandler = onVisibilityChange;
+		window.__rxDpiLabLeaveHandler = onPageLeave;
 		document.addEventListener('visibilitychange', onVisibilityChange);
+		window.addEventListener('routex:screen-changed', onVisibilityChange);
 		window.addEventListener('pagehide', onPageLeave);
 		window.addEventListener('beforeunload', onPageLeave);
+		root.setAttribute('data-rx-screen-polling', '0');
 
 		function loadData() {
 			return Promise.all([

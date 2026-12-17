@@ -290,18 +290,30 @@ function createAdblockContent(section) {
 			return b1 !== b2;
 		}
 
+		function isScreenVisible() {
+			if (!root || !root.isConnected) return false;
+			if (document.hidden || (document.visibilityState && document.visibilityState !== 'visible')) return false;
+			if (root.closest && root.closest('[data-tab-active="false"]')) return false;
+			return root.offsetParent !== null;
+		}
+
+		function updatePollingAttr() {
+			root.setAttribute('data-rx-screen-polling', (state.statsTimer || state.pollTimer) ? '1' : '0');
+		}
+
 		function stopStatsTimer() {
 			if (state.statsTimer) {
 				window.clearInterval(state.statsTimer);
 				state.statsTimer = null;
 			}
+			updatePollingAttr();
 		}
 
 		function syncStatsTimer() {
 			stopStatsTimer();
-			if (state.autoRefreshStats && state.tab === 'stats' && root.isConnected) {
+			if (state.autoRefreshStats && state.tab === 'stats' && isScreenVisible()) {
 				state.statsTimer = window.setInterval(function() {
-					if (!root.isConnected || state.tab !== 'stats' || !state.autoRefreshStats) {
+					if (!isScreenVisible() || state.tab !== 'stats' || !state.autoRefreshStats) {
 						stopStatsTimer();
 						return;
 					}
@@ -311,6 +323,7 @@ function createAdblockContent(section) {
 					loadStats();
 				}, 5000);
 			}
+			updatePollingAttr();
 		}
 
 		function syncDraftFromStatus(st) {
@@ -341,6 +354,7 @@ function createAdblockContent(section) {
 				state.pollTimer = null;
 			}
 			state.pollInFlight = false;
+			updatePollingAttr();
 		}
 
 		function scheduleNextPoll() {
@@ -348,14 +362,18 @@ function createAdblockContent(section) {
 				window.clearTimeout(state.pollTimer);
 				state.pollTimer = null;
 			}
+			if (!isScreenVisible()) {
+				updatePollingAttr();
+				return;
+			}
 			state.pollTimer = window.setTimeout(function() {
 				state.pollTimer = null;
-				if (!root.isConnected) { stopPoll(); return; }
+				if (!isScreenVisible()) { stopPoll(); return; }
 				if (state.pollInFlight) { scheduleNextPoll(); return; }
 				state.pollInFlight = true;
 				callRead({ action: 'job_status' }).then(function(res) {
 					state.pollInFlight = false;
-					if (!root.isConnected) return;
+					if (!isScreenVisible()) { updatePollingAttr(); return; }
 					if (!res || !res.success) { scheduleNextPoll(); return; }
 					if (state.status) {
 						state.status.job = res.job;
@@ -568,11 +586,13 @@ function createAdblockContent(section) {
 					paused ? E('button', {
 						type: 'button',
 						'class': 'rxab-btn rxab-btn-primary',
+						'data-rx-adblock-apply': 'top',
 						disabled: btnDisabled,
 						click: runResume
 					}, [ '▶ ' + _('Resume Now') ]) : E('button', {
 						type: 'button',
 						'class': 'rxab-btn rxab-btn-primary',
+						'data-rx-adblock-apply': 'top',
 						disabled: btnDisabled,
 						click: function() { runApply('apply'); }
 					}, [ st.settings.enabled ? _('Apply Settings') : _('Enable & Apply') ]),
@@ -794,6 +814,32 @@ function createAdblockContent(section) {
 				])
 			]) : '';
 
+			var bottomActions = E('div', {
+				'class': 'rxab-card rxab-footer-actions',
+				style: 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;'
+			}, [
+				E('span', { style: 'font-size:12px;opacity:.75;' }, [
+					(!running && hasDraftChanges())
+						? ('● ' + _('Unsaved changes — click Apply Settings to activate'))
+						: (running ? _('Operation in progress…') : '')
+				]),
+				E('div', { 'class': 'rxab-actions' }, [
+					paused ? E('button', {
+						type: 'button',
+						'class': 'rxab-btn rxab-btn-primary',
+						'data-rx-adblock-apply': 'bottom',
+						disabled: btnDisabled,
+						click: runResume
+					}, [ '▶ ' + _('Resume Now') ]) : E('button', {
+						type: 'button',
+						'class': 'rxab-btn rxab-btn-primary',
+						'data-rx-adblock-apply': 'bottom',
+						disabled: btnDisabled,
+						click: function() { runApply('apply'); }
+					}, [ st.settings.enabled ? _('Apply Settings') : _('Enable & Apply') ])
+				])
+			]);
+
 			return E('div', { style: 'display:flex;flex-direction:column;gap:14px;' }, [
 				header,
 				pauseBanner,
@@ -810,7 +856,8 @@ function createAdblockContent(section) {
 				]),
 				extraBox,
 				tachyonBox,
-				sourcesDetails
+				sourcesDetails,
+				bottomActions
 			]);
 		}
 
@@ -1405,7 +1452,44 @@ function createAdblockContent(section) {
 			else if (state.tab === 'stats') root.appendChild(renderStats());
 		}
 
+		function syncScreenLifecycle() {
+			if (!isScreenVisible()) {
+				stopStatsTimer();
+				stopPoll();
+				return;
+			}
+			syncStatsTimer();
+			var j = state.status && state.status.job;
+			if (j && (j.status === 'running' || j.status === 'queued') && !state.pollTimer) {
+				scheduleNextPoll();
+			}
+			updatePollingAttr();
+		}
+
+		if (typeof window !== 'undefined') {
+			if (typeof window.__rxAdblockLifecycleHandler === 'function') {
+				window.removeEventListener('routex:screen-changed', window.__rxAdblockLifecycleHandler);
+				document.removeEventListener('visibilitychange', window.__rxAdblockLifecycleHandler);
+				window.removeEventListener('pagehide', window.__rxAdblockLifecycleHandler);
+			}
+			window.__rxAdblockLifecycleHandler = function() {
+				if (!root.isConnected) {
+					stopStatsTimer();
+					stopPoll();
+					window.removeEventListener('routex:screen-changed', window.__rxAdblockLifecycleHandler);
+					document.removeEventListener('visibilitychange', window.__rxAdblockLifecycleHandler);
+					window.removeEventListener('pagehide', window.__rxAdblockLifecycleHandler);
+					return;
+				}
+				syncScreenLifecycle();
+			};
+			window.addEventListener('routex:screen-changed', window.__rxAdblockLifecycleHandler);
+			document.addEventListener('visibilitychange', window.__rxAdblockLifecycleHandler);
+			window.addEventListener('pagehide', window.__rxAdblockLifecycleHandler);
+		}
+
 		loadStatus(false);
+		updatePollingAttr();
 		return root;
 	};
 }

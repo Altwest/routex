@@ -1445,11 +1445,40 @@ function latency_clash_method(latency_type) {
 	return { method: "get_proxy_latency", timeout: "10000" };
 }
 
+function classify_latency_error_code(detail) {
+	let lower = lc(as_string(detail));
+	if (index(lower, "no such device") >= 0 || index(lower, "no such network interface") >= 0 || index(lower, "not found") >= 0)
+		return "interface_missing";
+	if (index(lower, "deadline exceeded") >= 0 || index(lower, "timeout") >= 0 || index(lower, "timed out") >= 0)
+		return "timeout";
+	if (index(lower, "network is down") >= 0 || index(lower, "interface is down") >= 0 || index(lower, "network is unreachable") >= 0)
+		return "interface_down";
+	return "error";
+}
+
 function latency_worker(path, latency_type, tag, timeout) {
 	let method = latency_clash_method(latency_type).method;
 	let args = [ BIN_PATH, "clash_api", method, tag, timeout ];
 	if (as_string(latency_type) == "proxy_list")
 		push(args, path);
+	if (as_string(latency_type) == "proxy") {
+		let proc = fs.popen(command_from_args(args) + " 2>&1", "r");
+		let raw = proc ? as_string(proc.read("all")) : "";
+		let status = proc ? proc.close() : 1;
+		let parsed = null;
+		try { parsed = json(trim(raw)); } catch (e) { parsed = null; }
+		let delay_ms = (type(parsed) == "object" && (type(parsed.delay) == "int" || type(parsed.delay) == "double") && parsed.delay > 0)
+			? int(parsed.delay) : 0;
+		let detail = (type(parsed) == "object" && as_string(parsed.message || parsed.error) != "")
+			? as_string(parsed.message || parsed.error) : trim(raw);
+		let ok = (status == 0 && delay_ms > 0);
+		let state = finished_action_state_value(path, ok, ok ? "Latency test completed" : "Latency test failed", status, now_seconds());
+		state.delay_ms = delay_ms;
+		state.error_code = ok ? "" : classify_latency_error_code(detail);
+		state.detail = ok ? "" : detail;
+		write_state_file(path, state);
+		return;
+	}
 	let status = command_status(command_from_args(args) + " >/dev/null 2>&1");
 	if (status == 0)
 		write_finished_action_state(path, true, "Latency test completed", status);

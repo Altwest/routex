@@ -1,6 +1,9 @@
 const RX_DASHBOARD_FILTERS = new Map();
 const RX_SECTION_IP_STATE = new Map();
 const RX_SINGLE_NODE_TESTING = new Set();
+const RX_DASHBOARD_IFACE_STATE = new Map();
+const RX_SINGLE_NODE_RESULTS = new Map();
+let RX_DASHBOARD_IFACE_LOADED = false;
 
 const RX_COUNTRY_NAMES_RU = {
 	DE: "Германия", NL: "Нидерланды", FI: "Финляндия", US: "США", GB: "Великобритания",
@@ -361,6 +364,174 @@ function rxFormatExternalIpError(errCode, errMsg) {
 	return errMsg || (isRu ? "Не удалось выполнить запрос через выбранный выход" : "Failed to check external IP through selected exit");
 }
 
+async function rxRefreshDashboardInterfaceStates(netMod) {
+	if (!netMod || typeof netMod.getDevices !== "function") {
+		return;
+	}
+	try {
+		const devs = await L.resolveDefault(netMod.getDevices(), []);
+		RX_DASHBOARD_IFACE_STATE.clear();
+		for (const dev of devs || []) {
+			const name = dev && typeof dev.getName === "function" ? `${dev.getName() || ""}`.trim() : "";
+			if (!name) continue;
+			const rawUp = typeof dev._devstate === "function" ? dev._devstate("up") : null;
+			const up = typeof rawUp === "boolean" ? rawUp : (typeof dev.isUp === "function" ? !!dev.isUp() : false);
+			RX_DASHBOARD_IFACE_STATE.set(name, { present: true, up, state: up ? "up" : "down" });
+		}
+		RX_DASHBOARD_IFACE_LOADED = true;
+	} catch {
+		// ignore transient RPC errors
+	}
+}
+
+function rxGetTunnelInterfaceState(interfaceName) {
+	const name = `${interfaceName || ""}`.trim();
+	if (!name || !RX_DASHBOARD_IFACE_LOADED) {
+		return "";
+	}
+	const info = RX_DASHBOARD_IFACE_STATE.get(name);
+	if (!info || !info.present) {
+		return "missing";
+	}
+	return info.up ? "up" : "down";
+}
+
+function rxRenderTunnelInterfaceBadge(item) {
+	const name = `${item?.interfaceName || ""}`.trim();
+	if (!name) {
+		return void 0;
+	}
+	const st = rxGetTunnelInterfaceState(name);
+	const isRu = rxIsRuLocale();
+	let label = isRu ? "Интерфейс" : "Interface";
+	let stateCls = "unknown";
+	if (st === "up") {
+		label = isRu ? "Интерфейс: поднят" : "Interface: up";
+		stateCls = "up";
+	} else if (st === "down") {
+		label = isRu ? "Интерфейс: отключён" : "Interface: down";
+		stateCls = "down";
+	} else if (st === "missing") {
+		label = isRu ? "Интерфейс: отсутствует" : "Interface: missing";
+		stateCls = "missing";
+	}
+	return E("span", {
+		class: `fkp_dashboard-page__tunnel-iface-state fkp_dashboard-page__tunnel-iface-state--${stateCls}`,
+		"data-rx-tunnel-iface": name,
+		"data-rx-tunnel-iface-state": stateCls,
+		title: `${name} — ${label}`
+	}, [
+		E("span", { class: "fkp_dashboard-page__tunnel-iface-state__dot" }),
+		label
+	]);
+}
+
+function rxRecordSingleNodeResult(sectionName, code, item, jobData, errMessage) {
+	const key = `${sectionName}:${code}`;
+	const ifaceState = item?.interfaceName ? rxGetTunnelInterfaceState(item.interfaceName) : "";
+	if (jobData && jobData.success === true && Number(jobData.delay_ms) > 0) {
+		RX_SINGLE_NODE_RESULTS.set(key, {
+			status: "ok",
+			delayMs: Number(jobData.delay_ms),
+			errorCode: "",
+			errorMessage: ""
+		});
+		return;
+	}
+	const rawCode = `${jobData?.error_code || ""}`.trim().toLowerCase();
+	const rawDetail = `${jobData?.detail || jobData?.message || errMessage || ""}`.trim();
+	let status = "error";
+	if (ifaceState === "missing" || rawCode === "interface_missing") {
+		status = "missing";
+		if (item?.interfaceName) RX_DASHBOARD_IFACE_STATE.set(item.interfaceName, { present: false, up: false, state: "missing" });
+	} else if (rawCode === "timeout" || /timeout|deadline exceeded/i.test(rawDetail)) {
+		status = "timeout";
+	} else if (rawCode === "interface_down") {
+		status = "error";
+		if (item?.interfaceName) RX_DASHBOARD_IFACE_STATE.set(item.interfaceName, { present: true, up: false, state: "down" });
+	}
+	RX_SINGLE_NODE_RESULTS.set(key, {
+		status,
+		delayMs: 0,
+		errorCode: rawCode || status,
+		errorMessage: rawDetail
+	});
+}
+
+function rxFormatSingleNodeTestResult(sectionName, item, defaultFormatFn) {
+	const key = `${sectionName}:${item?.code || ""}`;
+	const rec = RX_SINGLE_NODE_RESULTS.get(key);
+	const isRu = rxIsRuLocale();
+	const ifaceState = item?.interfaceName ? rxGetTunnelInterfaceState(item.interfaceName) : "";
+	if (rec) {
+		if (rec.status === "ok" && rec.delayMs > 0) {
+			const cls = rec.delayMs < 800
+				? "fkp_dashboard-page__outbound-grid__item__latency--green"
+				: (rec.delayMs < 1500
+					? "fkp_dashboard-page__outbound-grid__item__latency--yellow"
+					: "fkp_dashboard-page__outbound-grid__item__latency--red");
+			return { text: `${rec.delayMs}ms`, cls, status: "ok", title: void 0 };
+		}
+		if (rec.status === "missing") {
+			return {
+				text: isRu ? "Интерфейс отсутствует" : "Interface missing",
+				cls: "fkp_dashboard-page__outbound-grid__item__latency--red",
+				status: "missing",
+				title: rec.errorMessage || (isRu ? "Сетевой интерфейс не найден в системе" : "Network interface not found")
+			};
+		}
+		if (rec.status === "timeout") {
+			return {
+				text: isRu ? "Тайм-аут" : "Timeout",
+				cls: "fkp_dashboard-page__outbound-grid__item__latency--red",
+				status: "timeout",
+				title: rec.errorMessage || (isRu ? "Превышено время ожидания ответа через выход" : "Request timed out through this exit")
+			};
+		}
+		return {
+			text: isRu ? "Ошибка" : "Error",
+			cls: "fkp_dashboard-page__outbound-grid__item__latency--red",
+			status: "error",
+			title: rec.errorMessage || (isRu ? "Ошибка проверки доступности выхода" : "Exit availability check failed")
+		};
+	}
+	if (item?.latencyStatus === "unavailable") {
+		if (ifaceState === "missing") {
+			return {
+				text: isRu ? "Интерфейс отсутствует" : "Interface missing",
+				cls: "fkp_dashboard-page__outbound-grid__item__latency--red",
+				status: "missing",
+				title: isRu ? "Сетевой интерфейс не найден в системе" : "Network interface not found"
+			};
+		}
+		return {
+			text: typeof defaultFormatFn === "function" ? defaultFormatFn(item.latency, item.latencyStatus) : (isRu ? "Недоступно" : "Unavailable"),
+			cls: "fkp_dashboard-page__outbound-grid__item__latency--red",
+			status: "unavailable",
+			title: _("The last connection check failed. Repeat the latency test to check availability.")
+		};
+	}
+	if (item?.latency > 0) {
+		const cls = item.latency < 800
+			? "fkp_dashboard-page__outbound-grid__item__latency--green"
+			: (item.latency < 1500
+				? "fkp_dashboard-page__outbound-grid__item__latency--yellow"
+				: "fkp_dashboard-page__outbound-grid__item__latency--red");
+		return {
+			text: typeof defaultFormatFn === "function" ? defaultFormatFn(item.latency, item.latencyStatus) : `${item.latency}ms`,
+			cls,
+			status: "ok",
+			title: void 0
+		};
+	}
+	return {
+		text: typeof defaultFormatFn === "function" ? defaultFormatFn(item?.latency, item?.latencyStatus) : "-",
+		cls: "fkp_dashboard-page__outbound-grid__item__latency--empty",
+		status: "idle",
+		title: _("No latency result is available. Use the latency test button to check this connection.")
+	};
+}
+
 function rxRenderSingleNodeTestButton(sectionName, item, onTestSingle) {
 	if (!item || !item.code || item.runtimeAvailable === false) {
 		return void 0;
@@ -369,14 +540,18 @@ function rxRenderSingleNodeTestButton(sectionName, item, onTestSingle) {
 	const busy = RX_SINGLE_NODE_TESTING.has(key);
 	const isRu = rxIsRuLocale();
 	const label = isRu ? "Тест" : "Test";
+	const tip = item.interfaceName
+		? (isRu ? "Проверить доступность и задержку через этот туннель" : "Test availability and latency through this tunnel")
+		: (isRu ? "Проверить задержку этого сервера" : "Test latency for this server");
 	return E("button", {
 		type: "button",
 		class: `btn fkp_dashboard-page__outbound-grid__item__test-button${busy ? " is-busy" : ""}`,
 		"data-rx-dashboard-node-test": item.code,
 		"data-rx-dashboard-node-section": sectionName,
+		"data-rx-tunnel-test": item.interfaceName || void 0,
 		disabled: busy ? true : void 0,
-		title: isRu ? "Проверить задержку этого сервера" : "Test latency for this server",
-		"aria-label": isRu ? "Проверить задержку этого сервера" : "Test latency for this server",
+		title: tip,
+		"aria-label": tip,
 		click: (ev) => {
 			ev.preventDefault();
 			ev.stopPropagation();

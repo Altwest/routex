@@ -1696,7 +1696,7 @@ function clash_latency_probe(args,tag,group) {
 	}
 	// The API query's timeout is a measurement budget, not an HTTP deadline.
 	let seconds = int((milliseconds + 999) / 1000) + 2;
-	let response=clash_capture([...args, "--max-time", "" + seconds, "--fail"]);
+	let response=clash_capture([...args, "--max-time", "" + seconds]);
 	let value;
 	try {value=json(response.output);}catch(e){value=null;}
 	let observations=require("diagnostics.latency");
@@ -1711,6 +1711,76 @@ function clash_latency_probe(args,tag,group) {
 			observations.record(RUNTIME_STATE_DIR+"/latency-failures.json",scope,tag,!success);
 	}
 	return {status:success?0:1,output:value==null?sprintf("%J",{error:"latency_"+(response.error||"api_failed")}):sprintf("%J",value)};
+}
+
+function find_direct_bind_interface_for_tag(tag) {
+	tag = as_string(tag);
+	if (tag == "")
+		return "";
+	let cfg_path = constants.SING_BOX_CONFIG || "/etc/sing-box/config.json";
+	let raw = fs.readfile(cfg_path);
+	if (type(raw) != "string" || raw == "")
+		return "";
+	let cfg = null;
+	try { cfg = json(raw); } catch (e) { cfg = null; }
+	if (type(cfg) != "object" || type(cfg.outbounds) != "array")
+		return "";
+	for (let out in cfg.outbounds) {
+		if (type(out) == "object" && as_string(out.tag) == tag && lc(as_string(out.type)) == "direct") {
+			let bif = trim(as_string(out.bind_interface || ""));
+			if (bif != "")
+				return bif;
+		}
+	}
+	return "";
+}
+
+function direct_interface_latency_probe(tag, iface, timeout_ms, url) {
+	let scope = latency_observation_scope();
+	let observations = require("diagnostics.latency");
+	let record_failure = (failed) => {
+		if (scope != "" && scope == latency_observation_scope())
+			observations.record(RUNTIME_STATE_DIR + "/latency-failures.json", scope, tag, failed);
+	};
+
+	if (fs.stat("/sys/class/net/" + iface) == null) {
+		record_failure(true);
+		return { status: 1, output: sprintf("%J", { error: "interface_missing", message: "bind: no such device: " + iface }) };
+	}
+
+	let flags_raw = trim(as_string(fs.readfile("/sys/class/net/" + iface + "/flags") || ""));
+	let oper_raw = lc(trim(as_string(fs.readfile("/sys/class/net/" + iface + "/operstate") || "")));
+	let flags_num = flags_raw != "" ? int(flags_raw, 0) : 1;
+	if ((flags_num & 1) == 0 || oper_raw == "down") {
+		record_failure(true);
+		return { status: 1, output: sprintf("%J", { error: "interface_down", message: "interface is down: " + iface }) };
+	}
+
+	let ms = int(as_string(timeout_ms || "5000"), 10);
+	if (ms == null || ms < 500)
+		ms = 5000;
+	if (ms > 60000)
+		ms = 60000;
+	let secs = int((ms + 999) / 1000);
+	let args = [ "curl", "-sS", "-o", "/dev/null", "--interface", iface, "--connect-timeout", "" + secs, "--max-time", "" + secs, "-w", "%{http_code} %{time_total}", url ];
+	let proc = fs.popen(command_from_args(args) + " 2>&1", "r");
+	let out = proc ? trim(as_string(proc.read("all"))) : "";
+	let st = proc ? proc.close() : 1;
+	let m = match(out, /^([0-9]{3}) ([0-9]+(\.[0-9]+)?)$/);
+	if (st == 0 && m && int(m[1], 10) >= 100 && int(m[1], 10) < 600) {
+		let delay_ms = int((+m[2]) * 1000 + 0.5);
+		if (delay_ms < 1)
+			delay_ms = 1;
+		record_failure(false);
+		return { status: 0, output: sprintf("%J", { delay: delay_ms }) };
+	}
+	record_failure(true);
+	let lower = lc(out);
+	if (st == 28 || index(lower, "timed out") >= 0 || index(lower, "timeout") >= 0)
+		return { status: 1, output: sprintf("%J", { error: "timeout", message: "Timeout" }) };
+	if (st == 45 || index(lower, "bind") >= 0 && index(lower, "no such device") >= 0)
+		return { status: 1, output: sprintf("%J", { error: "interface_missing", message: out }) };
+	return { status: 1, output: sprintf("%J", { error: "network_error", message: out != "" ? out : ("curl exit " + st) }) };
 }
 
 function clash_api(action, arg1, arg2, arg3) {
@@ -1758,6 +1828,12 @@ function clash_api(action, arg1, arg2, arg3) {
 		let url = as_string(arg3 || "");
 		if (url == "")
 			url = test_url;
+		let direct_iface = find_direct_bind_interface_for_tag(arg1);
+		if (direct_iface != "") {
+			let response = direct_interface_latency_probe(arg1, direct_iface, arg2 || "5000", url);
+			print(response.output, "\n");
+			return response.status;
+		}
 		let args = [ "curl", "-G", "-s", base_url + "/proxies/" + clash_urlencode(arg1) + "/delay" ];
 		push(args, "--data-urlencode");
 		push(args, "url=" + url);

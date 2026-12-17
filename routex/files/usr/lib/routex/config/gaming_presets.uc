@@ -2,6 +2,12 @@ let ip=require("core.ip"),alice=require("config.alice"),common=require("core.com
 function clone(value){return json(sprintf("%J",value));}
 function fail(error){return {valid:false,errors:[error],conflicts:[error]};}
 function list(value){return type(value)=="array"?value:[];}
+function default_enabled(sections){
+	for(let section in list(sections))
+		if(section && section[".type"]=="section" && section.preset_owner)
+			return true;
+	return false;
+}
 function fingerprint(section){
 	let clean={};
 	for(let key in sort(keys(section)))
@@ -146,7 +152,7 @@ function build(preset,request,current){
 	let toggled=request.enable_gaming===true?set_enabled(true,current):null;
 	if(toggled && !toggled.valid)return toggled;
 	let config=toggled?toggled.config:clone(current.sections),settings=filter(config,(s)=>s[".type"]=="settings")[0];
-	if(settings && !common.bool_option(settings,"gaming_presets_enabled",true))return fail("gaming_disabled");
+	if(settings && !common.bool_option(settings,"gaming_presets_enabled",default_enabled(config)))return fail("gaming_disabled");
 	let proxy=filter(config,(s)=>s[".name"]==request.proxy_section && s[".type"]=="section")[0];
 	if(!settings || !proxy || !common.bool_option(proxy,"enabled",true) || index(["connection","proxy","vpn","outbound"],proxy.action)<0 || proxy.preset_owner)return fail("invalid_proxy");
 	let ac=alice.config(settings),conflicts=[];
@@ -196,7 +202,7 @@ function build(preset,request,current){
 function plan(request,catalog,devices){
 	if(!validate_plan(request))return {success:false,error:"invalid_request"};
 	let config=clone(request.sections),conflicts=[],settings=filter(config,(s)=>s[".type"]=="settings")[0];
-	let enabled=common.bool_option(settings,"gaming_presets_enabled",true);
+	let enabled=common.bool_option(settings,"gaming_presets_enabled",default_enabled(config));
 	for(let operation in request.operations){
 		let current={sections:config,devices,digest:"native-draft"},result;
 		if(operation.action=="upsert"){
@@ -215,4 +221,4 @@ function plan(request,catalog,devices){
 	if(!require("config.profile_format").validate({schema:1,name:"Gaming",config}).valid)return {success:false,error:"invalid_request"};
 	return {success:true,config,owners:owners(config),conflicts,changes:require("config.profile_format").diff(request.sections,config)};
 }
-return {build,remove,set_enabled,fingerprint,host,normalize,owners,validate_plan,plan};
+return {build,remove,set_enabled,default_enabled,fingerprint,host,normalize,owners,validate_plan,plan};
