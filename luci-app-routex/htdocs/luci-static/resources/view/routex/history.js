@@ -6,6 +6,7 @@
 "require ui";
 "require uci";
 "require view.routex.main as main";
+"require view.routex.theme as theme";
 
 const SOURCE_LABELS = {
 	luci_save: () => _("LuCI save & apply"),
@@ -116,8 +117,8 @@ function createHistoryContent(section) {
 	const opt = section.option(form.DummyValue, "_history");
 	opt.render = function(sectionId) {
 		const writable = !this.map.readonly;
-		const container = E("div", { id: this.cbid(sectionId), class: "routex-feature-slot" });
-		const statusBox = E("div", { class: "cbi-value-description", style: "margin-bottom: 12px;" });
+		const container = E("div", { id: this.cbid(sectionId), class: "routex-feature-slot rx-history-wrap" });
+		const statusBox = E("div", { class: "cbi-value-description", style: "margin-bottom: 10px;" });
 		const bodyBox = E("div", {});
 		let busy = false;
 
@@ -127,21 +128,27 @@ function createHistoryContent(section) {
 			click: () => loadHistory()
 		}, [_("Refresh")]);
 
-		const header = E("div", {
-			style: "display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;"
-		}, [
-			E("div", {}, [
-				E("h3", { style: "margin:0 0 4px 0;" }, [_("Configuration History")]),
-				E("div", { class: "cbi-value-description", style: "margin:0;" }, [
-					_("RouteX automatically saves up to 5 recent configuration versions before changes.")
+		const hero = theme.createHero({
+			icon: "history",
+			accent: "#0ea5e9",
+			title: _("Configuration History"),
+			subtitle: _("RouteX automatically saves up to 5 recent configuration versions before changes."),
+			actions: [refreshBtn]
+		});
+
+		const snapshotsCard = E("div", { class: "rx-card" }, [
+			E("div", { class: "rx-card-title" }, [
+				E("span", { class: "rx-card-title-left" }, [
+					theme.svgIcon("history"),
+					_("Configuration History")
 				])
 			]),
-			refreshBtn
+			statusBox,
+			bodyBox
 		]);
 
-		container.appendChild(header);
-		container.appendChild(statusBox);
-		container.appendChild(bodyBox);
+		container.appendChild(hero);
+		container.appendChild(snapshotsCard);
 
 		function setStatus(text, isError) {
 			statusBox.textContent = text || "";
@@ -271,7 +278,7 @@ function createHistoryContent(section) {
 
 		// Full system /overlay backup block
 		const ovSection = E("div", {
-			style: "margin-top:24px;padding-top:16px;border-top:1px solid rgba(128,128,128,0.25);"
+			class: "rx-card"
 		});
 		const ovStatus = E("div", { class: "cbi-value-description", style: "margin:8px 0 12px 0;" });
 		const ovCreateBtn = E("button", {
@@ -374,15 +381,20 @@ function createHistoryContent(section) {
 			]);
 		}
 
-		ovSection.appendChild(E("h3", { style: "margin:0 0 4px 0;" }, [_("Full System Backup (/overlay)")]));
-		ovSection.appendChild(E("div", { class: "cbi-value-description", style: "margin:0 0 8px 0;" }, [
+		ovSection.appendChild(E("div", { class: "rx-card-title" }, [
+			E("span", { class: "rx-card-title-left" }, [
+				theme.svgIcon("archive"),
+				_("Full System Backup (/overlay)")
+			])
+		]));
+		ovSection.appendChild(E("div", { class: "cbi-value-description", style: "margin:0 0 10px 0;" }, [
 			_("Packs all changes made on top of factory (/overlay/: IP addresses, interfaces, Wi-Fi, installed packages and all settings) into /tmp/all_system_backup.tar.gz for saving to a PC/phone and full restoration after reset.")
 		]));
 		ovSection.appendChild(ovStatus);
-		ovSection.appendChild(E("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;" }, [
+		ovSection.appendChild(E("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;" }, [
 			ovCreateBtn, ovDownloadBtn, ovRestoreBtn
 		]));
-		ovSection.appendChild(E("div", { class: "cbi-value-description", style: "font-family:monospace;font-size:12px;line-height:1.6;" }, [
+		ovSection.appendChild(E("div", { class: "rx-code-box" }, [
 			E("div", {}, [_("SSH backup:") + " tar -czf /tmp/all_system_backup.tar.gz -C /overlay/ ."]),
 			E("div", {}, [_("SSH restore:") + " tar -xzf /tmp/all_system_backup.tar.gz -C /overlay/"])
 		]));

@@ -362,10 +362,38 @@ const EntryPoint = {
 		S.tab("gaming", trTab("Gaming presets"));
 		S.tab("profiles", trTab("Profiles"));
 		S.tab("history", trTab("Configuration History"));
+		theme.addTabHero(wrapSectionTab(S, "general"), {
+			id: "general",
+			icon: "sliders",
+			accent: "#3b82f6",
+			title: trTab("General"),
+			subtitle: theme.trText("DNS protocol, traffic handling, list updates, and core engine settings", "Параметры DNS, перехвата трафика, обновления списков и ядра RouteX")
+		});
 		settings.createSettingsContent(wrapSectionTab(S, "general"), e);
+		theme.addTabHero(wrapSectionTab(S, "alice"), {
+			id: "alice",
+			icon: "devices",
+			accent: "#0ea5e9",
+			title: trTab("Devices"),
+			subtitle: theme.trText("Choose which LAN devices use RouteX or bypass it directly", "Управление маршрутизацией устройств локальной сети через RouteX или напрямую")
+		});
 		alice.createAliceContent(wrapSectionTab(S, "alice"));
 		adblock.createAdblockContent(wrapSectionTab(S, "adblock"));
+		theme.addTabHero(wrapSectionTab(S, "gaming"), {
+			id: "gaming",
+			icon: "gamepad",
+			accent: "#8b5cf6",
+			title: trTab("Gaming presets"),
+			subtitle: theme.trText("Route game stores through proxy while keeping game traffic direct", "Маршрутизация игровых магазинов через прокси при прямом игровом трафике")
+		});
 		gaming.createGamingContent(wrapSectionTab(S, "gaming"));
+		theme.addTabHero(wrapSectionTab(S, "profiles"), {
+			id: "profiles",
+			icon: "layers",
+			accent: "#10b981",
+			title: trTab("Profiles"),
+			subtitle: theme.trText("Save, compare, switch, and import/export RouteX configuration profiles", "Сохранение, сравнение, переключение и импорт/экспорт профилей конфигурации RouteX")
+		});
 		profiles.createProfilesContent(wrapSectionTab(S, "profiles"));
 		history.createHistoryContent(wrapSectionTab(S, "history"));
 
@@ -390,6 +418,13 @@ const EntryPoint = {
 		I.tab("service_check", trTab("Service Check"));
 		I.tab("dpi_lab", trTab("Smart DPI Lab"));
 		diagnostic.createDiagnosticContent(wrapSectionTab(I, "general"));
+		theme.addTabHero(wrapSectionTab(I, "routing"), {
+			id: "routing",
+			icon: "route",
+			accent: "#3b82f6",
+			title: trTab("Routing check"),
+			subtitle: theme.trText("Trace which rule and outbound will handle a device connection to a domain or IP", "Проверка того, какое правило и какой выход обработают подключение устройства к сайту или IP")
+		});
 		routing.createRoutingContent(wrapSectionTab(I, "routing"));
 		doctor.createDoctorContent(wrapSectionTab(I, "doctor"));
 		serviceCheck.createServiceCheckContent(wrapSectionTab(I, "service_check"));

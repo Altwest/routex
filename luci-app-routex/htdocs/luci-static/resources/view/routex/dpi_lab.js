@@ -3,6 +3,7 @@
 'require form';
 'require fs';
 'require ui';
+'require view.routex.theme as theme';
 
 var RU_DICT = {
 	'Overview': 'Обзор',
@@ -266,16 +267,19 @@ function createDpiLabContent(section) {
 				{ id: 'history', label: tr('History') },
 				{ id: 'settings', label: tr('Settings') }
 			];
-			return E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;border-bottom:1px solid rgba(148,163,184,0.25);padding-bottom:8px;' },
-				tabs.map(function(t) {
+			var ov = state.overview || {};
+			var statusColor = ov.status === 'running' ? '#3b82f6' : (ov.status === 'cleanup_required' ? '#ef4444' : '#10b981');
+			return E('div', { 'class': 'rx-nav' }, [
+				E('div', { 'class': 'rx-tabs' }, tabs.map(function(t) {
 					var active = state.tab === t.id;
 					return E('button', {
 						type: 'button',
-						'class': active ? 'btn cbi-button-action' : 'btn cbi-button-neutral',
+						'class': 'rx-tab' + (active ? ' is-active' : ''),
 						click: function() { state.tab = t.id; renderAll(); }
 					}, [ t.label ]);
-				})
-			);
+				})),
+				statusBadge(tr(ov.status || 'idle'), statusColor)
+			]);
 		}
 
 		function renderOverview() {
@@ -288,43 +292,53 @@ function createDpiLabContent(section) {
 			var job = ov.active_job;
 			var statusColor = ov.status === 'running' ? '#3b82f6' : (ov.status === 'cleanup_required' ? '#ef4444' : '#10b981');
 
-			var cards = E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;' }, [
-				E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;' }, [
-					E('div', { style: 'font-size:12px;opacity:0.75;' }, tr('Lab Status')),
-					E('div', { style: 'margin-top:6px;' }, [ statusBadge(tr(ov.status || 'idle'), statusColor) ])
+			var hero = theme.createHero({
+				icon: 'flask',
+				accent: ov.status === 'running' ? '#3b82f6' : '#10b981',
+				stateClass: ov.status === 'running' ? 'st-running' : 'st-active',
+				title: theme.trText('Smart DPI Lab', 'Лаборатория DPI'),
+				badge: statusBadge(tr(ov.status || 'idle'), statusColor),
+				subtitle: theme.trText('Isolated sandbox testing and automatic selection of Zapret / Zapret 2 strategies', 'Изолированное тестирование и подбор оптимальных стратегий Zapret и Zapret 2'),
+				actions: [
+					E('button', { type: 'button', 'class': 'btn cbi-button-positive', click: function() { startTest('smart'); } }, tr('Smart Selection')),
+					E('button', { type: 'button', 'class': 'btn cbi-button-apply', click: function() { startTest('quick'); } }, tr('Quick Test')),
+					E('button', { type: 'button', 'class': 'btn cbi-button-neutral', click: function() { startTest('full'); } }, tr('Full Test')),
+					E('button', { type: 'button', 'class': 'btn cbi-button-reset', click: function() {
+						callWrite({ action: 'cancel_test' }).then(function() { loadData(); });
+					} }, tr('Emergency Stop')),
+					E('button', { type: 'button', 'class': 'btn cbi-button-neutral', click: function() {
+						callWrite({ action: 'cleanup' }).then(function() {
+							ui.addNotification(null, E('p', tr('Sandbox resources cleaned.')), 'info');
+							loadData();
+						});
+					} }, tr('Clean Sandbox'))
+				]
+			});
+
+			var cards = E('div', { 'class': 'rx-kpi-grid' }, [
+				E('div', { 'class': 'rx-kpi', style: '--rx-kpi-accent:' + statusColor + ';' }, [
+					E('div', { 'class': 'rx-kpi-lbl' }, tr('Lab Status')),
+					E('div', { style: 'margin-top:4px;' }, [ statusBadge(tr(ov.status || 'idle'), statusColor) ])
 				]),
-				E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;' }, [
-					E('div', { style: 'font-size:12px;opacity:0.75;' }, 'Zapret (nfqws)'),
-					E('div', { style: 'margin-top:6px;' }, [ statusBadge(z1.installed ? tr('Installed') : tr('Not installed'), z1.installed ? '#10b981' : '#64748b') ])
+				E('div', { 'class': 'rx-kpi', style: '--rx-kpi-accent:' + (z1.installed ? '#10b981' : '#64748b') + ';' }, [
+					E('div', { 'class': 'rx-kpi-lbl' }, 'Zapret (nfqws)'),
+					E('div', { style: 'margin-top:4px;' }, [ statusBadge(z1.installed ? tr('Installed') : tr('Not installed'), z1.installed ? '#10b981' : '#64748b') ])
 				]),
-				E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;' }, [
-					E('div', { style: 'font-size:12px;opacity:0.75;' }, 'Zapret 2 (nfqws2)'),
-					E('div', { style: 'margin-top:6px;' }, [ statusBadge(z2.installed ? tr('Installed') : tr('Not installed'), z2.installed ? '#10b981' : '#64748b') ])
+				E('div', { 'class': 'rx-kpi', style: '--rx-kpi-accent:' + (z2.installed ? '#0ea5e9' : '#64748b') + ';' }, [
+					E('div', { 'class': 'rx-kpi-lbl' }, 'Zapret 2 (nfqws2)'),
+					E('div', { style: 'margin-top:4px;' }, [ statusBadge(z2.installed ? tr('Installed') : tr('Not installed'), z2.installed ? '#10b981' : '#64748b') ])
 				]),
-				E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;' }, [
-					E('div', { style: 'font-size:12px;opacity:0.75;' }, tr('Tested / Successful')),
-					E('div', { style: 'font-size:18px;font-weight:700;margin-top:4px;' }, counts.total + ' / ' + counts.successful)
+				E('div', { 'class': 'rx-kpi', style: '--rx-kpi-accent:#3b82f6;' }, [
+					E('div', { 'class': 'rx-kpi-lbl' }, tr('Tested / Successful')),
+					E('div', { 'class': 'rx-kpi-val' }, counts.total + ' / ' + counts.successful)
 				]),
-				E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;' }, [
-					E('div', { style: 'font-size:12px;opacity:0.75;' }, tr('Best Quality Rating')),
-					E('div', { style: 'font-size:18px;font-weight:700;margin-top:4px;color:' + scoreColor(ov.overall_score) }, (ov.overall_score || 0) + ' / 100')
+				E('div', { 'class': 'rx-kpi', style: '--rx-kpi-accent:' + scoreColor(ov.overall_score) + ';' }, [
+					E('div', { 'class': 'rx-kpi-lbl' }, tr('Best Quality Rating')),
+					E('div', { 'class': 'rx-kpi-val', style: 'color:' + scoreColor(ov.overall_score) + ';' }, (ov.overall_score || 0) + ' / 100')
 				])
 			]);
 
-			var actions = E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;' }, [
-				E('button', { type: 'button', 'class': 'btn cbi-button-action', click: function() { startTest('quick'); } }, tr('Quick Test')),
-				E('button', { type: 'button', 'class': 'btn cbi-button-positive', click: function() { startTest('smart'); } }, tr('Smart Selection')),
-				E('button', { type: 'button', 'class': 'btn cbi-button-neutral', click: function() { startTest('full'); } }, tr('Full Test')),
-				E('button', { type: 'button', 'class': 'btn cbi-button-reset', click: function() {
-					callWrite({ action: 'cancel_test' }).then(function() { loadData(); });
-				} }, tr('Emergency Stop')),
-				E('button', { type: 'button', 'class': 'btn cbi-button-neutral', click: function() {
-					callWrite({ action: 'cleanup' }).then(function() {
-						ui.addNotification(null, E('p', tr('Sandbox resources cleaned.')), 'info');
-						loadData();
-					});
-				} }, tr('Clean Sandbox'))
-			]);
+			var actions = '';
 
 			var jobBox = E('div');
 			if (job && (job.status === 'running' || job.status === 'queued')) {
@@ -342,11 +356,13 @@ function createDpiLabContent(section) {
 			}
 
 			var recs = (ov.comparison || []).filter(function(r) { return r.best_overall; });
-			var recBox = E('div', { style: 'display:flex;flex-direction:column;gap:8px;' }, [
-				E('h4', { style: 'margin:4px 0;' }, tr('Smart Recommendations')),
+			var recBox = E('div', { 'class': 'rx-card', style: 'display:flex;flex-direction:column;gap:10px;' }, [
+				E('div', { 'class': 'rx-card-title', style: 'margin-bottom:2px;' }, [
+					E('span', { 'class': 'rx-card-title-left' }, [ theme.svgIcon('sparkles'), tr('Smart Recommendations') ])
+				]),
 				recs.length === 0
-					? E('p', { style: 'opacity:0.75;' }, tr('No verified strategies yet. Run Quick Test or Smart Selection to evaluate Zapret and Zapret 2 in an isolated sandbox.'))
-					: E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;' }, recs.map(function(r) {
+					? E('div', { 'class': 'rx-banner' }, tr('No verified strategies yet. Run Quick Test or Smart Selection to evaluate Zapret and Zapret 2 in an isolated sandbox.'))
+					: E('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;' }, recs.map(function(r) {
 						var b = r.best_overall;
 						var z1 = r.zapret && r.zapret.best;
 						var z2 = r.zapret2 && r.zapret2.best;
@@ -366,9 +382,9 @@ function createDpiLabContent(section) {
 								click: function() { safeApply('zapret2', z2.strategy_id, z2.strategy_opt, r.service_id); }
 							}, tr('Apply Zapret 2') + ' (' + z2.score + ')'));
 						}
-						return E('div', { style: 'padding:12px;border:1px solid rgba(148,163,184,0.25);border-radius:8px;display:flex;flex-direction:column;gap:6px;' }, [
-							E('div', { style: 'display:flex;justify-content:space-between;align-items:center;' }, [
-								E('strong', {}, r.service_name),
+						return E('div', { 'class': 'rx-dpi-rec-card' }, [
+							E('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [
+								E('strong', { style: 'font-size:14px;' }, r.service_name),
 								statusBadge(b.component + ' · ' + b.score + '/100', scoreColor(b.score))
 							]),
 							z1 ? E('div', { style: 'font-size:12px;' }, [ E('strong', {}, 'Zapret: '), z1.strategy_name + ' (' + z1.score + '/100, ' + z1.avg_latency_ms + ' ms)' ]) : '',
@@ -376,14 +392,16 @@ function createDpiLabContent(section) {
 							E('ul', { style: 'margin:4px 0;padding-left:16px;font-size:12px;opacity:0.85;' },
 								(rec.reasons || []).map(function(txt) { return E('li', {}, tr(txt)); })
 							),
-							E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:2px;' }, btns)
+							E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:auto;padding-top:4px;' }, btns)
 						]);
 					}))
 			]);
 
 			var rps = ov.restore_points || [];
-			var rpBox = rps.length === 0 ? E('div') : E('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-top:4px;' }, [
-				E('h4', { style: 'margin:4px 0;' }, tr('Restore Points')),
+			var rpBox = rps.length === 0 ? E('div') : E('div', { 'class': 'rx-card', style: 'display:flex;flex-direction:column;gap:8px;' }, [
+				E('div', { 'class': 'rx-card-title', style: 'margin-bottom:2px;' }, [
+					E('span', { 'class': 'rx-card-title-left' }, [ theme.svgIcon('history'), tr('Restore Points') ])
+				]),
 				E('table', { 'class': 'table' }, [
 					E('tr', { 'class': 'tr table-titles' }, [
 						E('th', { 'class': 'th' }, tr('Created')),
@@ -413,7 +431,7 @@ function createDpiLabContent(section) {
 				})))
 			]);
 
-			return E('div', { style: 'display:flex;flex-direction:column;gap:12px;' }, [ cards, actions, jobBox, recBox, rpBox ]);
+			return E('div', { style: 'display:flex;flex-direction:column;gap:14px;' }, [ hero, cards, jobBox, recBox, rpBox ]);
 		}
 
 		function renderServices() {
