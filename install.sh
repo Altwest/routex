@@ -916,7 +916,7 @@ proc_pid_starttime() {
 pid_is_live_incarnation() {
 	local pid="$1" expected_ticks="${2:-}" st actual_ticks
 	case "$pid" in '' | *[!0-9]*) return 1 ;; esac
-	[ "$pid" -gt 1 ] 2>/dev/null || return 1
+	[ "$pid" -ge 1 ] 2>/dev/null || return 1
 	kill -0 "$pid" 2>/dev/null || return 1
 	st=$(proc_pid_state "$pid" || true)
 	if [ "$st" = "Z" ] || [ "$st" = "X" ]; then
