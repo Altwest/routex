@@ -2913,3 +2913,139 @@ SB4_RES=$(ucode -L "$LIB_DIR" "$TMP_SB4/run_sb4_test.uc")
 [ "$SB4_RES" = "OK" ] || { echo "FAIL: sing-box 4-builds test returned: $SB4_RES" >&2; exit 1; }
 rm -rf "$TMP_SB4"
 echo "[PASS] All 4 sing-box builds (Stable, Tiny, Extended, Extended compressed) dispatch, digest, tamper rejection, and pin saving verified"
+
+echo "[*] Checking RouteX 3.2.16-compatible signature matrix (auto/1/0) & mandatory SHA256 under real ucode..."
+TMP_SIGM=$(mktemp -d /tmp/routex-sig-matrix.XXXXXX)
+trap 'rm -rf "$TMP_SIGM"' EXIT
+mkdir -p "$TMP_SIGM/tmp" "$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18" "$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18-nosums" "$TMP_SIGM/bin"
+
+printf 'valid-routex-3.2.18-pkg\n' >"$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18/routex_3.2.18.ipk"
+(
+	cd "$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18"
+	sha256sum routex_3.2.18.ipk >SHA256SUMS
+)
+# No SHA256SUMS.sig in 3.2.18 mirror dir (unsigned release with valid SHA256SUMS)
+
+cat >"$TMP_SIGM/bin/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift 2 ;;
+	--connect-timeout | -m | --max-time | -x | -w) shift 2 ;;
+	-*) shift ;;
+	*) url="$1"; shift ;;
+	esac
+done
+case "$url" in
+mock://*)
+	src="${url#mock://}"
+	if [ -f "$src" ]; then
+		cp -f "$src" "$out"
+		exit 0
+	fi
+	exit 22
+	;;
+esac
+exit 6
+EOF
+chmod 0755 "$TMP_SIGM/bin/curl"
+
+awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$TMP_SIGM/harness.uc"
+cat >>"$TMP_SIGM/harness.uc" <<'EOF'
+let ver = ARGV[0];
+let pkg = ARGV[1];
+let check_asset_mode = ARGV[2] || "";
+tmp_dir = getenv("TEST_TMP_DIR");
+let log_file = getenv("TEST_LOG_FILE");
+updates_log = function(msg, lvl) {
+	let prev = file_exists(log_file) ? read_file(log_file) : "";
+	write_file(log_file, prev + (lvl || "info") + ": " + as_string(msg) + "\n");
+};
+if (check_asset_mode == "asset_sha") {
+	let ok = verify_downloaded_asset_sha256(pkg, "", "test.apk");
+	exit(ok ? 0 : 1);
+}
+let ok = verify_routex_sha256sums(ver, [ pkg ], false);
+exit(ok ? 0 : 1);
+EOF
+
+run_sigm() {
+	: >"$TMP_SIGM/test.log"
+	PATH="$TMP_SIGM/bin:$PATH" \
+	ROUTEX_LIB="$LIB_DIR" \
+	ROUTEX_DOWNLOAD_URL="mock://$TMP_SIGM/mirror" \
+	TEST_TMP_DIR="$TMP_SIGM/tmp" \
+	TEST_LOG_FILE="$TMP_SIGM/test.log" \
+		ucode -L "$LIB_DIR" "$TMP_SIGM/harness.uc" "$@"
+}
+
+# 1. Unsigned release with valid SHA256SUMS, no .sig, no trusted key, mode=auto -> PASS without key error
+cp "$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18/routex_3.2.18.ipk" "$TMP_SIGM/tmp/routex_3.2.18.ipk"
+ROUTEX_REQUIRE_SIGNATURE=auto ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/missing.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"
+if grep -q "Trusted signing public key is missing or empty" "$TMP_SIGM/test.log"; then
+	echo "[FAIL] auto mode emitted missing pubkey error for unsigned release" >&2
+	exit 1
+fi
+
+# 2. Tampered package with valid SHA256SUMS (mode=auto, no .sig) -> FAIL & file removed
+printf 'tampered-routex-3.2.18-pkg\n' >"$TMP_SIGM/tmp/routex_3.2.18.ipk"
+if ROUTEX_REQUIRE_SIGNATURE=auto ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/missing.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] Tampered package was accepted in auto mode" >&2
+	exit 1
+fi
+[ ! -e "$TMP_SIGM/tmp/routex_3.2.18.ipk" ] || { echo "[FAIL] Tampered package was not removed" >&2; exit 1; }
+
+# 3. Missing SHA256SUMS -> FAIL
+cp "$TMP_SIGM/mirror/Altwest/routex/releases/download/3.2.18/routex_3.2.18.ipk" "$TMP_SIGM/tmp/routex_3.2.18.ipk"
+if ROUTEX_REQUIRE_SIGNATURE=auto ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/missing.pub" \
+	run_sigm "3.2.18-nosums" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] Missing SHA256SUMS was accepted" >&2
+	exit 1
+fi
+
+# 4. ROUTEX_REQUIRE_SIGNATURE=1 without key -> FAIL
+if ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/missing.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] Missing key was accepted with ROUTEX_REQUIRE_SIGNATURE=1" >&2
+	exit 1
+fi
+
+# 5. ROUTEX_REQUIRE_SIGNATURE=1 with key but missing .sig -> FAIL
+printf 'untrusted comment: dummy\nRWQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n' >"$TMP_SIGM/dummy.pub"
+if ROUTEX_REQUIRE_SIGNATURE=1 ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/dummy.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] Missing .sig was accepted with ROUTEX_REQUIRE_SIGNATURE=1" >&2
+	exit 1
+fi
+
+# 6. ROUTEX_REQUIRE_SIGNATURE=0 skips signature even if key exists, but STILL enforces SHA256
+ROUTEX_REQUIRE_SIGNATURE=0 ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/dummy.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"
+printf 'tampered-under-reqsig0\n' >"$TMP_SIGM/tmp/routex_3.2.18.ipk"
+if ROUTEX_REQUIRE_SIGNATURE=0 ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/dummy.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] ROUTEX_REQUIRE_SIGNATURE=0 bypassed SHA256 check" >&2
+	exit 1
+fi
+[ ! -e "$TMP_SIGM/tmp/routex_3.2.18.ipk" ] || { echo "[FAIL] Tampered package under req_sig=0 was not removed" >&2; exit 1; }
+
+# 7. ROUTEX_ALLOW_UNVERIFIED=1 must NOT bypass SHA256 in verify_routex_sha256sums or verify_downloaded_asset_sha256
+printf 'tampered-under-allow-unverified\n' >"$TMP_SIGM/tmp/routex_3.2.18.ipk"
+if ROUTEX_ALLOW_UNVERIFIED=1 ROUTEX_REQUIRE_SIGNATURE=0 ROUTEX_DEFAULT_PUBKEY_PATH="$TMP_SIGM/missing.pub" \
+	run_sigm "3.2.18" "$TMP_SIGM/tmp/routex_3.2.18.ipk"; then
+	echo "[FAIL] ROUTEX_ALLOW_UNVERIFIED=1 bypassed verify_routex_sha256sums" >&2
+	exit 1
+fi
+printf 'unverified-asset\n' >"$TMP_SIGM/tmp/asset.apk"
+if ROUTEX_ALLOW_UNVERIFIED=1 run_sigm "3.2.18" "$TMP_SIGM/tmp/asset.apk" "asset_sha"; then
+	echo "[FAIL] ROUTEX_ALLOW_UNVERIFIED=1 bypassed verify_downloaded_asset_sha256" >&2
+	exit 1
+fi
+[ ! -e "$TMP_SIGM/tmp/asset.apk" ] || { echo "[FAIL] Unverified asset was not removed" >&2; exit 1; }
+
+rm -rf "$TMP_SIGM"
+echo "[PASS] RouteX 3.2.16-compatible signature matrix (auto/1/0) and mandatory SHA256 verified"

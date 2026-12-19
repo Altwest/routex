@@ -1075,10 +1075,6 @@ function download_with_retry(url, output_path, label) {
 function verify_downloaded_asset_sha256(file_path, expected_sha256, label) {
 	let expected = lc(trim(as_string(expected_sha256 || "")));
 	if (!match(expected, /^[0-9a-f]{64}$/)) {
-		if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1") {
-			updates_log("Skipping SHA256 verification for " + as_string(label || file_path) + " (ROUTEX_ALLOW_UNVERIFIED=1)", "warn");
-			return true;
-		}
 		updates_log("Missing expected SHA256 digest for " + as_string(label || file_path) + "; refusing unverified artifact", "error");
 		remove_file(file_path);
 		return false;
@@ -4109,8 +4105,10 @@ function verify_routex_manifest_signature(latest_version, sums_file, allow_prev_
 	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "auto";
 	if (req_sig == "0" && (getenv("ROUTEX_SIGNING_PUBKEY") || "") == "")
 		return true;
+	if (req_sig != "1" && pubkey == "")
+		return true;
 	if (pubkey == "" || !file_nonempty(pubkey)) {
-		updates_log("Trusted signing public key is missing or empty; refusing LuCI self-update (set ROUTEX_REQUIRE_SIGNATURE=0 to opt out)", "error");
+		updates_log("Trusted signing public key is missing or empty; refusing LuCI self-update", "error");
 		return false;
 	}
 	let sig_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
@@ -4133,8 +4131,6 @@ function verify_routex_manifest_signature(latest_version, sums_file, allow_prev_
 }
 
 function verify_routex_sha256sums(latest_version, files, allow_prev_key) {
-	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1")
-		return true;
 	let hash = require("singbox.provenance").hash_file;
 	let sums_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS";
 	let sums_file = tmp_dir + "/SHA256SUMS." + latest_version;
@@ -4161,11 +4157,13 @@ function verify_routex_sha256sums(latest_version, files, allow_prev_key) {
 		let expected = expected_map[name] || "";
 		if (expected == "") {
 			updates_log("SHA256SUMS missing entry for " + name);
+			remove_file(file);
 			return false;
 		}
 		let actual = lc(as_string(hash(file) || ""));
 		if (actual == "" || actual != expected) {
 			updates_log("SHA256 mismatch for " + name);
+			remove_file(file);
 			return false;
 		}
 	}
