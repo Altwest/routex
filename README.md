@@ -205,21 +205,6 @@ sh /tmp/routex-install.sh --version "${VER}"
 | `--allow-unverified` | Отключить обязательную проверку `SHA256SUMS` (только для отладки, не рекомендуется) |
 | `--quiet` | Тихий режим для автоматизации |
 
-### Источники загрузки
-
-Установщик поддерживает следующие источники.
-
-- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.16](https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
-- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.16](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.16/install.sh)
-- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.16](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
-- ghfast (`--source ghfast`). [Скачать install.sh 3.2.16](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
-
-Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.16 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.16](https://github.com/Altwest/routex/releases/download/3.2.16/SHA256SUMS)
-
-Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.16 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
-
-В режиме `auto` без дополнительных настроек установщик использует GitHub напрямую (а при указании `--mirror` или `--proxy` пробует их перед GitHub). Сторонние прокси (`jsdelivr`, `gh-proxy`, `ghfast`) исключены из автоматического перебора и используются только при явном указании `--source`. Для загрузки через прокси требуется подписанный комплект. [Порядок переключения и требования](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
-
 ### Разделение прав LuCI (ACL)
 
 При делегировании доступа в `/etc/config/rpcd` доступны три независимые роли:
@@ -245,6 +230,21 @@ sh /tmp/routex-install.sh --version 3.2.16 --offline-dir /tmp/routex-3.2.16
 ```
 
 Зеркала и офлайн-режим требуют подписанный комплект с `SHA256SUMS.sig` и доверенный публичный ключ на роутере. [Структура каталога и настройка ключа](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
+
+### Источники загрузки
+
+Установщик поддерживает следующие источники.
+
+- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.16](https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
+- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.16](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.16/install.sh)
+- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.16](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
+- ghfast (`--source ghfast`). [Скачать install.sh 3.2.16](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.16/install.sh)
+
+Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.16 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.16](https://github.com/Altwest/routex/releases/download/3.2.16/SHA256SUMS)
+
+Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.16 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
+
+В режиме `auto` без дополнительных настроек установщик использует GitHub напрямую (а при указании `--mirror` или `--proxy` пробует их перед GitHub). Сторонние прокси (`jsdelivr`, `gh-proxy`, `ghfast`) исключены из автоматического перебора и используются только при явном указании `--source`. Для загрузки через прокси требуется подписанный комплект. [Порядок переключения и требования](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
 
 ---
 
