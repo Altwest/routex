@@ -6,6 +6,7 @@ let core_ip = require("core.ip");
 let uci_core = require("core.uci");
 let runtime_dns = require("singbox.dns");
 let netstat = require("core.netstat");
+let connections_view = require("diagnostics.connections");
 
 const CONFIG_NAME = getenv("ROUTEX_CONFIG_NAME") || constants.ROUTEX_CONFIG_NAME || "routex";
 const LIB_DIR = getenv("ROUTEX_LIB") || "/usr/lib/routex";
@@ -1815,6 +1816,9 @@ function clash_api(action, arg1, arg2, arg3) {
 		try { value = json(response.output); } catch (e) { value = null; }
 		if (response.status != 0 || type(value?.connections) != "array")
 			return clash_json_error("connections_" + (response.error || "api_failed"));
+		// Keep the core's raw connections intact, but protect every RouteX
+		// consumer from Tachyon's unbounded direct/dns-in UDP records.
+		value = connections_view.filter_dashboard_payload(value);
 		if (action == "get_connections_summary")
 			value = { connections: length(value.connections), uploadTotal: value.uploadTotal,
 				downloadTotal: value.downloadTotal, memory: value.memory };

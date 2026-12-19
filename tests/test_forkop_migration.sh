@@ -452,6 +452,17 @@ ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$LIB_DIR/singbox/generator.uc" genera
 test -s "$TMP_DIR/sing-box.json"
 echo "[PASS] RouteX singbox/generator.uc generated sing-box 1.14 config from migrated UCI"
 
+echo "[*] Checking empty migrated configuration in validation-only mode..."
+cat >"$TMP_DIR/empty-routex-fixture.json" <<'EOF'
+{"settings":{"config_version":"1.0.6"},"section":[],"server":[]}
+EOF
+ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$LIB_DIR/singbox/generator.uc" generate-config-fixture \
+	"$TMP_DIR/empty-routex-fixture.json" \
+	"$TMP_DIR/empty-sing-box.json" \
+	"192.168.1.1" "0" "0" "" "1.14.4-r1" "check-only"
+test -s "$TMP_DIR/empty-sing-box.json"
+echo "[PASS] Empty migration fixture generates a minimal validation config"
+
 echo "[*] Testing standalone CLI preview / convert / JSON report secret redaction..."
 ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$LIB_DIR/config/forkop_migration.uc" preview "$TMP_DIR/forkop.conf" --lang ru >"$TMP_DIR/preview.txt" 2>"$TMP_DIR/preview.err"
 grep -q "Предпросмотр миграции" "$TMP_DIR/preview.txt"

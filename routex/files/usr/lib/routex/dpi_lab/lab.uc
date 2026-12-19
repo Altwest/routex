@@ -253,6 +253,16 @@ function execute_job(job_id) {
 		write_job(job);
 
 		let r = run_single_trial(step.service, step.component, step.candidate, settings);
+		let post_fresh = read_job(job_id);
+		if (post_fresh && post_fresh.cancel_requested) {
+			job.cancel_requested = true;
+			job.status = "cancelled";
+			job.current_step = "";
+			job.finished_at = time();
+			write_job(job);
+			sandbox.cleanup_all_stale();
+			return 0;
+		}
 		job.completed_steps++;
 		if (r.entry) {
 			push(job.results, {
@@ -342,14 +352,151 @@ function start_job_async(req) {
 	return { success: true, job_id, job };
 }
 
+function collect_descendant_pids(root_pid) {
+	let target = int(root_pid || 0);
+	if (target <= 1)
+		return [];
+	let entries = fs.lsdir("/proc");
+	if (!entries)
+		return [];
+	let children_map = {};
+	for (let name in entries) {
+		if (!match(name, /^\d+$/))
+			continue;
+		let p = int(name);
+		if (p <= 1)
+			continue;
+		let status_raw = fs.readfile("/proc/" + p + "/status");
+		if (!status_raw)
+			continue;
+		let ppid = 0;
+		for (let line in split(status_raw, /\r?\n/)) {
+			let m = match(line, /^PPid:\s+(\d+)/);
+			if (m) {
+				ppid = int(m[1]);
+				break;
+			}
+		}
+		if (ppid <= 0)
+			continue;
+		let key = "" + ppid;
+		if (!children_map[key])
+			children_map[key] = [];
+		push(children_map[key], p);
+	}
+	let result = [];
+	let queue = [ target ];
+	let seen = {};
+	seen["" + target] = true;
+	while (length(queue) > 0) {
+		let cur = shift(queue);
+		let kids = children_map["" + cur] || [];
+		for (let k in kids) {
+			let ks = "" + k;
+			if (seen[ks])
+				continue;
+			seen[ks] = true;
+			push(result, k);
+			push(queue, k);
+		}
+	}
+	return result;
+}
+
+function terminate_pid_tree(root_pid) {
+	let pid = int(root_pid || 0);
+	if (pid <= 1)
+		return true;
+
+	let descendants = collect_descendant_pids(pid);
+	let targets = [];
+	if (common.is_pid_alive(pid))
+		push(targets, pid);
+	for (let i = length(descendants) - 1; i >= 0; i--) {
+		let d = descendants[i];
+		if (common.is_pid_alive(d))
+			push(targets, d);
+	}
+	if (length(targets) > 0)
+		common.capture_cmd("kill -TERM " + join(" ", targets));
+
+	for (let i = 0; i < 15; i++) {
+		let any_alive = common.is_pid_alive(pid);
+		if (!any_alive) {
+			for (let d in descendants) {
+				if (common.is_pid_alive(d)) {
+					any_alive = true;
+					break;
+				}
+			}
+		}
+		if (!any_alive)
+			return true;
+		sleep(100);
+	}
+
+	let survivors = [];
+	let latest_desc = collect_descendant_pids(pid);
+	let seen = {};
+	for (let d in descendants) seen["" + d] = d;
+	for (let d in latest_desc) seen["" + d] = d;
+	if (common.is_pid_alive(pid))
+		push(survivors, pid);
+	for (let k in seen) {
+		let d = seen[k];
+		if (common.is_pid_alive(d))
+			push(survivors, d);
+	}
+	if (length(survivors) > 0) {
+		common.capture_cmd("kill -KILL " + join(" ", survivors));
+		for (let i = 0; i < 10; i++) {
+			let still_alive = false;
+			for (let s in survivors) {
+				if (common.is_pid_alive(s)) {
+					still_alive = true;
+					break;
+				}
+			}
+			if (!still_alive)
+				break;
+			sleep(50);
+		}
+	}
+
+	if (common.is_pid_alive(pid))
+		return false;
+	for (let k in seen) {
+		if (common.is_pid_alive(seen[k]))
+			return false;
+	}
+	return true;
+}
+
 function cancel_job(job_id) {
 	let job = job_id ? read_job(job_id) : find_active_job();
 	if (!job)
 		return { success: true, message: "No active job to cancel" };
 	job.cancel_requested = true;
+	job.status = "cancelling";
 	write_job(job);
-	sandbox.cleanup_all_stale();
-	return { success: true, job_id: job.job_id, status: "cancelling" };
+
+	let pid_file = job_pid_path(job.job_id);
+	let pid_raw = fs.readfile(pid_file);
+	let pid = pid_raw ? int(common.trim_str(pid_raw)) : 0;
+	let stopped = terminate_pid_tree(pid);
+	if (stopped && fs.stat(pid_file) != null)
+		fs.unlink(pid_file);
+
+	let cleanup = sandbox.cleanup_all_stale();
+
+	let latest = read_job(job.job_id) || job;
+	latest.cancel_requested = true;
+	latest.status = "cancelled";
+	latest.current_step = "";
+	latest.finished_at = time();
+	write_job(latest);
+
+	return { success: true, job_id: latest.job_id, status: latest.status, worker_stopped: stopped, cleanup };
 }
 
 function find_latest_job() {

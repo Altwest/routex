@@ -3421,7 +3421,12 @@ function generate_config(output_path, service_address, mwan3_active, supports_xh
 
 	let sections = enabled_sections(deferred_sections);
 	let servers = enabled_servers();
-	if (length(sections) == 0 && length(servers) == 0 && trim(as_string(deferred_sections)) == "")
+	// Forkop migration preflight uses validation_only with an otherwise empty
+	// configuration to verify the generated base DNS/core model before any
+	// user routes exist.  A normal runtime generation must still reject an
+	// empty configuration, but check-only validation can safely emit the
+	// minimal direct configuration for the core check.
+	if (length(sections) == 0 && length(servers) == 0 && trim(as_string(deferred_sections)) == "" && !validation_only)
 		runtime_generate_unsupported("no enabled sections");
 
 	let source_aware_dns = source_aware_dns_sources(sections);

@@ -1894,12 +1894,23 @@ preflight_validate_forkop_migration() {
 		ucode -L "$migrator_lib" "$migrator_lib/singbox/generator.uc" \
 		generate-config-fixture "$model_file" "$preflight_sb" \
 		"192.168.1.1" "0" "0" "" "$core_ver" "check-only" >"$preflight_err" 2>&1 || rc=$?
-	rm -f "$preflight_err"
 	if [ "$rc" != 0 ] || [ ! -s "$preflight_sb" ]; then
 		[ "$rc" != 0 ] || rc=1
+		log "error: preflight_generate failed for core=$core_choice exit_code=$rc"
+		log "error: preflight config path: $preflight_sb"
+		if [ -s "$preflight_err" ]; then
+			log "error: preflight generator output:"
+			while IFS= read -r line; do
+				log "error:   $line"
+			done <"$preflight_err"
+		else
+			log "error: preflight generator produced no diagnostic output"
+		fi
+		rm -f "$preflight_err"
 		rm -f "$preflight_sb"
 		fail 1 "$(t 'Failed to generate RouteX core configuration during pre-flight check (stage=preflight_generate, core=%s, exit_code=%s); Forkop remains untouched' 'Не удалось сгенерировать конфигурацию ядра RouteX при предварительной проверке (stage=preflight_generate, core=%s, exit_code=%s); Forkop не изменён' "$core_choice" "$rc")"
 	fi
+	rm -f "$preflight_err"
 	chmod 0600 "$preflight_sb" 2>/dev/null || true
 
 	: >"$preflight_err"
@@ -2550,9 +2561,11 @@ source_list() {
 
 	[ -z "$OFFLINE_DIR" ] || printf '%s\n' "offline"
 	[ -z "$MIRROR_URL" ] || printf '%s\n' "mirror"
-	printf '%s\n' "jsdelivr"
-	printf '%s\n' "gh-proxy"
-	printf '%s\n' "ghfast"
+	# Third-party proxy endpoints are intentionally not part of the default
+	# fallback chain. They are not operated by RouteX, frequently return 404
+	# or HTML interstitials for release assets, and can add long DNS/timeouts
+	# before the reliable GitHub source is tried. They remain available only
+	# when explicitly selected with --source for deployments that need them.
 	if [ -n "$PROXY_MIRRORS" ]; then
 		pm_raw=$(printf '%s' "$PROXY_MIRRORS" | tr ',' ' ')
 		for pm_item in $pm_raw; do

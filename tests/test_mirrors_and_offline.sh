@@ -464,41 +464,44 @@ run_inst() {
 }
 
 # ==============================================================================
-# Test 1: GitHub unavailable, jsDelivr works (auto mode)
+# Test 1: Default auto mode does NOT silently fall back to third-party proxies
 # ==============================================================================
-setup_case "t01_jsdelivr_auto"
+setup_case "t01_auto_skips_third_party_proxies"
 printf 'dns\n' >"$SB_NET/github.mode"
-printf 'dns\n' >"$SB_NET/gh-proxy.mode"
-printf 'dns\n' >"$SB_NET/ghfast.mode"
 rc=0
 run_inst || rc=$?
-assert_eq "$rc" "0" "T01: GitHub unavailable, jsDelivr works in auto mode"
-assert_file_contains "$SB_LOG" "source=jsdelivr stage=signature file=SHA256SUMS.sig result=verified" "T01: jsDelivr signature verified"
-assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.7" "T01: RouteX 3.2.7 installed via jsDelivr"
+assert_ne "$rc" "0" "T01: Auto mode fails when GitHub is unavailable and no mirror/proxy is configured"
+assert_file_not_contains "$SB_CURL_CALLS" "https://cdn.jsdelivr.net/" "T01: Auto mode does NOT call jsDelivr"
+assert_file_not_contains "$SB_CURL_CALLS" "https://gh-proxy.com/" "T01: Auto mode does NOT call gh-proxy"
+assert_file_not_contains "$SB_CURL_CALLS" "https://ghfast.top/" "T01: Auto mode does NOT call ghfast"
 
 # ==============================================================================
-# Test 2: GitHub unavailable, gh-proxy works (auto mode)
+# Test 2: Explicit --source jsdelivr works when GitHub is unavailable
 # ==============================================================================
-setup_case "t02_gh_proxy_auto"
+setup_case "t02_jsdelivr_explicit"
 printf 'dns\n' >"$SB_NET/github.mode"
-printf 'dns\n' >"$SB_NET/jsdelivr.mode"
-printf 'dns\n' >"$SB_NET/ghfast.mode"
 rc=0
-run_inst || rc=$?
-assert_eq "$rc" "0" "T02: GitHub unavailable, gh-proxy works in auto mode"
-assert_file_contains "$SB_LOG" "source=gh-proxy stage=signature file=SHA256SUMS.sig result=verified" "T02: gh-proxy signature verified"
+run_inst --source jsdelivr || rc=$?
+assert_eq "$rc" "0" "T02: GitHub unavailable, explicit --source jsdelivr works"
+assert_file_contains "$SB_LOG" "source=jsdelivr stage=signature file=SHA256SUMS.sig result=verified" "T02: jsDelivr signature verified"
+assert_file_contains "$SB_ROOT/usr/lib/opkg/status" "Version: 3.2.7" "T02: RouteX 3.2.7 installed via jsDelivr"
 
 # ==============================================================================
-# Test 3: GitHub unavailable, ghfast works (auto mode)
+# Test 3: Explicit --source gh-proxy and ghfast work when GitHub is unavailable
 # ==============================================================================
-setup_case "t03_ghfast_auto"
+setup_case "t03_proxies_explicit"
 printf 'dns\n' >"$SB_NET/github.mode"
-printf 'dns\n' >"$SB_NET/jsdelivr.mode"
-printf 'dns\n' >"$SB_NET/gh-proxy.mode"
 rc=0
-run_inst || rc=$?
-assert_eq "$rc" "0" "T03: GitHub unavailable, ghfast works in auto mode"
-assert_file_contains "$SB_LOG" "source=ghfast stage=signature file=SHA256SUMS.sig result=verified" "T03: ghfast signature verified"
+run_inst --source gh-proxy || rc=$?
+assert_eq "$rc" "0" "T03a: GitHub unavailable, explicit --source gh-proxy works"
+assert_file_contains "$SB_LOG" "source=gh-proxy stage=signature file=SHA256SUMS.sig result=verified" "T03a: gh-proxy signature verified"
+
+setup_case "t03_ghfast_explicit"
+printf 'dns\n' >"$SB_NET/github.mode"
+rc=0
+run_inst --source ghfast || rc=$?
+assert_eq "$rc" "0" "T03b: GitHub unavailable, explicit --source ghfast works"
+assert_file_contains "$SB_LOG" "source=ghfast stage=signature file=SHA256SUMS.sig result=verified" "T03b: ghfast signature verified"
 
 # ==============================================================================
 # Test 4: All proxies & GitHub unavailable, official mirror works
@@ -527,29 +530,27 @@ assert_eq "$rc" "0" "T05: Mirror unavailable, falls back to GitHub"
 assert_file_contains "$SB_LOG" "source=github stage=signature file=SHA256SUMS.sig result=verified" "T05: GitHub signature verified after mirror failure"
 
 # ==============================================================================
-# Test 6: First source returns HTTP 502 -> diagnostic + failover
+# Test 6: First source returns HTTP 502 -> diagnostic + failover to GitHub
 # ==============================================================================
 setup_case "t06_http_502_failover"
 printf '502\n' >"$SB_NET/mirror.mode"
-printf '502\n' >"$SB_NET/jsdelivr.mode"
-printf '502\n' >"$SB_NET/gh-proxy.mode"
 rc=0
 run_inst --mirror https://mirror.routex.test --version 3.2.7 || rc=$?
-assert_eq "$rc" "0" "T06: HTTP 502 on first sources fails over to ghfast"
+assert_eq "$rc" "0" "T06: HTTP 502 on mirror fails over to GitHub"
 assert_file_contains "$SB_LOG" "source=mirror stage=download file=SHA256SUMS error=http_502" "T06: Diagnostic records http_502 on mirror"
-assert_file_contains "$SB_LOG" "source=gh-proxy stage=download file=SHA256SUMS error=http_502" "T06: Diagnostic records http_502 on gh-proxy"
-assert_file_contains "$SB_LOG" "source=ghfast stage=signature file=SHA256SUMS.sig result=verified" "T06: Succeeds on ghfast"
+assert_file_not_contains "$SB_CURL_CALLS" "https://gh-proxy.com/" "T06: Does NOT try gh-proxy in auto mode"
+assert_file_not_contains "$SB_CURL_CALLS" "https://ghfast.top/" "T06: Does NOT try ghfast in auto mode"
+assert_file_contains "$SB_LOG" "source=github stage=signature file=SHA256SUMS.sig result=verified" "T06: Succeeds on GitHub"
 
 # ==============================================================================
-# Test 7: Proxy serves corrupted package -> hard abort, NO failover
+# Test 7: Mirror serves corrupted package -> hard abort, NO failover
 # ==============================================================================
 setup_case "t07_corrupted_pkg_no_failover"
-printf 'dns\n' >"$SB_NET/jsdelivr.mode"
-printf 'CORRUPTED-PAYLOAD\n' >"$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/routex_3.2.7.ipk"
+printf 'CORRUPTED-PAYLOAD\n' >"$SB_NET/mirror/releases/3.2.7/routex_3.2.7.ipk"
 rc=0
-run_inst --version 3.2.7 || rc=$?
-assert_ne "$rc" "0" "T07: Corrupted package from gh-proxy aborts installation"
-assert_file_contains "$SB_LOG" "source=gh-proxy stage=checksum file=routex_3.2.7.ipk error=sha256_mismatch" "T07: Diagnostic reports sha256_mismatch"
+run_inst --mirror https://mirror.routex.test --version 3.2.7 || rc=$?
+assert_ne "$rc" "0" "T07: Corrupted package from mirror aborts installation"
+assert_file_contains "$SB_LOG" "source=mirror stage=checksum file=routex_3.2.7.ipk error=sha256_mismatch" "T07: Diagnostic reports sha256_mismatch"
 assert_file_not_contains "$SB_CURL_CALLS" "https://ghfast.top/" "T07: Does NOT failover to ghfast after SHA-256 mismatch"
 if grep -q '^https://github\.com/' "$SB_CURL_CALLS"; then
 	bad "T07: Does NOT failover to GitHub after SHA-256 mismatch"
@@ -562,31 +563,33 @@ assert_file_not_contains "$SB_EVENTS" "opkg install" "T07: No package installed 
 # Test 8: Missing entry in SHA256SUMS -> hard abort, NO failover
 # ==============================================================================
 setup_case "t08_missing_sha_entry_no_failover"
-printf 'dns\n' >"$SB_NET/jsdelivr.mode"
-grep -v "routex_3.2.7.ipk" "$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS" >"$SB/sums.tmp"
-mv "$SB/sums.tmp" "$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS"
+grep -v "routex_3.2.7.ipk" "$SB_NET/mirror/releases/3.2.7/SHA256SUMS" >"$SB/sums.tmp"
+mv "$SB/sums.tmp" "$SB_NET/mirror/releases/3.2.7/SHA256SUMS"
 sign_manifest "$KEY_DIR/trusted.sec" \
-	"$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
-	"$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	"$SB_NET/mirror/releases/3.2.7/SHA256SUMS" \
+	"$SB_NET/mirror/releases/3.2.7/SHA256SUMS.sig"
 rc=0
-run_inst --version 3.2.7 || rc=$?
+run_inst --mirror https://mirror.routex.test --version 3.2.7 || rc=$?
 assert_ne "$rc" "0" "T08: Missing entry in SHA256SUMS aborts installation"
-assert_file_contains "$SB_LOG" "source=gh-proxy stage=checksum file=routex_3.2.7.ipk error=missing_entry" "T08: Diagnostic reports missing_entry"
-assert_file_not_contains "$SB_CURL_CALLS" "https://ghfast.top/" "T08: Does NOT failover after missing SHA256SUMS entry"
+assert_file_contains "$SB_LOG" "source=mirror stage=checksum file=routex_3.2.7.ipk error=missing_entry" "T08: Diagnostic reports missing_entry"
+if grep -q '^https://github\.com/' "$SB_CURL_CALLS"; then
+	bad "T08: Does NOT failover to GitHub after missing SHA256SUMS entry"
+else
+	ok "T08: Does NOT failover to GitHub after missing SHA256SUMS entry"
+fi
 assert_file_not_contains "$SB_EVENTS" "opkg install" "T08: No package installed on missing SHA256SUMS entry"
 
 # ==============================================================================
 # Test 9: Invalid signature SHA256SUMS.sig -> hard abort, NO failover
 # ==============================================================================
 setup_case "t09_invalid_sig_no_failover"
-printf 'dns\n' >"$SB_NET/jsdelivr.mode"
 sign_manifest "$KEY_DIR/untrusted.sec" \
-	"$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS" \
-	"$SB_NET/gh-proxy/Altwest/routex/releases/download/3.2.7/SHA256SUMS.sig"
+	"$SB_NET/mirror/releases/3.2.7/SHA256SUMS" \
+	"$SB_NET/mirror/releases/3.2.7/SHA256SUMS.sig"
 rc=0
-run_inst --version 3.2.7 || rc=$?
+run_inst --mirror https://mirror.routex.test --version 3.2.7 || rc=$?
 assert_ne "$rc" "0" "T09: Invalid SHA256SUMS.sig aborts installation"
-assert_file_contains "$SB_LOG" "source=gh-proxy stage=signature file=SHA256SUMS.sig error=invalid_signature" "T09: Diagnostic reports invalid_signature"
+assert_file_contains "$SB_LOG" "source=mirror stage=signature file=SHA256SUMS.sig error=invalid_signature" "T09: Diagnostic reports invalid_signature"
 assert_file_not_contains "$SB_CURL_CALLS" "https://ghfast.top/" "T09: Does NOT failover to ghfast after invalid signature"
 if grep -q '^https://github\.com/' "$SB_CURL_CALLS"; then
 	bad "T09: Does NOT failover to GitHub after invalid signature"
@@ -754,13 +757,9 @@ assert_ne "$rc" "0" "T17e: prepare-mirror.sh rejects corrupted artifact (SHA-256
 # ==============================================================================
 for proxy_src in gh-proxy ghfast; do
 	setup_case "t18_html_${proxy_src}"
-	printf 'dns\n' >"$SB_NET/jsdelivr.mode"
-	if [ "$proxy_src" = "ghfast" ]; then
-		printf 'dns\n' >"$SB_NET/gh-proxy.mode"
-	fi
 	printf 'html_pkg\n' >"$SB_NET/${proxy_src}.mode"
 	rc=0
-	run_inst --version 3.2.7 || rc=$?
+	run_inst --source "$proxy_src" --version 3.2.7 || rc=$?
 	assert_ne "$rc" "0" "T18 ($proxy_src): HTML page instead of binary package aborts installation"
 	assert_file_contains "$SB_LOG" "source=$proxy_src stage=checksum file=routex_3.2.7.ipk error=sha256_mismatch" "T18 ($proxy_src): HTML response rejected at SHA-256 check"
 	assert_file_not_contains "$SB_EVENTS" "opkg install" "T18 ($proxy_src): No package installed when proxy returns HTML"

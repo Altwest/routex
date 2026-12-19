@@ -23,6 +23,34 @@ find "$REPO_ROOT/routex/files" -type f -name '*.uc' | sort | while IFS= read -r 
 done
 echo "[PASS] ucode -c passed for all .uc files"
 
+echo "[*] Checking Clash API connection payload filtering..."
+ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" -e '
+let connections = require("diagnostics.connections");
+let payload = {
+	connections: [
+		{ id: "dns-1", metadata: { type: "direct/dns-in", network: "udp" } },
+		{ id: "proxy-1", metadata: { type: "tproxy/tproxy-in", network: "udp" } },
+		{ id: "direct-1", metadata: { type: "direct", network: "tcp" } },
+		{ id: "dns-other", metadata: { type: "direct/dns-out", network: "udp" } },
+		{ id: "missing-metadata" }
+	]
+};
+let filtered = connections.filter_dashboard_payload(payload);
+if (length(filtered.connections) != 4 || filtered.connections[0].id != "proxy-1" ||
+	filtered.connections[1].id != "direct-1" || filtered.connections[2].id != "dns-other" ||
+	filtered.connections[3].id != "missing-metadata") {
+	warn("Connection filter removed a real connection or kept direct/dns-in\n");
+	exit(1);
+}
+if (!connections.is_dashboard_hidden({ metadata: { type: "direct/dns-in", network: "tcp" } }) ||
+	connections.is_dashboard_hidden({ metadata: { type: "direct/dns-in-other" } }) ||
+	connections.is_dashboard_hidden({ metadata: { type: "tproxy/tproxy-in" } })) {
+	warn("Connection filter matching is not exact\n");
+	exit(1);
+}
+print("[PASS] Clash API filters only exact direct/dns-in records\n");
+'
+
 echo "[*] Checking routex-read rejects mutating subcommands and raw config leak..."
 out=$(ucode "$REPO_ROOT/routex/files/usr/bin/routex-read" history_action '{"action":"overlay_backup_create"}' 2>&1 || true)
 case "$out" in
