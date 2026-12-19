@@ -85,6 +85,15 @@ LOCKED=0
 STATE_LOCKED=0
 WORK=""
 
+RECOVER_ROLLBACK=0
+ROLLBACK_PACKAGES_RESTORED=0
+ROLLBACK_CONFIG_RESTORED=0
+ROLLBACK_SERVICE_STARTED=0
+ROLLBACK_HEALTH_CHECK=0
+ROLLBACK_FAILURE_CLASS=""
+ROLLBACK_ROOT_CAUSE=""
+ROLLBACK_DIAG_FILE=""
+
 TRAFIRA_PRESENT=0
 TRAFIRA_WAS_RUNNING=0
 TRAFIRA_WAS_ENABLED=0
@@ -226,9 +235,17 @@ cleanup() {
 		WORK=""
 	fi
 	if [ "$LOCKED" = 1 ]; then
-		lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-		if [ "$lock_pid" = "$$" ]; then
-			safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
+		if acquire_guard_fd9 "${LOCK_DIR}.guard"; then
+			lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+			if [ "$lock_pid" = "$$" ]; then
+				safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
+			fi
+			release_guard_fd9
+		else
+			lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+			if [ "$lock_pid" = "$$" ]; then
+				safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
+			fi
 		fi
 		LOCKED=0
 	fi
@@ -527,7 +544,7 @@ validate_owned_lock_dir() {
 	for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
 		[ -e "$entry" ] || [ -L "$entry" ] || continue
 		name="${entry##*/}"
-		if [ "$name" != "$marker_name" ] || [ -L "$entry" ] || [ ! -f "$entry" ]; then
+		if { [ "$name" != "$marker_name" ] && [ "$name" != "ticks" ]; } || [ -L "$entry" ] || [ ! -f "$entry" ]; then
 			warn "$(t 'Refusing to remove lock directory %s: contains unexpected entry %s' 'Отказ от удаления каталога блокировки %s: обнаружен посторонний объект %s' "$target" "$name")"
 			return 1
 		fi
@@ -542,6 +559,9 @@ safe_rm_owned_lock_dir() {
 	validate_owned_lock_dir "$target" "$marker_name" || return 1
 	if [ -f "$target/$marker_name" ] && [ ! -L "$target/$marker_name" ]; then
 		rm -f -- "$target/$marker_name" || return 1
+	fi
+	if [ -f "$target/ticks" ] && [ ! -L "$target/ticks" ]; then
+		rm -f -- "$target/ticks" || return 1
 	fi
 	rmdir -- "$target"
 }
@@ -662,7 +682,7 @@ validate_state_dir_for_cleanup() {
 		[ -e "$entry" ] || [ -L "$entry" ] || continue
 		name="${entry##*/}"
 		case "$name" in
-		state | state.json)
+		state | state.json | rollback-diagnostics.log)
 			if [ -L "$entry" ] || [ ! -f "$entry" ]; then
 				warn "$(t 'Refusing to remove state directory %s: contains unexpected entry %s' 'Отказ от удаления каталога состояния %s: обнаружен посторонний объект %s' "$target" "$name")"
 				return 1
@@ -671,6 +691,12 @@ validate_state_dir_for_cleanup() {
 		op.lock)
 			validate_rm_target_under "$entry" "$target" || return 1
 			validate_owned_lock_dir "$entry" "owner" || return 1
+			;;
+		op.lock.guard)
+			if [ -L "$entry" ] || [ ! -f "$entry" ]; then
+				warn "$(t 'Refusing to remove state directory %s: contains unexpected entry %s' 'Отказ от удаления каталога состояния %s: обнаружен посторонний объект %s' "$target" "$name")"
+				return 1
+			fi
 			;;
 		rollback)
 			validate_owned_rollback_dir "$entry" "$target" || return 1
@@ -774,6 +800,10 @@ parse_args() {
 			MODE="uninstall"
 			shift
 			;;
+		--recover-rollback)
+			RECOVER_ROLLBACK=1
+			shift
+			;;
 		--purge)
 			PURGE=1
 			shift
@@ -825,6 +855,7 @@ Options:
   --migrate-forkop        Migrate Forkop UCI 2.0.0 installation to RouteX
   --forkop-config <path>  Path to Forkop UCI config file (default: /etc/config/forkop)
   -y, --yes               Proceed without interactive confirmation prompt after preview
+  --recover-rollback      Retry service recovery after fixing configuration in rollback state
   --uninstall             Uninstall RouteX packages
   --purge                 Also remove /etc/config/routex and /etc/routex (with --uninstall)
   --allow-unverified      Skip mandatory SHA256SUMS verification (not recommended)
@@ -868,8 +899,73 @@ EOF
 	fi
 }
 
+proc_pid_state() {
+	local pid="$1"
+	case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ -r "/proc/$pid/status" ] || return 1
+	awk '/^State:/ { print $2; exit }' "/proc/$pid/status" 2>/dev/null
+}
+
+proc_pid_starttime() {
+	local pid="$1"
+	case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ -r "/proc/$pid/stat" ] || return 1
+	awk '{ sub(/^.*\) /, ""); if (NF >= 20 && $20 ~ /^[0-9]+$/) print $20 }' "/proc/$pid/stat" 2>/dev/null
+}
+
+pid_is_live_incarnation() {
+	local pid="$1" expected_ticks="${2:-}" st actual_ticks
+	case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$pid" -gt 1 ] 2>/dev/null || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	st=$(proc_pid_state "$pid" || true)
+	if [ "$st" = "Z" ] || [ "$st" = "X" ]; then
+		return 1
+	fi
+	if [ -n "$expected_ticks" ]; then
+		case "$expected_ticks" in
+		*[!0-9]*) ;;
+		*)
+			actual_ticks=$(proc_pid_starttime "$pid" || true)
+			[ -n "$actual_ticks" ] && [ "$actual_ticks" = "$expected_ticks" ] || return 1
+			;;
+		esac
+	fi
+	return 0
+}
+
+lock_dir_within_grace() {
+	local dir="$1" grace="${2:-5}" mtime now age
+	mtime=$(stat -c %Y "$dir" 2>/dev/null || true)
+	if [ -z "$mtime" ] && command -v ucode >/dev/null 2>&1; then
+		mtime=$(ucode -e 'let s=require("fs").lstat(ARGV[0]); if (s && s.mtime != null) print(s.mtime);' "$dir" 2>/dev/null || true)
+	fi
+	now=$(date +%s 2>/dev/null || true)
+	case "$mtime:$now" in
+	*[!0-9:]* | :* | *:) return 1 ;;
+	esac
+	age=$((now - mtime))
+	[ "$age" -ge 0 ] && [ "$age" -lt "$grace" ]
+}
+
+acquire_guard_fd9() {
+	local guard_file="$1"
+	[ -L "$guard_file" ] && return 1
+	command -v flock >/dev/null 2>&1 || return 0
+	exec 9>>"$guard_file" || return 1
+	flock -w 5 9 2>/dev/null || {
+		exec 9>&- || true
+		return 1
+	}
+	return 0
+}
+
+release_guard_fd9() {
+	exec 9>&- || true
+}
+
 lock() {
-	local pid
+	local pid ticks my_ticks
 	if [ -z "${ROUTEX_LOCK_DIR:-}" ]; then
 		validate_rm_target_under "$LOCK_DIR" "$ROUTEX_ROOT/var/lock" 1 ||
 			fail 1 "$(t 'Refusing unsafe lock directory %s' 'Отказ от небезопасного каталога блокировки %s' "$LOCK_DIR")"
@@ -878,15 +974,38 @@ lock() {
 			fail 1 "$(t 'Refusing unsafe lock directory %s' 'Отказ от небезопасного каталога блокировки %s' "$LOCK_DIR")"
 	fi
 	mkdir -p "${LOCK_DIR%/*}"
+	acquire_guard_fd9 "${LOCK_DIR}.guard" ||
+		fail 1 "$(t 'Failed to acquire lock guard for %s' 'Не удалось получить guard-блокировку для %s' "$LOCK_DIR")"
 	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-		pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+		ticks=$(sed -n '1p' "$LOCK_DIR/ticks" 2>/dev/null || true)
+		if [ -n "$pid" ] && pid_is_live_incarnation "$pid" "$ticks"; then
+			release_guard_fd9
 			fail 1 "$(t 'Another installer is already running (PID %s)' 'Другой установщик уже запущен (PID %s)' "$pid")"
 		fi
-		safe_rm_rf_lock_dir "$LOCK_DIR" || fail 1 "$(t 'Failed to clear stale lock %s' 'Не удалось очистить устаревшую блокировку %s' "$LOCK_DIR")"
-		mkdir "$LOCK_DIR" || fail 1 "$(t 'Failed to acquire lock %s' 'Не удалось занять блокировку %s' "$LOCK_DIR")"
+		case "$pid" in
+		'' | *[!0-9]*)
+			if [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ] && lock_dir_within_grace "$LOCK_DIR" 5; then
+				release_guard_fd9
+				fail 1 "$(t 'Another installer is initializing lock %s' 'Другой установщик инициализирует блокировку %s' "$LOCK_DIR")"
+			fi
+			;;
+		esac
+		if ! safe_rm_rf_lock_dir "$LOCK_DIR"; then
+			release_guard_fd9
+			fail 1 "$(t 'Failed to clear stale lock %s' 'Не удалось очистить устаревшую блокировку %s' "$LOCK_DIR")"
+		fi
+		if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+			release_guard_fd9
+			fail 1 "$(t 'Failed to acquire lock %s' 'Не удалось занять блокировку %s' "$LOCK_DIR")"
+		fi
 	fi
-	echo "$$" >"$LOCK_DIR/pid"
+	printf '%s\n' "$$" >"$LOCK_DIR/pid"
+	my_ticks=$(proc_pid_starttime "$$" || true)
+	if [ -n "$my_ticks" ]; then
+		printf '%s\n' "$my_ticks" >"$LOCK_DIR/ticks"
+	fi
+	release_guard_fd9
 	LOCKED=1
 }
 
@@ -1042,7 +1161,7 @@ http_get() {
 			rm -f "$errf" 2>/dev/null || true
 			return 0
 		fi
-		code=$(sed -n 's/.*ERROR \([0-9][0-9][0-9]\).*/\1/p' "$errf" 2>/dev/null | head -n 1 || true)
+		code=$(sed -n -e 's/.*ERROR \([0-9][0-9][0-9]\).*/\1/p' -e 's/.*HTTP error \([0-9][0-9][0-9]\).*/\1/p' "$errf" 2>/dev/null | head -n 1 || true)
 		if [ -n "$code" ]; then
 			LAST_FETCH_ERROR="http_$code"
 		elif grep -qi 'bad address\|unable to resolve\|name or service' "$errf" 2>/dev/null; then
@@ -3097,40 +3216,74 @@ update_state_dir() {
 }
 
 acquire_state_lock() {
-	local sdir lockdir pid
+	local sdir lockdir owner_line role pid ticks my_ticks my_owner
 	sdir=$(update_state_dir)
 	validate_state_dir_path "$sdir" ||
 		fail 1 "$(t 'Refusing unsafe update state directory %s' 'Отказ от небезопасного каталога состояния обновления %s' "$sdir")"
 	mkdir -p "$sdir"
 	lockdir="$sdir/op.lock"
+	my_ticks=$(proc_pid_starttime "$$" || true)
+	if [ -n "$my_ticks" ]; then
+		my_owner="cli:$$:$my_ticks"
+	else
+		my_owner="cli:$$"
+	fi
+	acquire_guard_fd9 "${lockdir}.guard" ||
+		fail 1 "$(t 'Failed to acquire update-state lock guard' 'Не удалось получить guard-блокировку update-state')"
 	if mkdir "$lockdir" 2>/dev/null; then
-		printf 'cli:%s\n' "$$" >"$lockdir/owner"
+		printf '%s\n' "$my_owner" >"$lockdir/owner"
+		release_guard_fd9
 		STATE_LOCKED=1
 		return 0
 	fi
-	if [ -f "$lockdir/owner" ]; then
-		pid=$(cut -d: -f2 "$lockdir/owner" 2>/dev/null || true)
-		if [ "$pid" = "$$" ]; then
-			STATE_LOCKED=1
-			return 0
-		fi
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-			fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$(cat "$lockdir/owner" 2>/dev/null)" "$lockdir")"
-		fi
+	owner_line=$(sed -n '1p' "$lockdir/owner" 2>/dev/null || true)
+	role=$(printf '%s' "$owner_line" | cut -d: -f1)
+	pid=$(printf '%s' "$owner_line" | cut -d: -f2)
+	ticks=$(printf '%s' "$owner_line" | cut -d: -f3)
+	if [ "$role" = "cli" ] && [ "$pid" = "$$" ] && { [ -z "$ticks" ] || [ "$ticks" = "$my_ticks" ]; }; then
+		release_guard_fd9
+		STATE_LOCKED=1
+		return 0
 	fi
-	safe_rm_rf_op_lock "$lockdir" "$sdir" || fail 1 "$(t 'Failed to clear stale update-state lock' 'Не удалось очистить устаревшую блокировку update-state')"
-	mkdir "$lockdir" 2>/dev/null || fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
-	printf 'cli:%s\n' "$$" >"$lockdir/owner"
+	if [ -n "$pid" ] && pid_is_live_incarnation "$pid" "$ticks"; then
+		release_guard_fd9
+		fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$owner_line" "$lockdir")"
+	fi
+	case "$pid" in
+	'' | *[!0-9]*)
+		if [ -d "$lockdir" ] && [ ! -L "$lockdir" ] && lock_dir_within_grace "$lockdir" 5; then
+			release_guard_fd9
+			fail 1 "$(t 'Another update operation is initializing %s' 'Другая операция обновления инициализирует %s' "$lockdir")"
+		fi
+		;;
+	esac
+	if ! safe_rm_rf_op_lock "$lockdir" "$sdir"; then
+		release_guard_fd9
+		fail 1 "$(t 'Failed to clear stale update-state lock' 'Не удалось очистить устаревшую блокировку update-state')"
+	fi
+	if ! mkdir "$lockdir" 2>/dev/null; then
+		release_guard_fd9
+		fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
+	fi
+	printf '%s\n' "$my_owner" >"$lockdir/owner"
+	release_guard_fd9
 	STATE_LOCKED=1
 }
 
 release_state_lock() {
-	local sdir owner
+	local sdir owner role pid ticks my_ticks
 	[ "${STATE_LOCKED:-0}" = 1 ] || return 0
 	sdir=$(update_state_dir)
-	owner=$(cat "$sdir/op.lock/owner" 2>/dev/null || true)
-	if [ "$owner" = "cli:$$" ]; then
-		safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
+	my_ticks=$(proc_pid_starttime "$$" || true)
+	if acquire_guard_fd9 "$sdir/op.lock.guard"; then
+		owner=$(sed -n '1p' "$sdir/op.lock/owner" 2>/dev/null || true)
+		role=$(printf '%s' "$owner" | cut -d: -f1)
+		pid=$(printf '%s' "$owner" | cut -d: -f2)
+		ticks=$(printf '%s' "$owner" | cut -d: -f3)
+		if [ "$role" = "cli" ] && [ "$pid" = "$$" ] && { [ -z "$ticks" ] || [ "$ticks" = "$my_ticks" ]; }; then
+			safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
+		fi
+		release_guard_fd9
 	fi
 	STATE_LOCKED=0
 }
@@ -3158,6 +3311,13 @@ write_update_state() {
 		printf 'STATE_CFG_BACKUP=%s\n' "${ROLLBACK_CFG_BACKUP:-}"
 		printf 'STATE_CORE_VARIANT=%s\n' "${ROLLBACK_CORE_VARIANT:-}"
 		printf 'STATE_CORE_VERSION=%s\n' "${ROLLBACK_CORE_VERSION:-}"
+		printf 'STATE_PACKAGES_RESTORED=%s\n' "${ROLLBACK_PACKAGES_RESTORED:-0}"
+		printf 'STATE_CONFIG_RESTORED=%s\n' "${ROLLBACK_CONFIG_RESTORED:-0}"
+		printf 'STATE_SERVICE_STARTED=%s\n' "${ROLLBACK_SERVICE_STARTED:-0}"
+		printf 'STATE_HEALTH_CHECK=%s\n' "${ROLLBACK_HEALTH_CHECK:-0}"
+		printf 'STATE_FAILURE_CLASS=%s\n' "${ROLLBACK_FAILURE_CLASS:-}"
+		printf 'STATE_ROOT_CAUSE=%s\n' "${ROLLBACK_ROOT_CAUSE:-}"
+		printf 'STATE_DIAG_FILE=%s\n' "${ROLLBACK_DIAG_FILE:-}"
 		printf 'STATE_TRAFIRA_PRESENT=%s\n' "${TRAFIRA_PRESENT:-0}"
 		printf 'STATE_TRAFIRA_INSTALLED_PKGS=%s\n' "${TRAFIRA_INSTALLED_PKGS:-}"
 		printf 'STATE_TRAFIRA_WAS_RUNNING=%s\n' "${TRAFIRA_WAS_RUNNING:-0}"
@@ -3206,13 +3366,13 @@ clear_update_state() {
 		return 0
 	fi
 
-	for entry in "$sdir/state" "$sdir/state.json"; do
+	for entry in "$sdir/state" "$sdir/state.json" "$sdir/rollback-diagnostics.log"; do
 		if [ ! -f "$entry" ] || [ -L "$entry" ]; then
 			continue
 		fi
 		rm -f -- "$entry" 2>/dev/null || true
 	done
-	if [ -e "$sdir/state" ] || [ -e "$sdir/state.json" ]; then
+	if [ -e "$sdir/state" ] || [ -e "$sdir/state.json" ] || [ -e "$sdir/rollback-diagnostics.log" ]; then
 		warn "$(t 'Failed to remove update state directory %s' 'Не удалось удалить каталог состояния обновления %s' "$sdir")"
 		return 1
 	fi
@@ -3226,6 +3386,9 @@ clear_update_state() {
 	done
 	if [ -d "$sdir/op.lock" ] && [ ! -L "$sdir/op.lock" ]; then
 		safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
+	fi
+	if [ -f "$sdir/op.lock.guard" ] && [ ! -L "$sdir/op.lock.guard" ]; then
+		rm -f -- "$sdir/op.lock.guard" 2>/dev/null || true
 	fi
 	if [ ! -d "$sdir/op.lock" ]; then
 		STATE_LOCKED=0
@@ -3272,6 +3435,9 @@ recover_interrupted_update() {
 	local STATE_WAS_RUNNING=0 STATE_WAS_ENABLED=0
 	local STATE_PKG_BACKEND="" STATE_PKG_APP="" STATE_PKG_I18N=""
 	local STATE_CFG_BACKUP="" STATE_CORE_VARIANT="" STATE_CORE_VERSION=""
+	local STATE_PACKAGES_RESTORED=0 STATE_CONFIG_RESTORED=0
+	local STATE_SERVICE_STARTED=0 STATE_HEALTH_CHECK=0
+	local STATE_FAILURE_CLASS="" STATE_ROOT_CAUSE="" STATE_DIAG_FILE=""
 	local STATE_TRAFIRA_PRESENT=0 STATE_TRAFIRA_INSTALLED_PKGS=""
 	local STATE_TRAFIRA_WAS_RUNNING=0 STATE_TRAFIRA_WAS_ENABLED=0
 	local STATE_TRAFIRA_STOPPED=0 STATE_TRAFIRA_REMOVED_PKGS=0
@@ -3305,6 +3471,21 @@ recover_interrupted_update() {
 		STATE_WAS_RUNNING=$(sed -n 's/.*"was_running"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$jfile" | head -n 1)
 		STATE_WAS_ENABLED="$STATE_WAS_RUNNING"
 		STATE_CFG_BACKUP=$(sed -n 's/.*"backup_config"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_PACKAGES_RESTORED=$(sed -n 's/.*"packages_restored"[[:space:]]*:[[:space:]]*\([a-z0-9]*\).*/\1/p' "$jfile" | head -n 1)
+		[ "$STATE_PACKAGES_RESTORED" = "true" ] && STATE_PACKAGES_RESTORED=1
+		[ "$STATE_PACKAGES_RESTORED" = "1" ] || STATE_PACKAGES_RESTORED=0
+		STATE_CONFIG_RESTORED=$(sed -n 's/.*"config_restored"[[:space:]]*:[[:space:]]*\([a-z0-9]*\).*/\1/p' "$jfile" | head -n 1)
+		[ "$STATE_CONFIG_RESTORED" = "true" ] && STATE_CONFIG_RESTORED=1
+		[ "$STATE_CONFIG_RESTORED" = "1" ] || STATE_CONFIG_RESTORED=0
+		STATE_SERVICE_STARTED=$(sed -n 's/.*"service_started"[[:space:]]*:[[:space:]]*\([a-z0-9]*\).*/\1/p' "$jfile" | head -n 1)
+		[ "$STATE_SERVICE_STARTED" = "true" ] && STATE_SERVICE_STARTED=1
+		[ "$STATE_SERVICE_STARTED" = "1" ] || STATE_SERVICE_STARTED=0
+		STATE_HEALTH_CHECK=$(sed -n 's/.*"health_check"[[:space:]]*:[[:space:]]*\([a-z0-9]*\).*/\1/p' "$jfile" | head -n 1)
+		[ "$STATE_HEALTH_CHECK" = "true" ] && STATE_HEALTH_CHECK=1
+		[ "$STATE_HEALTH_CHECK" = "1" ] || STATE_HEALTH_CHECK=0
+		STATE_FAILURE_CLASS=$(sed -n 's/.*"failure_class"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_ROOT_CAUSE=$(sed -n 's/.*"root_cause"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
+		STATE_DIAG_FILE=$(sed -n 's/.*"diag_file"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$jfile" | head -n 1)
 		[ -f "$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_BACKEND="$sdir/rollback/routex_${STATE_OLD_VER}.${EXT}"
 		[ -f "$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_APP="$sdir/rollback/luci-app-routex_${STATE_OLD_VER}.${EXT}"
 		[ -f "$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}" ] && STATE_PKG_I18N="$sdir/rollback/luci-i18n-routex-ru_${STATE_OLD_VER}.${EXT}"
@@ -3325,6 +3506,13 @@ recover_interrupted_update() {
 			STATE_CFG_BACKUP) STATE_CFG_BACKUP="$val" ;;
 			STATE_CORE_VARIANT) STATE_CORE_VARIANT="$val" ;;
 			STATE_CORE_VERSION) STATE_CORE_VERSION="$val" ;;
+			STATE_PACKAGES_RESTORED) STATE_PACKAGES_RESTORED="$val" ;;
+			STATE_CONFIG_RESTORED) STATE_CONFIG_RESTORED="$val" ;;
+			STATE_SERVICE_STARTED) STATE_SERVICE_STARTED="$val" ;;
+			STATE_HEALTH_CHECK) STATE_HEALTH_CHECK="$val" ;;
+			STATE_FAILURE_CLASS) STATE_FAILURE_CLASS="$val" ;;
+			STATE_ROOT_CAUSE) STATE_ROOT_CAUSE="$val" ;;
+			STATE_DIAG_FILE) STATE_DIAG_FILE="$val" ;;
 			STATE_TRAFIRA_PRESENT) STATE_TRAFIRA_PRESENT="$val" ;;
 			STATE_TRAFIRA_INSTALLED_PKGS) STATE_TRAFIRA_INSTALLED_PKGS="$val" ;;
 			STATE_TRAFIRA_WAS_RUNNING) STATE_TRAFIRA_WAS_RUNNING="$val" ;;
@@ -3364,6 +3552,48 @@ recover_interrupted_update() {
 			fail 1 "$(t 'Failed to clear stale update state directory %s; aborting before modifying system' 'Не удалось очистить устаревший каталог состояния %s; операция прервана до изменения системы' "$sdir")"
 		fi
 		return 0
+		;;
+	rollback_failed_config | rollback_failed_service)
+		ROLLBACK_READY="${STATE_ROUTEX_ROLLBACK_READY:-1}"
+		ROLLBACK_DIR="$sdir/rollback"
+		ROLLBACK_OLD_VER="$STATE_OLD_VER"
+		ROLLBACK_PKG_BACKEND="$STATE_PKG_BACKEND"
+		ROLLBACK_PKG_APP="$STATE_PKG_APP"
+		ROLLBACK_PKG_I18N="$STATE_PKG_I18N"
+		ROLLBACK_CFG_BACKUP="$STATE_CFG_BACKUP"
+		ROLLBACK_CORE_VARIANT="$STATE_CORE_VARIANT"
+		ROLLBACK_CORE_VERSION="$STATE_CORE_VERSION"
+		ROLLBACK_PACKAGES_RESTORED="${STATE_PACKAGES_RESTORED:-0}"
+		ROLLBACK_CONFIG_RESTORED="${STATE_CONFIG_RESTORED:-0}"
+		ROLLBACK_SERVICE_STARTED="${STATE_SERVICE_STARTED:-0}"
+		ROLLBACK_HEALTH_CHECK="${STATE_HEALTH_CHECK:-0}"
+		ROLLBACK_FAILURE_CLASS="${STATE_FAILURE_CLASS:-config_validation}"
+		ROLLBACK_ROOT_CAUSE="${STATE_ROOT_CAUSE:-}"
+		ROLLBACK_DIAG_FILE="${STATE_DIAG_FILE:-$sdir/rollback-diagnostics.log}"
+		UPDATE_WAS_RUNNING="${STATE_WAS_RUNNING:-1}"
+		UPDATE_WAS_ENABLED="${STATE_WAS_ENABLED:-1}"
+
+		local cur_be_ver=""
+		cur_be_ver=$(pkg_installed_version "routex")
+		if [ -n "$ROLLBACK_OLD_VER" ] && [ "$cur_be_ver" = "$ROLLBACK_OLD_VER" ]; then
+			ROLLBACK_PACKAGES_RESTORED=1
+		fi
+
+		if [ "$RECOVER_ROLLBACK" != 1 ]; then
+			warn "$(t 'Previous rollback already restored RouteX %s packages, but service startup failed (phase: %s); skipping repeat rollback loop' 'Предыдущий откат уже восстановил пакеты RouteX %s, но запуск сервиса не удался (этап: %s); повторный цикл отката пропущен' "${ROLLBACK_OLD_VER:-unknown}" "$STATE_PHASE")"
+			report_recoverable_rollback_state "$STATE_PHASE" "$sdir"
+			release_state_lock
+			fail 4 "$(t 'Rollback is awaiting configuration fix (phase: %s); run %s after fixing configuration' 'Откат ожидает исправления конфигурации (этап: %s); выполните %s после исправления конфигурации' "$STATE_PHASE" "sh install.sh --recover-rollback")"
+		fi
+
+		info "$(t 'Retrying service recovery for RouteX %s without reinstalling packages or overwriting user configuration' 'Повторная попытка восстановления сервиса RouteX %s без переустановки пакетов и перезаписи пользовательской конфигурации' "${ROLLBACK_OLD_VER:-unknown}")"
+		rollback_failed_update "Retry service recovery from phase $STATE_PHASE" "$UPDATE_WAS_RUNNING" "$UPDATE_WAS_ENABLED" 1
+		if [ "${ROLLBACK_CONFIRMED:-0}" = 1 ]; then
+			info "$(t 'Rollback recovery completed; RouteX %s is running and healthy' 'Восстановление после отката завершено; RouteX %s запущен и исправен' "${ROLLBACK_OLD_VER:-unknown}")"
+			return 2
+		fi
+		release_state_lock
+		fail 4 "$(t 'Service recovery still failing after configuration retry; rollback materials preserved in %s' 'Восстановление сервиса по-прежнему не проходит; материалы отката сохранены в %s' "$sdir")"
 		;;
 	trafira_migrating | trafira_removed | forkop_migrating | forkop_removed | installing | backend_installed | rolling_back)
 		local prev_label="${STATE_OLD_VER:-}"
@@ -3545,16 +3775,129 @@ pkg_install_rollback_files() {
 	fi
 }
 
+is_service_noise_line() {
+	local line="$1"
+	case "$line" in
+	"" | *"ubus:"*"Not found"* | *"ubus "*"Not found"* | *"Command failed: Not found"* | *"udhcpc: no lease"* | *"udhcpc: sending discover"* | *"udhcpc: started"* | *"udhcpc: broadcasting"*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+classify_service_failure() {
+	local out_file="$1" default_class="${2:-service_start}"
+	local line clean_line config_cause="" generic_cause="" saw_noise=0
+
+	ROLLBACK_FAILURE_CLASS="$default_class"
+	ROLLBACK_ROOT_CAUSE=""
+
+	if [ -n "$out_file" ] && [ -s "$out_file" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			clean_line=$(printf '%s' "$line" | tr '\r\t' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+			[ -n "$clean_line" ] || continue
+			if is_service_noise_line "$clean_line"; then
+				saw_noise=1
+				continue
+			fi
+			if [ -z "$config_cause" ] && printf '%s\n' "$clean_line" | grep -Eqi '(validation|invalid|config|configuration|subscription|own section|own rule|circular|detour|uci|parse error|syntax error|section |cannot download|self-referen|oversecure|duplicate|missing required|schema)'; then
+				config_cause="$clean_line"
+				break
+			fi
+			if [ -z "$generic_cause" ] && printf '%s\n' "$clean_line" | grep -Eqi '(error|failed|fatal|denied|cannot|unable|not running|not applied|missing|refus)'; then
+				generic_cause="$clean_line"
+			fi
+		done <"$out_file"
+	fi
+
+	if [ -n "$config_cause" ]; then
+		ROLLBACK_FAILURE_CLASS="config_validation"
+		ROLLBACK_ROOT_CAUSE=$(printf '%s' "$config_cause" | tr '\r\n' '  ' | cut -c 1-240)
+	elif [ -n "$generic_cause" ]; then
+		ROLLBACK_FAILURE_CLASS="$default_class"
+		ROLLBACK_ROOT_CAUSE=$(printf '%s' "$generic_cause" | tr '\r\n' '  ' | cut -c 1-240)
+	elif [ "$saw_noise" = 1 ]; then
+		ROLLBACK_FAILURE_CLASS="$default_class"
+		ROLLBACK_ROOT_CAUSE="Service did not become healthy (unclassified runtime failure; background ubus/udhcpc notices excluded)"
+	elif [ "$default_class" = "health_check" ]; then
+		ROLLBACK_FAILURE_CLASS="health_check"
+		ROLLBACK_ROOT_CAUSE="RouteX service failed post-rollback health check"
+	else
+		ROLLBACK_FAILURE_CLASS="service_start"
+		ROLLBACK_ROOT_CAUSE="RouteX service failed to start after rollback"
+	fi
+}
+
+save_rollback_diagnostics() {
+	local phase="$1" orig_reason="$2" svc_out="$3"
+	local sdir dfile
+	sdir=$(update_state_dir)
+	mkdir -p "$sdir" 2>/dev/null || return 1
+	dfile="$sdir/rollback-diagnostics.log"
+	{
+		printf 'timestamp=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%s' 2>/dev/null || echo unknown)"
+		printf 'phase=%s\n' "$phase"
+		printf 'old_version=%s\n' "${ROLLBACK_OLD_VER:-}"
+		printf 'target_version=%s\n' "${VERSION:-}"
+		printf 'orig_reason=%s\n' "$orig_reason"
+		printf 'packages_restored=%s\n' "${ROLLBACK_PACKAGES_RESTORED:-0}"
+		printf 'config_restored=%s\n' "${ROLLBACK_CONFIG_RESTORED:-0}"
+		printf 'service_started=%s\n' "${ROLLBACK_SERVICE_STARTED:-0}"
+		printf 'health_check=%s\n' "${ROLLBACK_HEALTH_CHECK:-0}"
+		printf 'failure_class=%s\n' "${ROLLBACK_FAILURE_CLASS:-}"
+		printf 'root_cause=%s\n' "${ROLLBACK_ROOT_CAUSE:-}"
+		printf 'recovery_command=sh install.sh --recover-rollback\n'
+		printf '\n--- service output ---\n'
+		if [ -n "$svc_out" ] && [ -s "$svc_out" ]; then
+			cat "$svc_out"
+		else
+			printf '(no service output captured)\n'
+		fi
+		if [ -n "${LOG:-}" ] && [ -s "$LOG" ]; then
+			printf '\n--- installer log tail ---\n'
+			tail -n 60 "$LOG" 2>/dev/null || true
+		fi
+	} >"$dfile" 2>/dev/null || return 1
+	chmod 0600 "$dfile" 2>/dev/null || true
+	ROLLBACK_DIAG_FILE="$dfile"
+	return 0
+}
+
+report_recoverable_rollback_state() {
+	local phase="$1" sdir="$2"
+	local diag_path="${ROLLBACK_DIAG_FILE:-$sdir/rollback-diagnostics.log}"
+	warn "$(t 'Rollback status (%s): packages_restored=%s config_restored=%s service_started=%s health_check=%s' 'Статус отката (%s): packages_restored=%s config_restored=%s service_started=%s health_check=%s' "$phase" "${ROLLBACK_PACKAGES_RESTORED:-0}" "${ROLLBACK_CONFIG_RESTORED:-0}" "${ROLLBACK_SERVICE_STARTED:-0}" "${ROLLBACK_HEALTH_CHECK:-0}")"
+	if [ "${ROLLBACK_PACKAGES_RESTORED:-0}" = 1 ] && [ -n "${ROLLBACK_OLD_VER:-}" ]; then
+		info "$(t 'Confirmed previous RouteX %s packages are installed; no factory reset is required' 'Подтверждено: пакеты предыдущей версии RouteX %s уже установлены; заводской сброс не требуется' "$ROLLBACK_OLD_VER")"
+	fi
+	if [ -n "${ROLLBACK_ROOT_CAUSE:-}" ]; then
+		warn "$(t 'Root cause (%s): %s' 'Первопричина (%s): %s' "${ROLLBACK_FAILURE_CLASS:-unknown}" "$ROLLBACK_ROOT_CAUSE")"
+	fi
+	info "$(t 'Rollback state and diagnostics preserved in %s (diagnostics: %s)' 'Состояние отката и диагностические материалы сохранены в %s (диагностика: %s)' "$sdir" "$diag_path")"
+	info "$(t 'Fix the configuration error in /etc/config/routex and retry recovery with: sh install.sh --recover-rollback' 'Исправьте ошибку конфигурации в /etc/config/routex и повторите восстановление командой: sh install.sh --recover-rollback')"
+}
+
 rollback_failed_update() {
-	local orig_reason="$1" was_running="$2" was_enabled="$3"
+	local orig_reason="$1" was_running="$2" was_enabled="$3" preserve_user_config="${4:-0}"
 	local rb_ok=1 pkgs_already_match=0 pre_be_ver="" pre_app_ver="" pre_i18n_ver=""
+	local svc_out="" rb_final_phase="" sdir=""
 
 	ROLLBACK_CONFIRMED=0
+	ROLLBACK_PACKAGES_RESTORED=0
+	ROLLBACK_CONFIG_RESTORED=0
+	ROLLBACK_SERVICE_STARTED=0
+	ROLLBACK_HEALTH_CHECK=0
+	ROLLBACK_FAILURE_CLASS=""
+	ROLLBACK_ROOT_CAUSE=""
+	ROLLBACK_DIAG_FILE=""
 	[ "${ROLLBACK_READY:-0}" = 1 ] || return 0
+	sdir=$(update_state_dir)
 
-	if ! write_update_state "rolling_back"; then
-		warn "$(t 'Failed to record rolling_back state in update journal; preserving rollback materials' 'Не удалось записать этап rolling_back в журнал состояния; материалы отката будут сохранены')"
-		rb_ok=0
+	if [ "$preserve_user_config" != 1 ]; then
+		if ! write_update_state "rolling_back"; then
+			warn "$(t 'Failed to record rolling_back state in update journal; preserving rollback materials' 'Не удалось записать этап rolling_back в журнал состояния; материалы отката будут сохранены')"
+			rb_ok=0
+		fi
 	fi
 	warn "$(t 'Original update error: %s' 'Исходная ошибка обновления: %s' "$orig_reason")"
 	warn "$(t 'Rolling back RouteX to previous version %s' 'Откат RouteX к предыдущей версии %s' "$ROLLBACK_OLD_VER")"
@@ -3570,23 +3913,24 @@ rollback_failed_update() {
 		fi
 	fi
 
+	local pkgs_ok=1
 	if [ "$pkgs_already_match" = 1 ]; then
 		log "info: RouteX packages already match previous version $ROLLBACK_OLD_VER; skipping reinstall"
 	elif [ "$PM" = "apk" ]; then
 		if [ -n "$ROLLBACK_PKG_APP" ] && [ -n "$ROLLBACK_PKG_I18N" ]; then
-			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" "$ROLLBACK_PKG_I18N" || pkgs_ok=0
 		elif [ -n "$ROLLBACK_PKG_APP" ]; then
-			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" "$ROLLBACK_PKG_APP" || pkgs_ok=0
 		else
-			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" || rb_ok=0
+			pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND" || pkgs_ok=0
 		fi
 	else
 		if ! pkg_install_rollback_files "$ROLLBACK_PKG_BACKEND"; then
-			rb_ok=0
+			pkgs_ok=0
 		fi
 		if [ -n "$ROLLBACK_PKG_APP" ]; then
 			if ! pkg_install_rollback_files "$ROLLBACK_PKG_APP"; then
-				rb_ok=0
+				pkgs_ok=0
 			fi
 		fi
 		if [ -n "$ROLLBACK_PKG_I18N" ]; then
@@ -3597,33 +3941,48 @@ rollback_failed_update() {
 	if [ -n "$ROLLBACK_OLD_VER" ]; then
 		local cur_be_ver cur_app_ver
 		cur_be_ver=$(pkg_installed_version "routex")
-		if [ -n "$cur_be_ver" ] && [ "$cur_be_ver" != "$ROLLBACK_OLD_VER" ]; then
-			warn "$(t 'Rollback verification failed: routex is still %s instead of %s' 'Проверка отката не пройдена: routex остался %s вместо %s' "$cur_be_ver" "$ROLLBACK_OLD_VER")"
-			rb_ok=0
+		if [ -z "$cur_be_ver" ] || [ "$cur_be_ver" != "$ROLLBACK_OLD_VER" ]; then
+			warn "$(t 'Rollback verification failed: routex is still %s instead of %s' 'Проверка отката не пройдена: routex остался %s вместо %s' "${cur_be_ver:-missing}" "$ROLLBACK_OLD_VER")"
+			pkgs_ok=0
 		fi
 		if [ -n "$ROLLBACK_PKG_APP" ]; then
 			cur_app_ver=$(pkg_installed_version "luci-app-routex")
-			if [ -n "$cur_app_ver" ] && [ "$cur_app_ver" != "$ROLLBACK_OLD_VER" ]; then
-				warn "$(t 'Rollback verification failed: luci-app-routex is still %s instead of %s' 'Проверка отката не пройдена: luci-app-routex остался %s вместо %s' "$cur_app_ver" "$ROLLBACK_OLD_VER")"
-				rb_ok=0
+			if [ -z "$cur_app_ver" ] || [ "$cur_app_ver" != "$ROLLBACK_OLD_VER" ]; then
+				warn "$(t 'Rollback verification failed: luci-app-routex is still %s instead of %s' 'Проверка отката не пройдена: luci-app-routex остался %s вместо %s' "${cur_app_ver:-missing}" "$ROLLBACK_OLD_VER")"
+				pkgs_ok=0
 			fi
 		fi
 	fi
+	if [ "$pkgs_ok" = 1 ]; then
+		ROLLBACK_PACKAGES_RESTORED=1
+	else
+		rb_ok=0
+	fi
 
-	if [ -n "$ROLLBACK_CFG_BACKUP" ] && [ -s "$ROLLBACK_CFG_BACKUP" ]; then
-		if cp -f "$ROLLBACK_CFG_BACKUP" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
-			chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
-		else
-			rb_ok=0
+	local cfg_ok=1
+	if [ "$preserve_user_config" = 1 ]; then
+		log "info: Preserving user-modified /etc/config/routex during recovery retry"
+	else
+		if [ -n "$ROLLBACK_CFG_BACKUP" ] && [ -s "$ROLLBACK_CFG_BACKUP" ]; then
+			if cp -f "$ROLLBACK_CFG_BACKUP" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+				chmod 0600 "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null || true
+			else
+				cfg_ok=0
+			fi
+		fi
+		if [ -n "$ROLLBACK_CORE_VARIANT" ] && [ -f "$ROLLBACK_CORE_VARIANT" ]; then
+			mkdir -p "$ROUTEX_ROOT/etc/routex"
+			cp -f "$ROLLBACK_CORE_VARIANT" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || cfg_ok=0
+		fi
+		if [ -n "$ROLLBACK_CORE_VERSION" ] && [ -f "$ROLLBACK_CORE_VERSION" ]; then
+			mkdir -p "$ROUTEX_ROOT/etc/routex"
+			cp -f "$ROLLBACK_CORE_VERSION" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || cfg_ok=0
 		fi
 	fi
-	if [ -n "$ROLLBACK_CORE_VARIANT" ] && [ -f "$ROLLBACK_CORE_VARIANT" ]; then
-		mkdir -p "$ROUTEX_ROOT/etc/routex"
-		cp -f "$ROLLBACK_CORE_VARIANT" "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || rb_ok=0
-	fi
-	if [ -n "$ROLLBACK_CORE_VERSION" ] && [ -f "$ROLLBACK_CORE_VERSION" ]; then
-		mkdir -p "$ROUTEX_ROOT/etc/routex"
-		cp -f "$ROLLBACK_CORE_VERSION" "$ROUTEX_ROOT/etc/routex/sing-box-version" 2>/dev/null || rb_ok=0
+	if [ "$cfg_ok" = 1 ]; then
+		ROLLBACK_CONFIG_RESTORED=1
+	else
+		rb_ok=0
 	fi
 
 	rm -f "$ROUTEX_ROOT/var/luci-indexcache"* "$ROUTEX_ROOT/tmp/luci-indexcache"*
@@ -3639,12 +3998,33 @@ rollback_failed_update() {
 			"$ROUTEX_ROOT/etc/init.d/routex" disable >>"$LOG" 2>&1 || true
 		fi
 		if [ "$was_running" = 1 ]; then
-			if ! "$ROUTEX_ROOT/etc/init.d/routex" restart >>"$LOG" 2>&1 || ! verify_service_health; then
+			svc_out=$(mktemp "${WORK:-/tmp}/routex-rb-svc.XXXXXX" 2>/dev/null || printf '%s/routex-rb-svc.%s' "${WORK:-/tmp}" "$$")
+			if "$ROUTEX_ROOT/etc/init.d/routex" restart >"$svc_out" 2>&1; then
+				cat "$svc_out" >>"$LOG" 2>/dev/null || true
+				ROLLBACK_SERVICE_STARTED=1
+				if verify_service_health; then
+					ROLLBACK_HEALTH_CHECK=1
+				else
+					ROLLBACK_HEALTH_CHECK=0
+					rb_ok=0
+					classify_service_failure "$svc_out" "health_check"
+				fi
+			else
+				cat "$svc_out" >>"$LOG" 2>/dev/null || true
+				ROLLBACK_SERVICE_STARTED=0
+				ROLLBACK_HEALTH_CHECK=0
 				rb_ok=0
+				classify_service_failure "$svc_out" "service_start"
 			fi
 		else
 			"$ROUTEX_ROOT/etc/init.d/routex" stop >>"$LOG" 2>&1 || true
+			ROLLBACK_SERVICE_STARTED=1
+			ROLLBACK_HEALTH_CHECK=1
 		fi
+	else
+		rb_ok=0
+		ROLLBACK_FAILURE_CLASS="service_start"
+		ROLLBACK_ROOT_CAUSE="/etc/init.d/routex is missing after rollback"
 	fi
 
 	if [ "$rb_ok" = 1 ]; then
@@ -3655,14 +4035,30 @@ rollback_failed_update() {
 			fi
 		fi
 		if [ "$ROLLBACK_CONFIRMED" = 1 ]; then
-			info "$(t 'Rollback result: restored RouteX %s and verified previous state' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено' "$ROLLBACK_OLD_VER")"
+			info "$(t 'Rollback result: restored RouteX %s and verified previous state (packages_restored=%s config_restored=%s service_started=%s health_check=%s)' 'Результат отката: RouteX %s восстановлен, прежнее состояние подтверждено (packages_restored=%s config_restored=%s service_started=%s health_check=%s)' "$ROLLBACK_OLD_VER" "$ROLLBACK_PACKAGES_RESTORED" "$ROLLBACK_CONFIG_RESTORED" "$ROLLBACK_SERVICE_STARTED" "$ROLLBACK_HEALTH_CHECK")"
 		else
 			warn "$(t 'Rollback result: restored RouteX %s, but failed to clear update state directory' 'Результат отката: RouteX %s восстановлен, но не удалось очистить каталог состояния обновления' "$ROLLBACK_OLD_VER")"
 		fi
+	elif [ "$ROLLBACK_PACKAGES_RESTORED" = 1 ] && { [ "$ROLLBACK_SERVICE_STARTED" != 1 ] || [ "$ROLLBACK_HEALTH_CHECK" != 1 ]; }; then
+		ROLLBACK_CONFIRMED=0
+		if [ "$ROLLBACK_FAILURE_CLASS" = "config_validation" ]; then
+			rb_final_phase="rollback_failed_config"
+		else
+			rb_final_phase="rollback_failed_service"
+		fi
+		save_rollback_diagnostics "$rb_final_phase" "$orig_reason" "$svc_out" || true
+		if ! write_update_state "$rb_final_phase"; then
+			warn "$(t 'Failed to persist %s state in update journal; preserving rollback materials' 'Не удалось записать этап %s в журнал состояния; материалы отката будут сохранены' "$rb_final_phase")"
+		fi
+		report_recoverable_rollback_state "$rb_final_phase" "$sdir"
 	else
 		ROLLBACK_CONFIRMED=0
+		[ -n "$ROLLBACK_FAILURE_CLASS" ] || ROLLBACK_FAILURE_CLASS="package_restore"
+		[ -n "$ROLLBACK_ROOT_CAUSE" ] || ROLLBACK_ROOT_CAUSE="Failed to restore RouteX $ROLLBACK_OLD_VER packages"
+		save_rollback_diagnostics "rolling_back" "$orig_reason" "$svc_out" || true
 		warn "$(t 'Rollback result: automatic rollback to RouteX %s encountered errors; rollback materials preserved; check %s' 'Результат отката: при автоматическом откате к RouteX %s возникли ошибки; материалы восстановления сохранены; проверьте %s' "$ROLLBACK_OLD_VER" "$LOG")"
 	fi
+	[ -z "$svc_out" ] || rm -f "$svc_out" 2>/dev/null || true
 }
 
 compute_sha256() {
@@ -4725,6 +5121,10 @@ do_install_or_update() {
 
 	recover_interrupted_update || rec_rc=$?
 	if [ "$rec_rc" = 2 ]; then
+		return 0
+	fi
+	if [ "$RECOVER_ROLLBACK" = 1 ]; then
+		info "$(t 'No pending rollback recovery state found; nothing to recover' 'Ожидающее восстановление состояние отката не найдено; восстановление не требуется')"
 		return 0
 	fi
 

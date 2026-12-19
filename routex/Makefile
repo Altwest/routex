@@ -55,15 +55,23 @@ endef
 define Package/routex/prerm
 #!/usr/bin/ucode
 
-if (getenv("IPKG_INSTROOT") == null || getenv("IPKG_INSTROOT") == "")
-	system("/usr/bin/routex package_prerm " + (ARGV[0] || "") + " >/dev/null 2>&1");
+let action = ARGV[0] == null ? "" : "" + ARGV[0];
+if (action != "" && action != "remove" && action != "upgrade")
+	exit(1);
+
+if (getenv("IPKG_INSTROOT") == null || getenv("IPKG_INSTROOT") == "") {
+	let q = (v) => "'" + replace("" + v, /'/g, "'\\''") + "'";
+	let cmd = "/usr/bin/routex package_prerm";
+	if (action != "")
+		cmd += " " + q(action);
+	system(cmd + " >/dev/null 2>&1");
+}
 
 exit(0);
 endef
 
 define Package/routex/conffiles
 /etc/config/routex
-/etc/routex/service-check-profiles.json
 endef
 
 define Package/routex/install

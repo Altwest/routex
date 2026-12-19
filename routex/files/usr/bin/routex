@@ -135,6 +135,7 @@ function show_help() {
 	print("    dpi_lab_smart           Start Smart DPI Lab smart selection\n");
 	print("    dpi_lab_full            Start Smart DPI Lab full test\n");
 	print("    dpi_lab_cleanup         Clean up Smart DPI Lab sandbox resources\n");
+	print("    dpi_lab_stop            Stop active Smart DPI Lab jobs and clean sandbox\n");
 	print("    dpi_lab_scheduler_tick  Run scheduled Smart DPI Lab check if due\n");
 	print("    adblock_status          Show RouteX Adblock status (JSON)\n");
 	print("    adblock_apply [force]   Apply or update RouteX Adblock blocklists\n");
@@ -236,6 +237,7 @@ function command_spec(command) {
 		dpi_lab_full: [ "dpi_lab/lab.uc", "full", 0 ],
 		dpi_lab_smart: [ "dpi_lab/lab.uc", "smart", 0 ],
 		dpi_lab_cleanup: [ "dpi_lab/lab.uc", "cleanup", 0 ],
+		dpi_lab_stop: [ "dpi_lab/lab.uc", "stop", 0 ],
 		dpi_lab_boot_cleanup: [ "dpi_lab/lab.uc", "boot-cleanup", 0 ],
 		dpi_lab_scheduler_tick: [ "dpi_lab/lab.uc", "scheduler-tick", 0 ],
 		adblock_status: [ "adblock/adblock.uc", "status", 0 ],

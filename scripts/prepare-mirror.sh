@@ -9,7 +9,8 @@
 #
 # Environment:
 #   ROUTEX_SIGNING_PUBKEY   Path to trusted usign or PEM public key (optional if
-#                           DIST_DIR/release-signing.pub or repo key exists)
+#                           repo key routex/files/etc/routex/release-signing.pub exists;
+#                           keys inside DIST_DIR are never trusted)
 #
 # This script operates strictly locally and never publishes anything to the internet.
 
@@ -95,24 +96,53 @@ compute_sha256() {
 	fi
 }
 
+canonical_path() {
+	local p="$1" dir base
+	if command -v readlink >/dev/null 2>&1 && readlink -f -- "$p" >/dev/null 2>&1; then
+		readlink -f -- "$p"
+		return 0
+	fi
+	if [ -d "$p" ]; then
+		CDPATH='' cd -P -- "$p" 2>/dev/null && pwd -P
+		return $?
+	fi
+	dir=$(CDPATH='' cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || return 1
+	base=$(basename -- "$p")
+	printf '%s/%s\n' "${dir%/}" "$base"
+}
+
+is_path_inside_dir() {
+	local path="$1" dir="$2" real_path real_dir
+	real_path=$(canonical_path "$path") || return 1
+	real_dir=$(canonical_path "$dir") || return 1
+	real_dir="${real_dir%/}"
+	[ -n "$real_dir" ] || real_dir="/"
+	case "$real_path" in
+	"$real_dir" | "$real_dir"/*)
+		return 0
+		;;
+	esac
+	return 1
+}
+
 resolve_pubkey() {
 	if [ -n "${ROUTEX_SIGNING_PUBKEY:-}" ]; then
 		[ -s "$ROUTEX_SIGNING_PUBKEY" ] || {
 			echo "ERROR: ROUTEX_SIGNING_PUBKEY does not exist or is empty: $ROUTEX_SIGNING_PUBKEY" >&2
 			return 1
 		}
+		if is_path_inside_dir "$ROUTEX_SIGNING_PUBKEY" "$DIST_DIR"; then
+			echo "ERROR: Refusing to trust signing public key inside DIST_DIR: $ROUTEX_SIGNING_PUBKEY" >&2
+			return 1
+		fi
 		printf '%s' "$ROUTEX_SIGNING_PUBKEY"
-		return 0
-	fi
-	if [ -s "$DIST_DIR/release-signing.pub" ]; then
-		printf '%s' "$DIST_DIR/release-signing.pub"
 		return 0
 	fi
 	if [ -s "$REPO_ROOT/routex/files/etc/routex/release-signing.pub" ]; then
 		printf '%s' "$REPO_ROOT/routex/files/etc/routex/release-signing.pub"
 		return 0
 	fi
-	echo "ERROR: No trusted signing public key found (set ROUTEX_SIGNING_PUBKEY or provide release-signing.pub)" >&2
+	echo "ERROR: No trusted signing public key found (set ROUTEX_SIGNING_PUBKEY or provide routex/files/etc/routex/release-signing.pub; DIST_DIR/release-signing.pub is not trusted)" >&2
 	return 1
 }
 
@@ -180,12 +210,25 @@ for f in $CHECKSUM_FILES; do
 	fi
 done
 
-# 5. Stage files into MIRROR_DIR/releases/.staging-<VERSION>.$$ and verify again
+# 5. Stage files into a unique mktemp directory and clean up on EXIT/INT/TERM
+STAGE_DIR=""
+TMP_LATEST=""
+
+cleanup() {
+	if [ -n "${STAGE_DIR:-}" ] && [ -e "$STAGE_DIR" ]; then
+		rm -rf -- "$STAGE_DIR"
+	fi
+	if [ -n "${TMP_LATEST:-}" ] && [ -e "$TMP_LATEST" ]; then
+		rm -f -- "$TMP_LATEST"
+	fi
+}
+
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 mkdir -p "$MIRROR_DIR/releases" "$MIRROR_DIR/latest"
-STAGE_DIR="$MIRROR_DIR/releases/.staging-${VERSION}.$$"
-rm -rf -- "$STAGE_DIR"
-trap 'rm -rf -- "$STAGE_DIR"' EXIT
-mkdir -p "$STAGE_DIR"
+STAGE_DIR=$(mktemp -d "$MIRROR_DIR/releases/.staging-${VERSION}.XXXXXX")
 
 for f in $REQUIRED_FILES; do
 	cp -f -- "$DIST_DIR/$f" "$STAGE_DIR/$f"
@@ -198,10 +241,11 @@ fi
 TARGET_DIR="$MIRROR_DIR/releases/$VERSION"
 rm -rf -- "$TARGET_DIR"
 mv -- "$STAGE_DIR" "$TARGET_DIR"
-trap - EXIT
+STAGE_DIR=""
 
-TMP_LATEST="$MIRROR_DIR/latest/release.json.tmp.$$"
+TMP_LATEST=$(mktemp "$MIRROR_DIR/latest/release.json.tmp.XXXXXX")
 cp -f -- "$TARGET_DIR/release.json" "$TMP_LATEST"
 mv -f -- "$TMP_LATEST" "$MIRROR_DIR/latest/release.json"
+TMP_LATEST=""
 
 echo "[OK] Prepared mirror release $VERSION in $TARGET_DIR and updated $MIRROR_DIR/latest/release.json"

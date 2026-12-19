@@ -34,6 +34,7 @@ const CONFIG_CHANGE_REASON = getenv("ROUTEX_CONFIG_CHANGE_REASON") || "on_config
 
 const DNS_APPLY_UC = LIB_DIR + "/dns/apply.uc";
 const UI_UC = LIB_DIR + "/service/ui.uc";
+const DPI_LAB_UC = LIB_DIR + "/dpi_lab/lab.uc";
 
 function shell_quote(value) {
 	return "'" + replace(as_string(value), /'/g, "'\\''") + "'";
@@ -607,9 +608,16 @@ function stop_finish(job_id, status) {
 	return status;
 }
 
+function stop_dpi_lab() {
+	if (!file_exists(DPI_LAB_UC))
+		return true;
+	return command_success_from_args(module_args(DPI_LAB_UC, [ "stop", "routex_stop" ]));
+}
+
 function stop_service(owner_pid) {
 	clear_start_retry(START_RETRY_FILE);
 	cancel_scheduled_start_retry(START_RETRY_PID_FILE);
+	stop_dpi_lab();
 	let job_id = begin_external_service_action("stop", "initd", owner_pid);
 	if (!file_executable(BIN_PATH)) {
 		restore_dnsmasq_failsafe();

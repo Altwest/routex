@@ -35,18 +35,26 @@ function read_job(job_id) {
 }
 
 function find_active_job() {
+	if (fs.stat(common.JOBS_DIR) == null)
+		return null;
 	let entries = fs.lsdir(common.JOBS_DIR);
 	if (!entries) return null;
 	for (let f in entries) {
 		if (!match(f, /\.json$/)) continue;
 		let j = common.read_json_file(common.JOBS_DIR + "/" + f);
-		if (!j || (j.status != "running" && j.status != "queued")) continue;
-		let pid_raw = fs.readfile(job_pid_path(j.job_id));
-		let pid = pid_raw ? int(common.trim_str(pid_raw)) : 0;
-		if (pid > 1 && common.is_pid_alive(pid))
+		if (!j || (j.status != "running" && j.status != "queued" && j.status != "cancelling")) continue;
+		let pid_file = job_pid_path(j.job_id);
+		let pid_raw = fs.readfile(pid_file);
+		let pid = pid_raw ? int(common.trim_str(pid_raw)) : int(j.worker_pid || 0);
+		if (pid > 1 && common.is_dpi_lab_worker_pid(pid, j.job_id, j.worker_starttime))
 			return j;
-		j.status = "failed";
-		j.error = "Worker process exited unexpectedly";
+		if (fs.stat(pid_file) != null)
+			fs.unlink(pid_file);
+		j.status = j.status == "cancelling" ? "cancelled" : "failed";
+		if (j.status == "failed")
+			j.error = "Worker process exited unexpectedly";
+		j.current_step = "";
+		j.finished_at = time();
 		write_job(j);
 	}
 	return null;
@@ -190,6 +198,8 @@ function execute_job(job_id) {
 	if (!job) return 1;
 
 	job.status = "running";
+	job.worker_pid = common.current_pid();
+	job.worker_starttime = common.get_pid_starttime(job.worker_pid);
 	job.started_at = time();
 	write_job(job);
 
@@ -403,56 +413,84 @@ function collect_descendant_pids(root_pid) {
 	return result;
 }
 
-function terminate_pid_tree(root_pid) {
+function pid_matches_incarnation(pid, expected_starttime) {
+	if (!common.is_pid_alive(pid))
+		return false;
+	if (expected_starttime == null || common.as_string(expected_starttime) == "")
+		return true;
+	let actual = common.get_pid_starttime(pid);
+	return actual != null && actual == common.as_string(expected_starttime);
+}
+
+function terminate_pid_tree(root_pid, expected) {
 	let pid = int(root_pid || 0);
 	if (pid <= 1)
-		return true;
+		return { stopped: true, skipped_reused: false };
 
+	let exp = type(expected) == "object" ? expected : {};
+	if (!common.is_dpi_lab_worker_pid(pid, exp.job_id, exp.starttime)) {
+		return {
+			stopped: true,
+			skipped_reused: common.is_pid_alive(pid)
+		};
+	}
+
+	let root_starttime = common.get_pid_starttime(pid);
 	let descendants = collect_descendant_pids(pid);
-	let targets = [];
-	if (common.is_pid_alive(pid))
-		push(targets, pid);
+	let tracked = {};
+	tracked["" + pid] = { pid, starttime: root_starttime };
+	let targets = [ pid ];
 	for (let i = length(descendants) - 1; i >= 0; i--) {
 		let d = descendants[i];
-		if (common.is_pid_alive(d))
-			push(targets, d);
+		if (common.is_pid_alive(d)) {
+			let dst = common.get_pid_starttime(d);
+			if (dst) {
+				tracked["" + d] = { pid: d, starttime: dst };
+				push(targets, d);
+			}
+		}
 	}
 	if (length(targets) > 0)
 		common.capture_cmd("kill -TERM " + join(" ", targets));
 
 	for (let i = 0; i < 15; i++) {
-		let any_alive = common.is_pid_alive(pid);
-		if (!any_alive) {
-			for (let d in descendants) {
-				if (common.is_pid_alive(d)) {
-					any_alive = true;
-					break;
-				}
+		let any_alive = false;
+		for (let k in tracked) {
+			let rec = tracked[k];
+			if (pid_matches_incarnation(rec.pid, rec.starttime)) {
+				any_alive = true;
+				break;
 			}
 		}
 		if (!any_alive)
-			return true;
+			return { stopped: true, skipped_reused: false };
 		sleep(100);
 	}
 
+	if (pid_matches_incarnation(pid, root_starttime)) {
+		for (let d in collect_descendant_pids(pid)) {
+			let dk = "" + d;
+			if (!tracked[dk] && common.is_pid_alive(d)) {
+				let dst = common.get_pid_starttime(d);
+				if (dst)
+					tracked[dk] = { pid: d, starttime: dst };
+			}
+		}
+	}
+
 	let survivors = [];
-	let latest_desc = collect_descendant_pids(pid);
-	let seen = {};
-	for (let d in descendants) seen["" + d] = d;
-	for (let d in latest_desc) seen["" + d] = d;
-	if (common.is_pid_alive(pid))
-		push(survivors, pid);
-	for (let k in seen) {
-		let d = seen[k];
-		if (common.is_pid_alive(d))
-			push(survivors, d);
+	for (let k in tracked) {
+		let rec = tracked[k];
+		if (pid_matches_incarnation(rec.pid, rec.starttime))
+			push(survivors, rec.pid);
 	}
 	if (length(survivors) > 0) {
 		common.capture_cmd("kill -KILL " + join(" ", survivors));
 		for (let i = 0; i < 10; i++) {
 			let still_alive = false;
 			for (let s in survivors) {
-				if (common.is_pid_alive(s)) {
+				let rec = tracked["" + s];
+				if (rec && pid_matches_incarnation(rec.pid, rec.starttime)) {
 					still_alive = true;
 					break;
 				}
@@ -463,13 +501,12 @@ function terminate_pid_tree(root_pid) {
 		}
 	}
 
-	if (common.is_pid_alive(pid))
-		return false;
-	for (let k in seen) {
-		if (common.is_pid_alive(seen[k]))
-			return false;
+	for (let k in tracked) {
+		let rec = tracked[k];
+		if (pid_matches_incarnation(rec.pid, rec.starttime))
+			return { stopped: false, skipped_reused: false };
 	}
-	return true;
+	return { stopped: true, skipped_reused: false };
 }
 
 function cancel_job(job_id) {
@@ -482,9 +519,9 @@ function cancel_job(job_id) {
 
 	let pid_file = job_pid_path(job.job_id);
 	let pid_raw = fs.readfile(pid_file);
-	let pid = pid_raw ? int(common.trim_str(pid_raw)) : 0;
-	let stopped = terminate_pid_tree(pid);
-	if (stopped && fs.stat(pid_file) != null)
+	let pid = pid_raw ? int(common.trim_str(pid_raw)) : int(job.worker_pid || 0);
+	let term = terminate_pid_tree(pid, { job_id: job.job_id, starttime: job.worker_starttime });
+	if (term.stopped && fs.stat(pid_file) != null)
 		fs.unlink(pid_file);
 
 	let cleanup = sandbox.cleanup_all_stale();
@@ -496,7 +533,89 @@ function cancel_job(job_id) {
 	latest.finished_at = time();
 	write_job(latest);
 
-	return { success: true, job_id: latest.job_id, status: latest.status, worker_stopped: stopped, cleanup };
+	return {
+		success: true,
+		job_id: latest.job_id,
+		status: latest.status,
+		worker_stopped: term.stopped,
+		skipped_reused_pid: term.skipped_reused === true,
+		cleanup
+	};
+}
+
+function stop_all_jobs(reason) {
+	let stop_reason = common.as_string(reason) || "routex_stop";
+	let stopped_jobs = [];
+	let skipped_reused_pids = 0;
+	let all_stopped = true;
+	let handled_pid_files = {};
+
+	if (fs.stat(common.JOBS_DIR) != null) {
+		let entries = fs.lsdir(common.JOBS_DIR) || [];
+		for (let f in entries) {
+			if (!match(f, /\.json$/)) continue;
+			let j = common.read_json_file(common.JOBS_DIR + "/" + f);
+			if (!j || !common.valid_id(j.job_id)) continue;
+			if (j.status != "running" && j.status != "queued" && j.status != "cancelling")
+				continue;
+
+			j.cancel_requested = true;
+			j.status = "cancelling";
+			write_job(j);
+
+			let pid_file = job_pid_path(j.job_id);
+			handled_pid_files[j.job_id + ".pid"] = true;
+			let pid_raw = fs.readfile(pid_file);
+			let pid = pid_raw ? int(common.trim_str(pid_raw)) : int(j.worker_pid || 0);
+			let term = terminate_pid_tree(pid, { job_id: j.job_id, starttime: j.worker_starttime });
+			if (term.skipped_reused)
+				skipped_reused_pids++;
+			if (term.stopped) {
+				if (fs.stat(pid_file) != null)
+					fs.unlink(pid_file);
+			} else {
+				all_stopped = false;
+			}
+
+			let latest = read_job(j.job_id) || j;
+			latest.cancel_requested = true;
+			latest.status = "cancelled";
+			latest.stop_reason = stop_reason;
+			latest.current_step = "";
+			latest.finished_at = time();
+			write_job(latest);
+			push(stopped_jobs, latest.job_id);
+		}
+
+		// Clean up any orphan worker .pid files (e.g. completed/missing job JSON)
+		for (let f in entries) {
+			let m = match(f, /^([A-Za-z0-9._-]+)\.pid$/);
+			if (!m || handled_pid_files[f]) continue;
+			let jid = m[1];
+			let pid_file = common.JOBS_DIR + "/" + f;
+			let pid_raw = fs.readfile(pid_file);
+			let pid = pid_raw ? int(common.trim_str(pid_raw)) : 0;
+			let term = terminate_pid_tree(pid, { job_id: jid });
+			if (term.skipped_reused)
+				skipped_reused_pids++;
+			if (term.stopped) {
+				if (fs.stat(pid_file) != null)
+					fs.unlink(pid_file);
+			} else {
+				all_stopped = false;
+			}
+		}
+	}
+
+	let cleanup = sandbox.cleanup_all_stale();
+	skipped_reused_pids += int(cleanup.skipped_reused_pids || 0);
+
+	return {
+		success: all_stopped && cleanup.ok,
+		stopped_jobs,
+		skipped_reused_pids,
+		cleanup
+	};
 }
 
 function find_latest_job() {
@@ -580,6 +699,9 @@ function handle_action(raw_json) {
 
 	if (action == "cancel_test")
 		return cancel_job(req.job_id);
+
+	if (action == "stop_all")
+		return stop_all_jobs(req.reason || "api_stop");
 
 	if (action == "cleanup")
 		return { success: true, cleanup: sandbox.cleanup_all_stale() };
@@ -677,6 +799,10 @@ if (cmd == "action") {
 	exit(res.success ? 0 : 1);
 } else if (cmd == "run-job") {
 	exit(execute_job(ARGV[1] || ""));
+} else if (cmd == "stop") {
+	let r = stop_all_jobs(ARGV[1] || "routex_stop");
+	print(sprintf("%.2J\n", r));
+	exit(r.success ? 0 : 1);
 } else if (cmd == "boot-cleanup" || cmd == "cleanup") {
 	let r = sandbox.cleanup_all_stale();
 	print(sprintf("%.2J\n", { success: r.ok, cleanup: r }));

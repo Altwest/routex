@@ -104,8 +104,14 @@ function get_active_session() {
 	let active = common.read_json_file(ACTIVE_LOCK_FILE);
 	if (!active || !common.valid_id(active.id))
 		return null;
-	if (active.owner_pid && common.is_pid_alive(active.owner_pid))
+	if (active.owner_pid && common.is_pid_alive(active.owner_pid)) {
+		if (active.owner_starttime != null && common.as_string(active.owner_starttime) != "") {
+			let actual_st = common.get_pid_starttime(active.owner_pid);
+			if (!actual_st || actual_st != common.as_string(active.owner_starttime))
+				return null;
+		}
 		return active;
+	}
 	// Stale lock
 	return null;
 }
@@ -163,20 +169,26 @@ function setup_nft_sandbox(target_ips, queue_num, fwmark) {
 	return { ok: true, table: common.NFT_SANDBOX_TABLE, queue_num, targets: valid_ips };
 }
 
-function kill_process_safe(pid) {
+function kill_process_safe(pid, expected) {
 	let p = int(pid || 0);
 	if (p <= 1 || !common.is_pid_alive(p))
 		return true;
+	if (!common.is_dpi_lab_sandbox_child_pid(p, expected))
+		return true;
 	common.capture_cmd("kill -TERM " + p);
 	for (let i = 0; i < 10; i++) {
-		if (!common.is_pid_alive(p))
+		if (!common.is_dpi_lab_sandbox_child_pid(p, expected))
 			return true;
 		sleep(100);
 	}
-	if (common.is_pid_alive(p))
+	if (common.is_dpi_lab_sandbox_child_pid(p, expected))
 		common.capture_cmd("kill -KILL " + p);
-	sleep(100);
-	return !common.is_pid_alive(p);
+	for (let i = 0; i < 10; i++) {
+		if (!common.is_dpi_lab_sandbox_child_pid(p, expected))
+			return true;
+		sleep(50);
+	}
+	return !common.is_dpi_lab_sandbox_child_pid(p, expected);
 }
 
 // Create a new isolated sandbox session
@@ -215,6 +227,9 @@ function create_session(opts) {
 	let sdir = session_dir(sid);
 	common.ensure_dir(sdir);
 
+	let owner_pid = common.current_pid();
+	let owner_starttime = common.get_pid_starttime(owner_pid);
+
 	let session = {
 		id: sid,
 		component: common.as_string(opts.component),
@@ -224,8 +239,11 @@ function create_session(opts) {
 		target_ips: opts.target_ips || [],
 		timeout_sec: int(opts.timeout_sec || DEFAULT_TIMEOUT_SEC),
 		state: "created",
-		owner_pid: common.current_pid(),
+		owner_pid,
+		owner_starttime,
 		child_pid: 0,
+		child_starttime: null,
+		queue_num: 0,
 		nft_active: false,
 		created_at: time(),
 		updated_at: time(),
@@ -236,12 +254,21 @@ function create_session(opts) {
 	common.write_json_atomic(session_state_path(sid), session);
 	common.write_json_atomic(ACTIVE_LOCK_FILE, {
 		id: sid,
-		owner_pid: common.current_pid(),
+		owner_pid,
+		owner_starttime,
 		component: session.component,
 		started_at: time()
 	});
 	common.append_lab_log(sid, sprintf("Session created: component=%s service=%s strategy=%s", session.component, session.service, session.strategy_id));
 	return { ok: true, session };
+}
+
+function strategy_words(value) {
+	value = replace(common.as_string(value), /[\t\r\n]/g, " ");
+	value = replace(value, / +/g, " ");
+	value = replace(value, /^ /, "");
+	value = replace(value, / $/, "");
+	return value == "" ? [] : split(value, " ");
 }
 
 // Validate component availability and strategy syntax
@@ -260,7 +287,7 @@ function validate_session(session) {
 	}
 
 	// Defense-in-depth: reject shell metacharacters before passing to command line
-	if (match(session.strategy_opt, /[;&|`$\n\r]/)) {
+	if (match(session.strategy_opt, /[;&|`$<>()#"'\\\n\r]/)) {
 		transition(session, "rejected", "Strategy options contain disallowed shell characters");
 		return { ok: false, error: "invalid_strategy", message: session.reason };
 	}
@@ -297,11 +324,13 @@ function start_session(session, comp) {
 	let opt_file = sdir + "/strategy.opt";
 	fs.writefile(opt_file, session.strategy_opt + "\n");
 
-	let args = [ common.shell_quote(comp.binary), "--qnum=" + comp.queue_num ];
+	let args = [ common.shell_quote(comp.binary), common.shell_quote("--qnum=" + comp.queue_num) ];
 	for (let ba in comp.base_args)
 		push(args, common.shell_quote(ba));
-	// Append strategy options safely
-	let cmd = join(" ", args) + " " + session.strategy_opt + " >" + common.shell_quote(log_file) + " 2>&1 & echo $! > " + common.shell_quote(pid_file);
+	for (let word in strategy_words(session.strategy_opt))
+		push(args, common.shell_quote(word));
+	// Append strategy options safely (each token individually shell-quoted)
+	let cmd = join(" ", args) + " >" + common.shell_quote(log_file) + " 2>&1 & echo $! > " + common.shell_quote(pid_file);
 
 	let launch = common.capture_cmd(cmd);
 	if (launch.code != 0) {
@@ -323,6 +352,8 @@ function start_session(session, comp) {
 	}
 
 	session.child_pid = child_pid;
+	session.child_starttime = common.get_pid_starttime(child_pid);
+	session.queue_num = comp.queue_num;
 	transition(session, "running");
 	common.append_lab_log(session.id, sprintf("Isolated %s started (pid=%d, qnum=%d)", comp.binary_name, child_pid, comp.queue_num));
 	return { ok: true, child_pid };
@@ -350,11 +381,16 @@ function cleanup_session(session) {
 	let clean_ok = true;
 
 	if (session.child_pid > 1) {
-		if (!kill_process_safe(session.child_pid)) {
+		let child_opts = {
+			starttime: session.child_starttime,
+			queue_num: session.queue_num
+		};
+		if (!kill_process_safe(session.child_pid, child_opts)) {
 			clean_ok = false;
 			common.append_lab_log(session.id, "Failed to kill child pid " + session.child_pid);
 		}
 		session.child_pid = 0;
+		session.child_starttime = null;
 	}
 
 	let nft_res = teardown_nft_sandbox();
@@ -399,27 +435,52 @@ function cleanup_session(session) {
 	return { ok: true };
 }
 
-// Emergency stop & stale resource cleanup (also called on router boot)
+// Emergency stop & stale resource cleanup (also called on router boot and RouteX stop)
 function cleanup_all_stale() {
-	common.ensure_lab_dirs();
 	let cleaned_pids = 0;
+	let skipped_reused_pids = 0;
 	let cleaned_dirs = 0;
+	let all_killed = true;
 
-	let entries = fs.lsdir(common.SANDBOX_ROOT);
+	let entries = fs.stat(common.SANDBOX_ROOT) != null ? fs.lsdir(common.SANDBOX_ROOT) : null;
 	if (entries) {
 		for (let name in entries) {
 			let sdir = common.SANDBOX_ROOT + "/" + name;
+			if (match(name, /^nft_sandbox\..*\.nft$/)) {
+				fs.unlink(sdir);
+				continue;
+			}
 			let st = common.read_json_file(sdir + "/state.json");
-			if (st && st.child_pid > 1 && common.is_pid_alive(st.child_pid)) {
-				kill_process_safe(st.child_pid);
-				cleaned_pids++;
+			let seen_pids = {};
+			if (st && st.child_pid > 1) {
+				let p = int(st.child_pid);
+				seen_pids["" + p] = true;
+				let child_opts = {
+					starttime: st.child_starttime,
+					queue_num: st.queue_num
+				};
+				if (common.is_dpi_lab_sandbox_child_pid(p, child_opts)) {
+					if (kill_process_safe(p, child_opts))
+						cleaned_pids++;
+					else
+						all_killed = false;
+				} else if (common.is_pid_alive(p)) {
+					skipped_reused_pids++;
+				}
 			}
 			let pid_raw = fs.readfile(sdir + "/child.pid");
 			if (pid_raw) {
 				let p = int(common.trim_str(pid_raw));
-				if (p > 1 && common.is_pid_alive(p)) {
-					kill_process_safe(p);
-					cleaned_pids++;
+				if (p > 1 && !seen_pids["" + p]) {
+					let child_opts = st ? { queue_num: st.queue_num } : {};
+					if (common.is_dpi_lab_sandbox_child_pid(p, child_opts)) {
+						if (kill_process_safe(p, child_opts))
+							cleaned_pids++;
+						else
+							all_killed = false;
+					} else if (common.is_pid_alive(p)) {
+						skipped_reused_pids++;
+					}
 				}
 			}
 			if (match(name, /^sbx_/)) {
@@ -433,14 +494,17 @@ function cleanup_all_stale() {
 	if (fs.stat(ACTIVE_LOCK_FILE) != null)
 		fs.unlink(ACTIVE_LOCK_FILE);
 
-	if (nft_res.ok)
+	if (nft_res.ok && all_killed)
 		clear_cleanup_dirty();
 	else
-		mark_cleanup_dirty("Failed to delete nft table during global cleanup");
+		mark_cleanup_dirty(!nft_res.ok
+			? "Failed to delete nft table during global cleanup"
+			: "Failed to terminate one or more sandbox child processes during global cleanup");
 
 	return {
-		ok: nft_res.ok,
+		ok: nft_res.ok && all_killed,
 		cleaned_pids,
+		skipped_reused_pids,
 		cleaned_dirs,
 		nft_cleaned: nft_res.ok
 	};

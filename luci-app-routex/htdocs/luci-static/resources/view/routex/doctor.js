@@ -26,8 +26,14 @@ const LEVEL_META = {
 	4: () => _("Уровень 4 — ручное вмешательство")
 };
 
-function execDoctor(bin, payload) {
-	return fs.exec(bin, ["doctor_action", JSON.stringify(payload)]).then(res => {
+const DOCTOR_READ_TIMEOUT_MS = 15000;
+const DOCTOR_WRITE_TIMEOUT_MS = 30000;
+const DOCTOR_POLL_MAX_ERRORS = 8;
+
+function execDoctor(bin, payload, timeoutMs) {
+	const limit = timeoutMs || (bin && bin.indexOf("routex-read") >= 0 ? DOCTOR_READ_TIMEOUT_MS : DOCTOR_WRITE_TIMEOUT_MS);
+	let timer = null;
+	const rpcPromise = Promise.resolve().then(() => fs.exec(bin, ["doctor_action", JSON.stringify(payload)])).then(res => {
 		const raw = (res && res.stdout) ? res.stdout.trim() : "";
 		if (!raw)
 			return { success: false, error: "empty_response", message: _("Пустой ответ от RouteX Doctor") };
@@ -41,6 +47,20 @@ function execDoctor(bin, payload) {
 		error: "exec_failed",
 		message: (err && err.message) ? err.message : _("Не удалось выполнить команду RouteX Doctor")
 	}));
+	const timeoutPromise = new Promise(resolve => {
+		timer = window.setTimeout(() => resolve({
+			success: false,
+			error: "timeout",
+			message: _("Превышено время ожидания ответа от RouteX Doctor")
+		}), limit);
+	});
+	return Promise.race([rpcPromise, timeoutPromise]).then(result => {
+		if (timer !== null) {
+			window.clearTimeout(timer);
+			timer = null;
+		}
+		return result;
+	});
 }
 
 function downloadTxtReport(path, filename) {
@@ -150,12 +170,37 @@ function createDoctorContent(section) {
 
 		function pollJob(jobId, maxWaitMs) {
 			const deadline = Date.now() + (maxWaitMs || 180000);
+			let consecutiveErrors = 0;
 			return new Promise(resolve => {
 				function tick() {
-					execDoctor("/usr/bin/routex-read", { action: "job_status", job_id: jobId }).then(res => {
-						if (res && res.success && res.job && res.job.state === "done") {
-							resolve(res.job.result || { success: false, message: _("Пустой результат операции") });
+					if (!root.isConnected) {
+						resolve({ success: false, error: "aborted", message: _("Операция прервана при смене экрана") });
+						return;
+					}
+					execDoctor("/usr/bin/routex-read", { action: "job_status", job_id: jobId }, DOCTOR_READ_TIMEOUT_MS).then(res => {
+						if (!root.isConnected) {
+							resolve({ success: false, error: "aborted", message: _("Операция прервана при смене экрана") });
 							return;
+						}
+						if (res && res.success && res.job) {
+							consecutiveErrors = 0;
+							if (res.job.state === "done") {
+								resolve(res.job.result || { success: false, message: _("Пустой результат операции") });
+								return;
+							}
+							if (res.job.state === "error" || res.job.state === "failed") {
+								resolve(res.job.result || { success: false, error: "job_failed", message: res.job.error || _("Операция RouteX Doctor завершилась с ошибкой") });
+								return;
+							}
+						} else if (res && res.success === false && (res.error === "job_not_found" || res.error === "job_mismatch")) {
+							resolve({ success: false, error: res.error, message: _("Фоновая задача RouteX Doctor не найдена") });
+							return;
+						} else {
+							consecutiveErrors++;
+							if (consecutiveErrors >= DOCTOR_POLL_MAX_ERRORS) {
+								resolve({ success: false, error: (res && res.error) || "timeout", message: (res && res.message) || _("Потеряна связь с роутером во время операции") });
+								return;
+							}
 						}
 						if (Date.now() > deadline) {
 							resolve({ success: false, error: "timeout", message: _("Превышено время ожидания операции RouteX Doctor") });
@@ -163,7 +208,8 @@ function createDoctorContent(section) {
 						}
 						window.setTimeout(tick, 1500);
 					}).catch(() => {
-						if (Date.now() > deadline) {
+						consecutiveErrors++;
+						if (!root.isConnected || consecutiveErrors >= DOCTOR_POLL_MAX_ERRORS || Date.now() > deadline) {
 							resolve({ success: false, error: "timeout", message: _("Потеряна связь с роутером во время операции") });
 							return;
 						}

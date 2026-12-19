@@ -627,6 +627,9 @@ const MIGRATIONS = [
 ];
 
 function apply_migrations(ctx) {
+	if (section_name(ctx.model.settings) == "")
+		return;
+
 	ctx.source_release = option(ctx.model.settings, CONFIG_VERSION_OPTION, "");
 
 	let applied = [];
@@ -803,7 +806,7 @@ function migrate_subscription_cache_files(model) {
 }
 
 function current_config_hash() {
-	let config_path = "/etc/config/" + CONFIG_NAME;
+	let config_path = getenv("ROUTEX_CONFIG_FILE") || ("/etc/config/" + CONFIG_NAME);
 	if (fs.stat(config_path) == null)
 		return "";
 
@@ -842,7 +845,18 @@ function migrate_runtime() {
 	remove_legacy_server_country_cache();
 
 	let cursor = runtime_cursor();
-	cursor.load(CONFIG_NAME);
+	if (!cursor.load(CONFIG_NAME)) {
+		let err = uci_core.last_error(CONFIG_NAME);
+		warn("Error: failed to load UCI config '", CONFIG_NAME, "'", err != "" ? (": " + err) : "", "\n");
+		return false;
+	}
+
+	let raw_settings = cursor.get_all(CONFIG_NAME, "settings");
+	if (type(raw_settings) != "object" || option(raw_settings, ".name", "") == "") {
+		warn("Error: UCI config '", CONFIG_NAME, "' is empty or missing required 'settings' section\n");
+		return false;
+	}
+
 	let ctx = migrate_model(model_from_uci(cursor));
 	if (!ctx.changed)
 		return true;
@@ -858,7 +872,11 @@ function migrate_runtime() {
 
 function commit_runtime() {
 	let cursor = runtime_cursor();
-	cursor.load(CONFIG_NAME);
+	if (!cursor.load(CONFIG_NAME)) {
+		let err = uci_core.last_error(CONFIG_NAME);
+		warn("Error: failed to load UCI config '", CONFIG_NAME, "'", err != "" ? (": " + err) : "", "\n");
+		return false;
+	}
 	return commit_cursor(cursor);
 }
 

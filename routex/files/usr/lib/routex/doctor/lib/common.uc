@@ -102,8 +102,20 @@ function read_json_file(path) {
 }
 
 function write_json_file(path, value) {
+	let dst = as_string(path);
 	let text = sprintf("%J\n", value);
-	return fs.writefile(as_string(path), text) != null;
+	let stamp = clock();
+	let tmp = dst + ".tmp." + int(stamp[0]) + "." + int(stamp[1]);
+	let written = fs.writefile(tmp, text);
+	if (written == null || written != length(text)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (!fs.rename(tmp, dst)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 // Run a shell command with a bounded timeout (supports BusyBox timeout or fallback)

@@ -307,6 +307,45 @@ function get_status() {
 
 const JOB_FILE = lib.RUNTIME_STATE_DIR + "/doctor-job.json";
 
+const DOCTOR_JOB_PID_FILE = lib.RUNTIME_STATE_DIR + "/doctor-job.pid";
+const DOCTOR_JOB_MAX_AGE_SEC = 300;
+
+function doctor_pid_alive(pid, expected_starttime) {
+	let p = int(pid || 0);
+	if (p <= 1) return false;
+	let st_raw = fs.readfile("/proc/" + p + "/status");
+	if (!st_raw) return false;
+	let state = null;
+	for (let line in split(st_raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m) { state = m[1]; break; }
+	}
+	if (!state || state == "Z" || state == "X")
+		return false;
+	let exp = lib.as_string(expected_starttime);
+	if (exp != "" && match(exp, /^[0-9]+$/)) {
+		let stat_raw = fs.readfile("/proc/" + p + "/stat");
+		if (!stat_raw) return false;
+		let rp = rindex(stat_raw, ")");
+		if (rp < 0) return false;
+		let fields = split(substr(stat_raw, rp + 2), " ");
+		if (length(fields) <= 19 || fields[19] != exp)
+			return false;
+	}
+	return true;
+}
+
+function doctor_pid_starttime(pid) {
+	let p = int(pid || 0);
+	if (p <= 1) return "";
+	let stat_raw = fs.readfile("/proc/" + p + "/stat");
+	if (!stat_raw) return "";
+	let rp = rindex(stat_raw, ")");
+	if (rp < 0) return "";
+	let fields = split(substr(stat_raw, rp + 2), " ");
+	return (length(fields) > 19 && match(fields[19], /^[0-9]+$/)) ? fields[19] : "";
+}
+
 function start_async_job(kind, inner_request) {
 	let lock_st = lib.lock_status();
 	if (lock_st.locked) {
@@ -323,15 +362,19 @@ function start_async_job(kind, inner_request) {
 		kind,
 		state: "running",
 		started_at: lib.now_epoch(),
+		worker_pid: 0,
+		worker_starttime: "",
 		result: null
 	};
 	lib.write_json_file(JOB_FILE, initial);
+	fs.unlink(DOCTOR_JOB_PID_FILE);
 
 	let req_file = lib.RUNTIME_STATE_DIR + "/doctor-job-req.json";
 	lib.write_json_file(req_file, inner_request);
 
-	let cmd = "(ucode -L " + lib.shell_quote(lib.LIB_DIR) + " " + lib.shell_quote(lib.LIB_DIR + "/doctor/doctor.uc") +
-		" run-job " + lib.shell_quote(job_id) + " " + lib.shell_quote(req_file) + ") >/dev/null 2>&1 &";
+	let cmd = "ucode -L " + lib.shell_quote(lib.LIB_DIR) + " " + lib.shell_quote(lib.LIB_DIR + "/doctor/doctor.uc") +
+		" run-job " + lib.shell_quote(job_id) + " " + lib.shell_quote(req_file) +
+		" >/dev/null 2>&1 & echo $! > " + lib.shell_quote(DOCTOR_JOB_PID_FILE);
 	system(cmd);
 
 	return { success: true, async: true, job_id, state: "running" };
@@ -343,6 +386,26 @@ function get_job_status(job_id) {
 		return { success: false, error: "job_not_found" };
 	if (job_id && job_id != "" && doc.job_id != job_id)
 		return { success: false, error: "job_mismatch", current_job_id: doc.job_id };
+	if (doc.state == "running") {
+		let pid_raw = fs.readfile(DOCTOR_JOB_PID_FILE);
+		let pid = int(doc.worker_pid || (pid_raw ? trim(pid_raw) : 0));
+		let age = lib.now_epoch() - int(doc.started_at || 0);
+		let within_grace = (pid <= 1 && age >= 0 && age < 5);
+		let timed_out = age > DOCTOR_JOB_MAX_AGE_SEC;
+		if (timed_out || (!within_grace && (pid <= 1 || !doctor_pid_alive(pid, doc.worker_starttime)))) {
+			doc.state = "done";
+			doc.finished_at = lib.now_epoch();
+			doc.result = {
+				success: false,
+				error: timed_out ? "timeout" : "worker_exited",
+				message: timed_out
+					? "Превышено время ожидания операции RouteX Doctor"
+					: "Фоновая задача RouteX Doctor завершилась неожиданно"
+			};
+			lib.write_json_file(JOB_FILE, doc);
+			fs.unlink(DOCTOR_JOB_PID_FILE);
+		}
+	}
 	return { success: true, job: doc };
 }
 
@@ -548,6 +611,15 @@ let cmd = ARGV[0] || "status";
 if (cmd == "run-job") {
 	let job_id = lib.as_string(ARGV[1]);
 	let req_file = lib.as_string(ARGV[2]);
+	let self_stat = fs.readfile("/proc/self/stat");
+	let self_m = self_stat ? match(self_stat, /^(\d+)/) : null;
+	let self_pid = self_m ? int(self_m[1]) : 0;
+	let cur_doc = lib.read_json_file(JOB_FILE);
+	if (type(cur_doc) == "object" && cur_doc.job_id == job_id && self_pid > 1) {
+		cur_doc.worker_pid = self_pid;
+		cur_doc.worker_starttime = doctor_pid_starttime(self_pid);
+		lib.write_json_file(JOB_FILE, cur_doc);
+	}
 	let req_raw = fs.readfile(req_file) || "{}";
 	fs.unlink(req_file);
 	let res = handle_action(req_raw);
@@ -558,6 +630,7 @@ if (cmd == "run-job") {
 		result: res
 	};
 	lib.write_json_file(JOB_FILE, done_doc);
+	fs.unlink(DOCTOR_JOB_PID_FILE);
 	exit(0);
 }
 if (cmd == "action") {

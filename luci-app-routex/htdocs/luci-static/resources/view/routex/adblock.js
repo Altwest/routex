@@ -174,16 +174,40 @@ function svgIcon(name) {
 	return wrap.firstChild;
 }
 
-function callRead(payload) {
-	return fs.exec_direct('/usr/bin/routex-read', ['adblock_action', JSON.stringify(payload)]).then(function(out) {
+var ADBLOCK_READ_TIMEOUT_MS = 15000;
+var ADBLOCK_WRITE_TIMEOUT_MS = 30000;
+var ADBLOCK_POLL_MAX_WAIT_MS = 300000;
+var ADBLOCK_POLL_MAX_ERRORS = 8;
+
+function execAdblockWithTimeout(bin, payload, timeoutMs) {
+	var timer = null;
+	var rpcPromise = Promise.resolve().then(function() {
+		return fs.exec_direct(bin, ['adblock_action', JSON.stringify(payload)]);
+	}).then(function(out) {
 		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from Adblock' }; }
+	}).catch(function(err) {
+		return { success: false, error: (err && err.message) ? err.message : 'RPC error from Adblock' };
+	});
+	var timeoutPromise = new Promise(function(resolve) {
+		timer = window.setTimeout(function() {
+			resolve({ success: false, error: 'timeout', message: _('Operation timed out') });
+		}, timeoutMs);
+	});
+	return Promise.race([rpcPromise, timeoutPromise]).then(function(res) {
+		if (timer !== null) {
+			window.clearTimeout(timer);
+			timer = null;
+		}
+		return res;
 	});
 }
 
+function callRead(payload) {
+	return execAdblockWithTimeout('/usr/bin/routex-read', payload, ADBLOCK_READ_TIMEOUT_MS);
+}
+
 function callWrite(payload) {
-	return fs.exec_direct('/usr/bin/routex-config', ['adblock_action', JSON.stringify(payload)]).then(function(out) {
-		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from Adblock' }; }
-	});
+	return execAdblockWithTimeout('/usr/bin/routex-config', payload, ADBLOCK_WRITE_TIMEOUT_MS);
 }
 
 function fmtNum(n) {
@@ -354,6 +378,8 @@ function createAdblockContent(section) {
 				state.pollTimer = null;
 			}
 			state.pollInFlight = false;
+			state.pollStartedAt = 0;
+			state.pollConsecutiveErrors = 0;
 			updatePollingAttr();
 		}
 
@@ -366,6 +392,13 @@ function createAdblockContent(section) {
 				updatePollingAttr();
 				return;
 			}
+			if (!state.pollStartedAt)
+				state.pollStartedAt = Date.now();
+			if (Date.now() - state.pollStartedAt >= ADBLOCK_POLL_MAX_WAIT_MS) {
+				stopPoll();
+				renderAll();
+				return;
+			}
 			state.pollTimer = window.setTimeout(function() {
 				state.pollTimer = null;
 				if (!isScreenVisible()) { stopPoll(); return; }
@@ -374,7 +407,17 @@ function createAdblockContent(section) {
 				callRead({ action: 'job_status' }).then(function(res) {
 					state.pollInFlight = false;
 					if (!isScreenVisible()) { updatePollingAttr(); return; }
-					if (!res || !res.success) { scheduleNextPoll(); return; }
+					if (!res || !res.success) {
+						state.pollConsecutiveErrors = (state.pollConsecutiveErrors || 0) + 1;
+						if (state.pollConsecutiveErrors >= ADBLOCK_POLL_MAX_ERRORS) {
+							stopPoll();
+							renderAll();
+							return;
+						}
+						scheduleNextPoll();
+						return;
+					}
+					state.pollConsecutiveErrors = 0;
 					if (state.status) {
 						state.status.job = res.job;
 						if (res.now) state.status.now = res.now;
@@ -389,7 +432,12 @@ function createAdblockContent(section) {
 					}
 				}).catch(function() {
 					state.pollInFlight = false;
-					if (root.isConnected) scheduleNextPoll();
+					state.pollConsecutiveErrors = (state.pollConsecutiveErrors || 0) + 1;
+					if (!root.isConnected || state.pollConsecutiveErrors >= ADBLOCK_POLL_MAX_ERRORS) {
+						stopPoll();
+						return;
+					}
+					scheduleNextPoll();
 				});
 			}, 1000);
 		}

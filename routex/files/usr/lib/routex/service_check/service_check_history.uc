@@ -3,7 +3,7 @@
 
 let fs = require("fs");
 
-const RUN_DIR = "/var/run/routex/service-check";
+const RUN_DIR = getenv("ROUTEX_SERVICE_CHECK_RUN_DIR") || "/var/run/routex/service-check";
 const HISTORY_PATH = RUN_DIR + "/history.json";
 const MAX_HISTORY = 10;
 
@@ -24,9 +24,18 @@ function load_history() {
 
 function save_history_list(list) {
 	ensure_dir();
-	let tmp = HISTORY_PATH + ".tmp";
-	fs.writefile(tmp, sprintf("%.2J\n", list));
-	fs.rename(tmp, HISTORY_PATH);
+	let tmp = HISTORY_PATH + ".tmp." + int(clock()[1]);
+	let payload = sprintf("%.2J\n", list);
+	let written = fs.writefile(tmp, payload);
+	if (written == null || written != length(payload)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (!fs.rename(tmp, HISTORY_PATH)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 function compact_entry(run_result) {

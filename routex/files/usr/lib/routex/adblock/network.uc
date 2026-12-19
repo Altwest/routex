@@ -523,9 +523,15 @@ function sync_ip_block(cfg, force_download, log_fn) {
 		'END { if (n) print "add element inet " t " bad4 { " b " }"; print tot + 0 > cf }';
 
 	let count_tmp = nft_file + ".cnt";
-	common.run_cmd("cat " + join(" ", quoted_srcs) + " | awk -v t=" + common.shell_quote(common.IP_NFT_TABLE) +
+	let awk_rc = common.run_cmd("awk -v t=" + common.shell_quote(common.IP_NFT_TABLE) +
 		" -v cf=" + common.shell_quote(count_tmp) + " " + common.shell_quote(batch_awk) +
-		" >> " + common.shell_quote(nft_file));
+		" " + join(" ", quoted_srcs) + " >> " + common.shell_quote(nft_file));
+	if (awk_rc != 0) {
+		fs.unlink(count_tmp);
+		fs.unlink(nft_file);
+		if (log_fn) log_fn("  ! Ошибка формирования IP-списка (awk exit " + awk_rc + ")");
+		return { ok: false, live: false, count: 0, error: "ip_build_failed" };
+	}
 
 	let total_cnt = int(common.trim_str(fs.readfile(count_tmp) || "0"));
 	fs.unlink(count_tmp);

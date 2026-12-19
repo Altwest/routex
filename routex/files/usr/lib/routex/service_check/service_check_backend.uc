@@ -25,6 +25,31 @@ function capture_cmd(cmd) {
 	return { code: code, out: out };
 }
 
+function capture_args(args) {
+	if (type(args) != "array" || length(args) == 0)
+		return { code: -1, out: "" };
+	let parts = [];
+	for (let a in args)
+		push(parts, shell_quote(a));
+	return capture_cmd(join(" ", parts));
+}
+
+function valid_core_bin(bin) {
+	let s = trim_str(bin);
+	return s == "sing-box" || s == "/usr/bin/sing-box" ||
+		s == "tachyon-core" || s == "/usr/bin/tachyon-core" ||
+		s == "tachyon" || s == "/usr/bin/tachyon";
+}
+
+function valid_controller_addr(addr) {
+	let s = trim_str(addr);
+	if (s == "" || length(s) > 256)
+		return false;
+	if (match(s, /[\s\r\n\/?#\\'"]/) != null)
+		return false;
+	return match(s, /^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]*):[0-9]{1,5}$/) != null;
+}
+
 function cmd_exists(name) {
 	let r = capture_cmd("command -v " + shell_quote(name));
 	return r.code == 0 && length(trim_str(r.out)) > 0;
@@ -114,7 +139,7 @@ function get_core_version(core) {
 	if (!core || !core.installed)
 		return null;
 	if (core.id == "sing-box") {
-		let r = capture_cmd("sing-box version");
+		let r = capture_args([ "sing-box", "version" ]);
 		if (r.code == 0) {
 			let m = match(r.out, /sing-box version\s+([^\s\r\n]+)/);
 			if (m && m[1]) return m[1];
@@ -122,9 +147,11 @@ function get_core_version(core) {
 			return length(lines) > 0 ? trim_str(lines[0]) : null;
 		}
 	} else if (core.id == "tachyon") {
-		let bin = core.bin || "tachyon-core";
-		let r = capture_cmd(bin + " version");
-		if (r.code != 0) r = capture_cmd(bin + " --version");
+		let bin = trim_str(core.bin || "tachyon-core");
+		if (!valid_core_bin(bin))
+			return null;
+		let r = capture_args([ bin, "version" ]);
+		if (r.code != 0) r = capture_args([ bin, "--version" ]);
 		if (r.code == 0 && length(trim_str(r.out)) > 0) {
 			let m = match(r.out, /version\s+([^\s\r\n]+)/);
 			if (m && m[1]) return m[1];
@@ -155,7 +182,7 @@ function check_core_config(core, config_path) {
 	if (!config_path)
 		return { status: "error", detail: "Configuration file not found" };
 	if (core.id == "sing-box") {
-		let r = capture_cmd("sing-box check -c " + shell_quote(config_path));
+		let r = capture_args([ "sing-box", "check", "-c", config_path ]);
 		if (r.code == 0)
 			return { status: "ok", detail: config_path };
 		let clean_err = trim_str(replace(as_string(r.out), /\x1b\[[0-9;]*m/g, ""));
@@ -180,10 +207,19 @@ function get_clash_api_info(core, config_path) {
 		let cfg = read_json_file(config_path);
 		if (cfg && cfg.experimental && cfg.experimental.clash_api) {
 			if (cfg.experimental.clash_api.external_controller)
-				addr = as_string(cfg.experimental.clash_api.external_controller);
+				addr = trim_str(cfg.experimental.clash_api.external_controller);
 			if (cfg.experimental.clash_api.secret)
 				secret = as_string(cfg.experimental.clash_api.secret);
 		}
+	}
+	if (!valid_controller_addr(addr)) {
+		return {
+			status: "error",
+			url: null,
+			has_secret: length(secret) > 0,
+			connections: null,
+			detail: "Invalid Clash API controller address"
+		};
 	}
 	if (index(addr, ":") == 0)
 		addr = "127.0.0.1" + addr;
@@ -192,8 +228,13 @@ function get_clash_api_info(core, config_path) {
 	if (!cmd_exists("curl"))
 		return { status: "unverifiable", url: url, has_secret: length(secret) > 0, connections: null, detail: "curl not available" };
 
-	let hdr = length(secret) > 0 ? (" -H " + shell_quote("Authorization: Bearer " + secret)) : "";
-	let r = capture_cmd("curl -sS --max-time 3" + hdr + " " + shell_quote(url + "/connections"));
+	let curl_args = [ "curl", "-sS", "--connect-timeout", "2", "--max-time", "3" ];
+	if (length(secret) > 0 && match(secret, /[\r\n]/) == null) {
+		push(curl_args, "-H");
+		push(curl_args, "Authorization: Bearer " + secret);
+	}
+	push(curl_args, url + "/connections");
+	let r = capture_args(curl_args);
 	if (r.code != 0) {
 		return {
 			status: core.running ? "error" : "warning",
@@ -417,9 +458,11 @@ return {
 	trim_str: trim_str,
 	shell_quote: shell_quote,
 	capture_cmd: capture_cmd,
+	capture_args: capture_args,
 	cmd_exists: cmd_exists,
 	read_json_file: read_json_file,
 	detect_core_adapter: detect_core_adapter,
+	get_core_version: get_core_version,
 	find_core_config_path: find_core_config_path,
 	get_clash_api_info: get_clash_api_info,
 	get_clash_api_secret: get_clash_api_secret,

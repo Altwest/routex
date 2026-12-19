@@ -752,6 +752,44 @@ rc=0
 ROUTEX_SIGNING_PUBKEY="$KEY_DIR/trusted.pub" sh "$PREPARE_MIRROR" "3.2.9" "$PM_TMP/dist_corrupt" "$PM_TMP/mirror_corrupt" >/dev/null 2>&1 || rc=$?
 assert_ne "$rc" "0" "T17e: prepare-mirror.sh rejects corrupted artifact (SHA-256 mismatch)"
 
+# Self-signed release with untrusted key placed inside DIST_DIR must fail
+mkdir -p "$PM_TMP/dist_selfsigned"
+create_signed_release "$PM_TMP/dist_selfsigned" "3.2.9" "$KEY_DIR/untrusted.sec"
+cp "$KEY_DIR/untrusted.pub" "$PM_TMP/dist_selfsigned/release-signing.pub"
+rc=0
+ROUTEX_SIGNING_PUBKEY="" sh "$PREPARE_MIRROR" "3.2.9" "$PM_TMP/dist_selfsigned" "$PM_TMP/mirror_selfsigned" >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "T17f: prepare-mirror.sh refuses DIST_DIR/release-signing.pub as trust anchor"
+assert_eq "$([ ! -d "$PM_TMP/mirror_selfsigned/releases/3.2.9" ] && echo clean || echo dirty)" "clean" "T17f: No partial mirror created on self-signed DIST_DIR key"
+
+# Explicitly pointing ROUTEX_SIGNING_PUBKEY inside DIST_DIR must also fail
+rc=0
+ROUTEX_SIGNING_PUBKEY="$PM_TMP/dist_selfsigned/release-signing.pub" sh "$PREPARE_MIRROR" "3.2.9" "$PM_TMP/dist_selfsigned" "$PM_TMP/mirror_selfsigned_env" >/dev/null 2>&1 || rc=$?
+assert_ne "$rc" "0" "T17g: prepare-mirror.sh refuses ROUTEX_SIGNING_PUBKEY located inside DIST_DIR"
+assert_eq "$([ ! -d "$PM_TMP/mirror_selfsigned_env/releases/3.2.9" ] && echo clean || echo dirty)" "clean" "T17g: No partial mirror created when ROUTEX_SIGNING_PUBKEY is inside DIST_DIR"
+
+# T17h: No staging or latest tmp leaks on success or SIGTERM interruption
+leftovers=$(find "$PM_TMP/mirror_ok" \( -name '.staging-*' -o -name 'release.json.tmp.*' \) 2>/dev/null | wc -l | tr -d ' ')
+assert_eq "$leftovers" "0" "T17h: prepare-mirror.sh leaves no staging/tmp files after success"
+mkdir -p "$PM_TMP/mirror_term_bin"
+cat >"$PM_TMP/mirror_term_bin/cp" <<'EOF'
+#!/bin/sh
+for a in "$@"; do
+	case "$a" in
+	*/.staging-*) sleep 5 ;;
+	esac
+done
+exec /bin/cp "$@"
+EOF
+chmod 0755 "$PM_TMP/mirror_term_bin/cp"
+PATH="$PM_TMP/mirror_term_bin:$PATH" ROUTEX_SIGNING_PUBKEY="$KEY_DIR/trusted.pub" \
+	sh "$PREPARE_MIRROR" "3.2.9" "$PM_TMP/dist_ok" "$PM_TMP/mirror_term" >/dev/null 2>&1 &
+PM_TERM_PID=$!
+sleep 1
+kill -TERM "$PM_TERM_PID" 2>/dev/null || true
+wait "$PM_TERM_PID" 2>/dev/null || true
+term_leftovers=$(find "$PM_TMP/mirror_term" \( -name '.staging-*' -o -name 'release.json.tmp.*' \) 2>/dev/null | wc -l | tr -d ' ')
+assert_eq "$term_leftovers" "0" "T17h: prepare-mirror.sh cleans up mktemp staging dir on SIGTERM"
+
 # ==============================================================================
 # Test 18: gh-proxy & ghfast returning HTML page instead of binary package
 # ==============================================================================
@@ -826,6 +864,171 @@ run_inst --version 3.2.7 || rc=$?
 assert_ne "$rc" "0" "T21b: Unsigned public release (no SHA256SUMS.sig) is blocked in auto mode"
 assert_file_contains "$SB_OUT" "SHA256SUMS.sig" "T21b: Auto mode prints clear hint about missing SHA256SUMS.sig"
 assert_file_not_contains "$SB_EVENTS" "opkg install" "T21b: No package installed in auto mode for unsigned public release"
+
+# ==============================================================================
+# Test 22: wget / uclient-fetch HTTP status parsing (ERROR <code> & HTTP error <code>)
+# ==============================================================================
+for http_code in 404 429 500 502 503; do
+	for fmt in wget_error uclient_http_error; do
+		setup_case "t22_${fmt}_${http_code}"
+		rm -f "$SB_BIN/curl"
+		cat >"$SB_BIN/wget" <<EOF
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+	case "\$1" in
+	-O) out="\$2"; shift 2 ;;
+	-T) shift 2 ;;
+	*) shift ;;
+	esac
+done
+if [ "$fmt" = "wget_error" ]; then
+	echo "2026-01-01 00:00:00 ERROR $http_code: Mock Error." >&2
+else
+	echo "Downloading 'https://github.com/Altwest/routex/releases/download/3.2.7/SHA256SUMS'" >&2
+	echo "HTTP error $http_code" >&2
+fi
+rm -f "\$out" 2>/dev/null || true
+exit 1
+EOF
+		chmod 0755 "$SB_BIN/wget"
+		rc=0
+		run_inst --source github --version 3.2.7 || rc=$?
+		assert_ne "$rc" "0" "T22 ($fmt $http_code): installer fails cleanly on HTTP $http_code"
+		assert_file_contains "$SB_LOG" "source=github stage=download file=SHA256SUMS error=http_${http_code}" "T22 ($fmt $http_code): parses error=http_${http_code} from stderr"
+		assert_file_not_contains "$SB_EVENTS" "opkg install" "T22 ($fmt $http_code): no package installed on HTTP $http_code"
+	done
+done
+
+# ==============================================================================
+# Test 23: Rollback with user config validation error (OverSecureVPN self-download)
+# ==============================================================================
+setup_case "t23_rollback_config_validation_error"
+cat >>"$SB_ROOT/usr/lib/opkg/status" <<'EOF'
+Package: routex
+Version: 3.2.6
+Status: install user installed
+
+Package: luci-app-routex
+Version: 3.2.6
+Status: install user installed
+
+EOF
+cat >"$SB_ROOT/etc/config/routex" <<'EOF'
+config section 'OverSecureVPN'
+	option connection_type 'subscription'
+	option download_via_section 'OverSecureVPN'
+EOF
+cat >"$SB_ROOT/etc/init.d/routex" <<'EOF'
+#!/bin/sh
+echo "routex_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status)
+	[ "${MOCK_ROUTEX_STATUS:-0}" = 0 ]
+	exit $?
+	;;
+enabled)
+	exit 0
+	;;
+restart)
+	if grep -q "option download_via_section 'OverSecureVPN'" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
+		echo "ubus: service routex Not found" >&2
+		echo "udhcpc: no lease, failing" >&2
+		echo "Validation error: section 'OverSecureVPN' cannot download subscription via its own rule" >&2
+		exit 1
+	fi
+	exit 0
+	;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/routex"
+
+rc=0
+run_inst --source github --version 3.2.7 || rc=$?
+assert_eq "$rc" "4" "T23.1: Update fails and enters recoverable rollback state with exit code 4"
+t23_ver=$(awk '/^Package: routex$/{f=1;next} f&&/^Version:/{print $2;exit} f&&/^$/{f=0}' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$t23_ver" "3.2.6" "T23.2: Previous package version 3.2.6 is restored and confirmed"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rollback_failed_config" "T23.3: State transitions from rolling_back to rollback_failed_config"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PACKAGES_RESTORED=1" "T23.4a: State records packages_restored=1"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_CONFIG_RESTORED=1" "T23.4b: State records config_restored=1"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_SERVICE_STARTED=0" "T23.4c: State records service_started=0"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_HEALTH_CHECK=0" "T23.4d: State records health_check=0"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "OverSecureVPN" "T23.5a: State preserves exact OverSecureVPN root cause"
+assert_file_not_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_ROOT_CAUSE=ubus" "T23.5b: ubus Not found is NOT classified as primary root cause"
+assert_file_not_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_ROOT_CAUSE=udhcpc" "T23.5c: udhcpc no lease is NOT classified as primary root cause"
+assert_eq "$([ -s "$SB_ROOT/etc/routex/update-state/rollback-diagnostics.log" ] && echo saved || echo missing)" "saved" "T23.5d: Rollback diagnostics file is saved"
+assert_file_contains "$SB_OUT" "OverSecureVPN" "T23.5e: User output displays exact OverSecureVPN root cause"
+assert_file_contains "$SB_OUT" "sh install.sh --recover-rollback" "T23.5f: User output prints recovery command"
+assert_file_contains "$SB_OUT" "no factory reset is required" "T23.5g: User output confirms no factory reset is required"
+
+# Step 5: Plain rerun without --recover-rollback must NOT loop rollback or reinstall packages
+t23_installs_before=$(grep -c 'opkg install' "$SB_EVENTS" || true)
+rc=0
+run_inst --source github --version 3.2.7 || rc=$?
+t23_installs_after=$(grep -c 'opkg install' "$SB_EVENTS" || true)
+assert_eq "$rc" "4" "T23.6a: Plain rerun exits 4 without looping rollback"
+assert_eq "$t23_installs_after" "$t23_installs_before" "T23.6b: Plain rerun does NOT reinstall packages or loop rollback"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rollback_failed_config" "T23.6c: State remains rollback_failed_config"
+
+# Step 6: Retry with --recover-rollback before fixing config does NOT damage 3.2.6 or reinstall packages
+rc=0
+run_inst --recover-rollback || rc=$?
+t23_installs_retry1=$(grep -c 'opkg install' "$SB_EVENTS" || true)
+t23_ver_retry1=$(awk '/^Package: routex$/{f=1;next} f&&/^Version:/{print $2;exit} f&&/^$/{f=0}' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$rc" "4" "T23.7a: --recover-rollback before config fix still fails safely with exit 4"
+assert_eq "$t23_installs_retry1" "$t23_installs_before" "T23.7b: --recover-rollback does NOT reinstall already-installed 3.2.6 packages"
+assert_eq "$t23_ver_retry1" "3.2.6" "T23.7c: Installed 3.2.6 version is preserved intact"
+
+# Step 7: Fix user config (remove circular download_via_section) and run --recover-rollback
+cat >"$SB_ROOT/etc/config/routex" <<'EOF'
+config section 'OverSecureVPN'
+	option connection_type 'subscription'
+	option download_via_section ''
+EOF
+rc=0
+run_inst --recover-rollback || rc=$?
+t23_installs_retry2=$(grep -c 'opkg install' "$SB_EVENTS" || true)
+t23_ver_retry2=$(awk '/^Package: routex$/{f=1;next} f&&/^Version:/{print $2;exit} f&&/^$/{f=0}' "$SB_ROOT/usr/lib/opkg/status")
+assert_eq "$rc" "0" "T23.8a: --recover-rollback succeeds after user fixes configuration"
+assert_eq "$t23_installs_retry2" "$t23_installs_before" "T23.8b: Recovery does NOT reinstall packages when 3.2.6 is already installed"
+assert_eq "$t23_ver_retry2" "3.2.6" "T23.8c: Previous version 3.2.6 remains installed after recovery"
+assert_file_contains "$SB_ROOT/etc/config/routex" "option download_via_section ''" "T23.8d: Fixed user configuration is preserved (not overwritten by broken backup)"
+assert_eq "$([ ! -d "$SB_ROOT/etc/routex/update-state" ] && echo clean || echo dirty)" "clean" "T23.8e: Update state and diagnostics cleaned after confirmed recovery"
+
+# Step 8: Noise-only output (ubus Not found + udhcpc no lease) must NOT be classified as root cause
+setup_case "t23_rollback_noise_only"
+cat >>"$SB_ROOT/usr/lib/opkg/status" <<'EOF'
+Package: routex
+Version: 3.2.6
+Status: install user installed
+
+Package: luci-app-routex
+Version: 3.2.6
+Status: install user installed
+
+EOF
+cat >"$SB_ROOT/etc/init.d/routex" <<'EOF'
+#!/bin/sh
+echo "routex_init:$1" >>"$SB_EVENTS"
+case "$1" in
+status) exit 0 ;;
+enabled) exit 0 ;;
+restart)
+	echo "ubus: service routex Not found" >&2
+	echo "Command failed: Not found" >&2
+	echo "udhcpc: no lease, failing" >&2
+	exit 1
+	;;
+esac
+exit 0
+EOF
+chmod 0755 "$SB_ROOT/etc/init.d/routex"
+rc=0
+run_inst --source github --version 3.2.7 || rc=$?
+assert_eq "$rc" "4" "T23.9a: Noise-only startup failure exits 4 cleanly"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "STATE_PHASE=rollback_failed_service" "T23.9b: Noise-only failure transitions to rollback_failed_service (not rolling_back)"
+assert_file_contains "$SB_ROOT/etc/routex/update-state/state" "background ubus/udhcpc notices excluded" "T23.9c: ubus Not found and udhcpc no lease are excluded from primary root cause"
 
 printf '\n=== Mirror & Offline Test Summary: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

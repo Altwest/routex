@@ -110,6 +110,7 @@ const ZAPRET_UC = LIB_DIR + "/providers/zapret/runtime.uc";
 const ZAPRET2_UC = LIB_DIR + "/providers/zapret2/runtime.uc";
 const BYEDPI_UC = LIB_DIR + "/providers/byedpi/runtime.uc";
 const PACKAGES_UC = LIB_DIR + "/core/packages.uc";
+const DPI_LAB_UC = LIB_DIR + "/dpi_lab/lab.uc";
 
 let start_subscription_update_lock_held = false;
 let subscription_caches_prepared = getenv("ROUTEX_SUBSCRIPTION_CACHES_PREPARED") || "0";
@@ -915,6 +916,9 @@ function start() {
 
 function stop_impl() {
 	let status = 0;
+
+	if (fs.stat(DPI_LAB_UC) != null)
+		command_success_from_args([ "ucode", "-L", LIB_DIR, DPI_LAB_UC, "stop", "routex_stop" ]);
 
 	if (!setting_bool("dont_touch_dhcp", false)) {
 		let dns_status = dnsmasq_restore(false);

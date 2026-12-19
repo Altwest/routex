@@ -89,6 +89,18 @@ function command_output_from_args(args) {
 	return command_output(command_from_args(args));
 }
 
+function capture_command_from_args(args) {
+	let pipe = fs.popen(command_from_args(args) + " 2>&1", "r");
+	if (!pipe)
+		return { code: 1, output: "" };
+	let data = pipe.read("all");
+	let status = pipe.close();
+	let code = int(status);
+	if (code > 255)
+		code = int(code / 256);
+	return { code: code, output: data == null ? "" : as_string(data) };
+}
+
 function command_exists(name) {
 	return command_success_from_args([ "command", "-v", name ]);
 }
@@ -275,9 +287,89 @@ function owner_pid() {
 	return match(pid, /^[0-9]+$/) != null ? pid : "0";
 }
 
+const LOCK_GRACE_SECONDS = 5;
+
+function pid_state(pid) {
+	pid = as_string(pid);
+	if (match(pid, /^[1-9][0-9]*$/) == null)
+		return null;
+	let raw = fs.readfile("/proc/" + pid + "/status");
+	if (!raw)
+		return null;
+	for (let line in split(raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m)
+			return m[1];
+	}
+	return null;
+}
+
+function pid_starttime(pid) {
+	pid = as_string(pid);
+	if (match(pid, /^[1-9][0-9]*$/) == null)
+		return "";
+	let raw = fs.readfile("/proc/" + pid + "/stat");
+	if (!raw)
+		return "";
+	let rp = rindex(raw, ")");
+	if (rp < 0)
+		return "";
+	let fields = split(substr(raw, rp + 2), " ");
+	return (length(fields) > 19 && match(fields[19], /^[0-9]+$/)) ? fields[19] : "";
+}
+
 function pid_running(pid) {
 	pid = as_string(pid);
-	return match(pid, /^[0-9]+$/) != null && command_success_from_args([ "kill", "-0", pid ]);
+	if (match(pid, /^[1-9][0-9]*$/) == null)
+		return false;
+	let st = pid_state(pid);
+	if (st != null)
+		return st != "Z" && st != "X";
+	return command_success_from_args([ "kill", "-0", pid ]);
+}
+
+function pid_incarnation_running(pid, expected_ticks) {
+	if (!pid_running(pid))
+		return false;
+	expected_ticks = trim(as_string(expected_ticks));
+	if (expected_ticks != "" && match(expected_ticks, /^[0-9]+$/)) {
+		let actual = pid_starttime(pid);
+		return actual != "" && actual == expected_ticks;
+	}
+	return true;
+}
+
+function open_dir_lock_guard(lock_dir) {
+	let guard_path = lock_dir + ".guard";
+	let info = fs.lstat(guard_path);
+	if (info && info.type != "file")
+		return null;
+	let f = fs.open(guard_path, "ae", 384);
+	if (!f)
+		return null;
+	if (f.lock("x"))
+		return f;
+	f.close();
+	return null;
+}
+
+function safe_remove_dir_lock(lock_dir, marker_name) {
+	let info = fs.lstat(lock_dir);
+	if (!info)
+		return true;
+	if (info.type != "directory")
+		return false;
+	for (let entry in (fs.lsdir(lock_dir) || [])) {
+		if (entry != marker_name && entry != "ticks")
+			return false;
+		let epath = lock_dir + "/" + entry;
+		let einfo = fs.lstat(epath);
+		if (!einfo || einfo.type != "file")
+			return false;
+	}
+	fs.unlink(lock_dir + "/" + marker_name);
+	fs.unlink(lock_dir + "/ticks");
+	return fs.rmdir(lock_dir) != false;
 }
 
 function module_command(args) {
@@ -392,31 +484,63 @@ function cleanup_tmp_dir() {
 
 function acquire_component_lock() {
 	ensure_dir(RUNTIME_STATE_DIR);
-	if (command_success_from_args([ "mkdir", COMPONENT_LOCK_DIR ])) {
-		write_file(COMPONENT_LOCK_DIR + "/pid", owner_pid() + "\n");
-		lock_held = true;
-		return true;
+	let me = as_string(owner_pid());
+	let my_ticks = pid_starttime(me);
+	let guard = open_dir_lock_guard(COMPONENT_LOCK_DIR);
+	if (!guard)
+		return false;
+	let ok = false;
+	try {
+		if (!fs.mkdir(COMPONENT_LOCK_DIR, 448)) {
+			let st = fs.lstat(COMPONENT_LOCK_DIR);
+			if (st && st.type == "directory") {
+				let current_owner = trim(split(as_string(read_file(COMPONENT_LOCK_DIR + "/pid")), /\r?\n/)[0]);
+				let current_ticks = trim(split(as_string(read_file(COMPONENT_LOCK_DIR + "/ticks")), /\r?\n/)[0]);
+				let valid_pid = match(current_owner, /^[1-9][0-9]*$/) != null;
+				if (valid_pid && current_owner == me && (current_ticks == "" || current_ticks == my_ticks)) {
+					lock_held = true;
+					ok = true;
+				} else if (valid_pid && pid_incarnation_running(current_owner, current_ticks)) {
+					ok = false;
+				} else if (!valid_pid && (now_seconds() - int(st.mtime || 0)) < LOCK_GRACE_SECONDS) {
+					ok = false;
+				} else if (safe_remove_dir_lock(COMPONENT_LOCK_DIR, "pid") && fs.mkdir(COMPONENT_LOCK_DIR, 448)) {
+					write_file(COMPONENT_LOCK_DIR + "/pid", me + "\n");
+					if (my_ticks != "")
+						write_file(COMPONENT_LOCK_DIR + "/ticks", my_ticks + "\n");
+					lock_held = true;
+					ok = true;
+				}
+			}
+		} else {
+			write_file(COMPONENT_LOCK_DIR + "/pid", me + "\n");
+			if (my_ticks != "")
+				write_file(COMPONENT_LOCK_DIR + "/ticks", my_ticks + "\n");
+			lock_held = true;
+			ok = true;
+		}
+	} catch (e) {
+		ok = false;
 	}
-
-	let current_owner = trim(read_file(COMPONENT_LOCK_DIR + "/pid"));
-	if (current_owner != "" && pid_running(current_owner))
-		return false;
-
-	remove_file(COMPONENT_LOCK_DIR + "/pid");
-	command_success_from_args([ "rmdir", COMPONENT_LOCK_DIR ]);
-	if (!command_success_from_args([ "mkdir", COMPONENT_LOCK_DIR ]))
-		return false;
-
-	write_file(COMPONENT_LOCK_DIR + "/pid", owner_pid() + "\n");
-	lock_held = true;
-	return true;
+	guard.close();
+	return ok;
 }
 
 function release_component_lock() {
 	if (!lock_held)
 		return;
-	remove_file(COMPONENT_LOCK_DIR + "/pid");
-	command_success_from_args([ "rmdir", COMPONENT_LOCK_DIR ]);
+	let me = as_string(owner_pid());
+	let my_ticks = pid_starttime(me);
+	let guard = open_dir_lock_guard(COMPONENT_LOCK_DIR);
+	if (guard) {
+		try {
+			let current_owner = trim(split(as_string(read_file(COMPONENT_LOCK_DIR + "/pid")), /\r?\n/)[0]);
+			let current_ticks = trim(split(as_string(read_file(COMPONENT_LOCK_DIR + "/ticks")), /\r?\n/)[0]);
+			if (current_owner == me && (current_ticks == "" || current_ticks == my_ticks))
+				safe_remove_dir_lock(COMPONENT_LOCK_DIR, "pid");
+		} catch (e) {}
+		guard.close();
+	}
 	lock_held = false;
 }
 
@@ -1249,6 +1373,32 @@ function normalize_sing_box_version(value) {
 	return trim(helper_output("updates-normalize-sing-box-version", [ value ]));
 }
 
+function pinned_third_party_digest(asset_url) {
+	let pin_file = "/etc/routex/third-party-pins";
+	if (!file_nonempty(pin_file))
+		return "";
+	let name = path_basename(asset_url);
+	let raw = read_file(pin_file);
+	for (let line in split(raw, "\n")) {
+		let m = match(trim(line), /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/);
+		if (m && (trim(m[2]) == name || trim(m[2]) == asset_url))
+			return lc(m[1]);
+	}
+	return "";
+}
+
+function trusted_third_party_digest(asset_url, untrusted_digest) {
+	let pin = pinned_third_party_digest(asset_url);
+	if (pin != "")
+		return pin;
+	if (getenv("ROUTEX_ALLOW_UNVERIFIED") == "1") {
+		updates_log("No trusted pin for " + path_basename(asset_url) + "; using upstream digest (ROUTEX_ALLOW_UNVERIFIED=1)", "warn");
+		return untrusted_digest;
+	}
+	updates_log("No trusted pin for " + path_basename(asset_url) + "; refusing unverified third-party component", "error");
+	return "";
+}
+
 function resolve_zapret_release(arch) {
 	let release_json = fetch_github_release_json("remittor", "zapret-openwrt");
 	if (release_json == "")
@@ -1260,7 +1410,7 @@ function resolve_zapret_release(arch) {
 	let version = extract_zapret_bundle_version(fields[1]);
 	if (version == "")
 		version = trim(helper_output("string-remove-suffix", [ fields[1], ".zip" ]));
-	let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ]));
+	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ])));
 	return {
 		arch: fields[0],
 		bundle_name: fields[1],
@@ -1284,7 +1434,7 @@ function resolve_zapret2_release(arch) {
 	let version = normalize_zapret_version(fields[4]);
 	if (version == "")
 		return null;
-	let asset_sha256 = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ]));
+	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ])));
 	return {
 		arch: fields[0],
 		package_name: fields[1],
@@ -1343,7 +1493,7 @@ function resolve_byedpi_release(arch) {
 	let fields = split(resolved, "\t");
 	if (length(fields) < 4)
 		return null;
-	let asset_sha256 = trim(helper_output_input(releases_json, "release-asset-digest-by-url", [ fields[2] ]));
+	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(releases_json, "release-asset-digest-by-url", [ fields[2] ])));
 	return {
 		arch: fields[0],
 		package_name: fields[1],
@@ -1600,13 +1750,12 @@ function restore_sing_box_service_from_marker(marker) {
 }
 
 function core_release_asset_digest(release_json, asset_url) {
-	let digest = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
-	if (digest != "")
-		return digest;
-	if (!match(asset_url, /^https:\/\/github\.com\/(Dushnilin\/tachyon-core|shtorm-7\/sing-box-extended)\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/))
-		return "";
-	let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
-	return trim(helper_output_input(http_get(manifest_url), "checksum-manifest-digest", [ path_basename(asset_url) ]));
+	let untrusted = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
+	if (untrusted == "" && match(asset_url, /^https:\/\/github\.com\/(Dushnilin\/tachyon-core|shtorm-7\/sing-box-extended)\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)) {
+		let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
+		untrusted = trim(helper_output_input(http_get(manifest_url), "checksum-manifest-digest", [ path_basename(asset_url) ]));
+	}
+	return trusted_third_party_digest(asset_url, untrusted);
 }
 
 function resolve_sing_box_extended_arch_suffix() {
@@ -1679,10 +1828,30 @@ function resolve_sing_box_extended_release(compressed) {
 	return set_sing_box_extended_release_from_json(release_json, compressed);
 }
 
+function capture_checked_two_stage_pipe(stage1, stage2) {
+	let rc_file = "/tmp/.rx_tar_pipe_" + owner_pid() + "_" + clock()[0] + "_" + clock()[1] + ".rc";
+	let cmd = "( ( " + stage1 + " ); _rc=$?; [ $_rc -eq 0 ] || printf '%s\\n' $_rc > " + shell_quote(rc_file) + " ) | " + stage2;
+	let res = command_capture(cmd);
+	let s1_raw = fs.readfile(rc_file);
+	fs.unlink(rc_file);
+	let s1_rc = (s1_raw != null && trim(s1_raw) != "") ? int(trim(s1_raw)) : 0;
+	if (res.status != 0 || s1_rc != 0)
+		return { status: res.status != 0 ? res.status : s1_rc, output: "" };
+	return res;
+}
+
 function rollback_archive_field(path, field) {
-	let metadata = is_apk() ? command_output_from_args([ "apk", "--allow-untrusted", "adbdump", path ]) :
-		command_output("(tar -xzOf " + shell_quote(path) + " control.tar.gz 2>/dev/null || tar -xzOf " +
-			shell_quote(path) + " ./control.tar.gz 2>/dev/null) | tar -xzOf - ./control 2>/dev/null");
+	let metadata = "";
+	if (is_apk()) {
+		metadata = command_output_from_args([ "apk", "--allow-untrusted", "adbdump", path ]);
+	} else {
+		let res = capture_checked_two_stage_pipe(
+			"(tar -xzOf " + shell_quote(path) + " control.tar.gz 2>/dev/null || tar -xzOf " +
+				shell_quote(path) + " ./control.tar.gz 2>/dev/null)",
+			"tar -xzOf - ./control 2>/dev/null"
+		);
+		metadata = res.status == 0 ? res.output : "";
+	}
 	let key = (is_apk() ? field : field == "name" ? "Package" : field == "version" ? "Version" :
 		field == "arch" ? "Architecture" : "Installed-Size") + ":";
 	for (let line in split(metadata, "\n")) {
@@ -1701,9 +1870,20 @@ function rollback_archive_digest(path) {
 function rollback_ipk_unpacked_bytes(path) {
 	// OpenWrt producers have used both bytes and KiB for Installed-Size.
 	// Measure the actual archive as a lower bound instead of trusting that unit.
-	return int(trim(command_output("(tar -xzOf " + shell_quote(path) +
-		" data.tar.gz 2>/dev/null || tar -xzOf " + shell_quote(path) +
-		" ./data.tar.gz 2>/dev/null) | tar -tvzf - 2>/dev/null | awk '{ sum += $3 } END { printf \"%.0f\", sum }'")));
+	let res = capture_checked_two_stage_pipe(
+		"(tar -xzOf " + shell_quote(path) + " data.tar.gz 2>/dev/null || tar -xzOf " +
+			shell_quote(path) + " ./data.tar.gz 2>/dev/null)",
+		"tar -tvzf - 2>/dev/null"
+	);
+	if (res.status != 0)
+		return -1;
+	let total = 0;
+	for (let line in split(res.output, "\n")) {
+		let fields = split(trim(line), /\s+/);
+		if (length(fields) >= 3 && match(fields[2], /^[0-9]+$/) != null)
+			total += int(fields[2]);
+	}
+	return total;
 }
 
 function rollback_archive_info(path, name, version) {
@@ -1724,8 +1904,12 @@ function rollback_archive_info(path, name, version) {
 			if (length(fields) > 1 && fields[1] == arch)
 				supported = true;
 		}
-		if (!command_success("(tar -xzOf " + shell_quote(path) + " data.tar.gz 2>/dev/null || tar -xzOf " +
-			shell_quote(path) + " ./data.tar.gz 2>/dev/null) | tar -tzf - >/dev/null 2>&1"))
+		let verify_res = capture_checked_two_stage_pipe(
+			"(tar -xzOf " + shell_quote(path) + " data.tar.gz 2>/dev/null || tar -xzOf " +
+				shell_quote(path) + " ./data.tar.gz 2>/dev/null)",
+			"tar -tzf - >/dev/null 2>&1"
+		);
+		if (verify_res.status != 0)
 			return null;
 	}
 	let size_text = as_string(rollback_archive_field(path, "installed-size"));
@@ -1734,6 +1918,8 @@ function rollback_archive_info(path, name, version) {
 	let size = int(size_text);
 	if (!is_apk()) {
 		let unpacked = rollback_ipk_unpacked_bytes(path);
+		if (unpacked < 0)
+			return null;
 		if (unpacked > size)
 			size = unpacked;
 	}
@@ -3461,10 +3647,8 @@ function verify_routex_manifest_signature(latest_version, sums_file, allow_prev_
 	let req_sig = getenv("ROUTEX_REQUIRE_SIGNATURE") || "auto";
 	if (req_sig == "0" && (getenv("ROUTEX_SIGNING_PUBKEY") || "") == "")
 		return true;
-	if (req_sig != "1" && pubkey == "")
-		return true;
 	if (pubkey == "" || !file_nonempty(pubkey)) {
-		updates_log("Trusted signing public key is missing or empty; refusing LuCI self-update", "error");
+		updates_log("Trusted signing public key is missing or empty; refusing LuCI self-update (set ROUTEX_REQUIRE_SIGNATURE=0 to opt out)", "error");
 		return false;
 	}
 	let sig_url = ROUTEX_DOWNLOAD_URL + "/" + ROUTEX_RELEASE_REPO + "/releases/download/" + latest_version + "/SHA256SUMS.sig";
@@ -3531,27 +3715,65 @@ const UPDATE_STATE_DIR = getenv("ROUTEX_STATE_DIR") || "/etc/routex/update-state
 function acquire_routex_state_lock() {
 	ensure_dir(UPDATE_STATE_DIR);
 	let lock_dir = UPDATE_STATE_DIR + "/op.lock";
-	if (command_success_from_args([ "mkdir", lock_dir ])) {
-		write_file(lock_dir + "/owner", "luci:" + owner_pid() + "\n");
-		return true;
+	let me = as_string(owner_pid());
+	let my_ticks = pid_starttime(me);
+	let owner_line = my_ticks != "" ? ("luci:" + me + ":" + my_ticks + "\n") : ("luci:" + me + "\n");
+	let guard = open_dir_lock_guard(lock_dir);
+	if (!guard)
+		return false;
+	let ok = false;
+	try {
+		if (fs.mkdir(lock_dir, 448)) {
+			write_file(lock_dir + "/owner", owner_line);
+			ok = true;
+		} else {
+			let st = fs.lstat(lock_dir);
+			if (st && st.type == "directory") {
+				let owner_info = trim(split(as_string(read_file(lock_dir + "/owner")), /\r?\n/)[0]);
+				let parts = split(owner_info, ":");
+				let role = length(parts) >= 1 ? parts[0] : "";
+				let pid = length(parts) >= 2 ? parts[1] : "";
+				let ticks = length(parts) >= 3 ? parts[2] : "";
+				let valid_pid = match(pid, /^[1-9][0-9]*$/) != null;
+				if (valid_pid && role == "luci" && pid == me && (ticks == "" || ticks == my_ticks)) {
+					ok = true;
+				} else if (valid_pid && pid_incarnation_running(pid, ticks)) {
+					ok = false;
+				} else if (!valid_pid && (now_seconds() - int(st.mtime || 0)) < LOCK_GRACE_SECONDS) {
+					ok = false;
+				} else if (safe_remove_dir_lock(lock_dir, "owner") && fs.mkdir(lock_dir, 448)) {
+					write_file(lock_dir + "/owner", owner_line);
+					ok = true;
+				}
+			}
+		}
+	} catch (e) {
+		ok = false;
 	}
-	let owner_info = trim(read_file(lock_dir + "/owner"));
-	let parts = split(owner_info, ":");
-	let pid = length(parts) >= 2 ? parts[1] : "";
-	if (pid != "" && command_success_from_args([ "kill", "-0", pid ]))
-		return false;
-	command_success_from_args([ "rm", "-rf", lock_dir ]);
-	if (!command_success_from_args([ "mkdir", lock_dir ]))
-		return false;
-	write_file(lock_dir + "/owner", "luci:" + owner_pid() + "\n");
-	return true;
+	guard.close();
+	return ok;
 }
 
 function release_routex_state_lock() {
-	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR + "/op.lock" ]);
+	let lock_dir = UPDATE_STATE_DIR + "/op.lock";
+	let me = as_string(owner_pid());
+	let my_ticks = pid_starttime(me);
+	let guard = open_dir_lock_guard(lock_dir);
+	if (!guard)
+		return;
+	try {
+		let owner_info = trim(split(as_string(read_file(lock_dir + "/owner")), /\r?\n/)[0]);
+		let parts = split(owner_info, ":");
+		let role = length(parts) >= 1 ? parts[0] : "";
+		let pid = length(parts) >= 2 ? parts[1] : "";
+		let ticks = length(parts) >= 3 ? parts[2] : "";
+		if (role == "luci" && pid == me && (ticks == "" || ticks == my_ticks))
+			safe_remove_dir_lock(lock_dir, "owner");
+	} catch (e) {}
+	guard.close();
 }
 
-function write_routex_update_state(phase, prev_version, latest_version, was_running, backup_config, rb_files) {
+function write_routex_update_state(phase, prev_version, latest_version, was_running, backup_config, rb_files, extra) {
 	ensure_dir(UPDATE_STATE_DIR);
 	let state_obj = {
 		owner: "luci",
@@ -3562,54 +3784,242 @@ function write_routex_update_state(phase, prev_version, latest_version, was_runn
 		backup_config: backup_config || "",
 		rb_files: rb_files || []
 	};
+	if (type(extra) == "object") {
+		if (extra.packages_restored != null)
+			state_obj.packages_restored = extra.packages_restored ? true : false;
+		if (extra.config_restored != null)
+			state_obj.config_restored = extra.config_restored ? true : false;
+		if (extra.service_started != null)
+			state_obj.service_started = extra.service_started ? true : false;
+		if (extra.health_check != null)
+			state_obj.health_check = extra.health_check ? true : false;
+		if (extra.failure_class != null)
+			state_obj.failure_class = as_string(extra.failure_class);
+		if (extra.root_cause != null)
+			state_obj.root_cause = as_string(extra.root_cause);
+		if (extra.diag_file != null)
+			state_obj.diag_file = as_string(extra.diag_file);
+		if (extra.recovery_cmd != null)
+			state_obj.recovery_cmd = as_string(extra.recovery_cmd);
+	}
 	let tmp_state = UPDATE_STATE_DIR + "/state.json.tmp";
 	if (write_file(tmp_state, sprintf("%J\n", state_obj)))
 		command_success_from_args([ "mv", "-f", tmp_state, UPDATE_STATE_DIR + "/state.json" ]);
 }
 
 function clear_routex_update_state() {
-	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR + "/state", UPDATE_STATE_DIR + "/state.json", UPDATE_STATE_DIR + "/rollback" ]);
+	command_success_from_args([ "rm", "-rf", UPDATE_STATE_DIR + "/state", UPDATE_STATE_DIR + "/state.json", UPDATE_STATE_DIR + "/rollback-diagnostics.log", UPDATE_STATE_DIR + "/rollback" ]);
 	release_routex_state_lock();
 }
 
-function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason) {
+function is_routex_service_noise_line(line) {
+	let s = trim(as_string(line));
+	if (s == "")
+		return true;
+	if (match(s, /ubus.*Not found/i) ||
+		match(s, /Command failed:\s*Not found/i) ||
+		match(s, /udhcpc:\s*(no lease|sending discover|started|broadcasting)/i))
+		return true;
+	return false;
+}
+
+function classify_routex_service_failure(output, default_class) {
+	let cls = default_class || "service_start";
+	let config_cause = "";
+	let generic_cause = "";
+	let saw_noise = false;
+	for (let raw_line in split(as_string(output), "\n")) {
+		let line = trim(replace(as_string(raw_line), /[\r\t]+/g, " "));
+		if (line == "")
+			continue;
+		if (is_routex_service_noise_line(line)) {
+			saw_noise = true;
+			continue;
+		}
+		if (config_cause == "" && match(line, /(validation|invalid|config|configuration|subscription|own section|own rule|circular|detour|uci|parse error|syntax error|section |cannot download|self-referen|oversecure|duplicate|missing required|schema)/i)) {
+			config_cause = substr(line, 0, 240);
+			break;
+		}
+		if (generic_cause == "" && match(line, /(error|failed|fatal|denied|cannot|unable|not running|not applied|missing|refus)/i))
+			generic_cause = substr(line, 0, 240);
+	}
+	if (config_cause != "")
+		return { failure_class: "config_validation", root_cause: config_cause };
+	if (generic_cause != "")
+		return { failure_class: cls, root_cause: generic_cause };
+	if (saw_noise)
+		return {
+			failure_class: cls,
+			root_cause: "Service did not become healthy (unclassified runtime failure; background ubus/udhcpc notices excluded)"
+		};
+	if (cls == "health_check")
+		return { failure_class: "health_check", root_cause: "RouteX service failed post-rollback health check" };
+	return { failure_class: "service_start", root_cause: "RouteX service failed to start after rollback" };
+}
+
+function save_routex_rollback_diagnostics(phase, prev_version, latest_version, reason, res, raw_output) {
+	ensure_dir(UPDATE_STATE_DIR);
+	let diag_path = UPDATE_STATE_DIR + "/rollback-diagnostics.log";
+	let text = sprintf(
+		"phase=%s\nold_version=%s\ntarget_version=%s\norig_reason=%s\npackages_restored=%d\nconfig_restored=%d\nservice_started=%d\nhealth_check=%d\nfailure_class=%s\nroot_cause=%s\nrecovery_command=sh install.sh --recover-rollback\n\n--- service output ---\n%s\n",
+		phase,
+		as_string(prev_version),
+		as_string(latest_version),
+		as_string(reason),
+		res.packages_restored ? 1 : 0,
+		res.config_restored ? 1 : 0,
+		res.service_started ? 1 : 0,
+		res.health_check ? 1 : 0,
+		as_string(res.failure_class),
+		as_string(res.root_cause),
+		as_string(raw_output) != "" ? as_string(raw_output) : "(no service output captured)"
+	);
+	if (write_file(diag_path, text)) {
+		command_success_from_args([ "chmod", "0600", diag_path ]);
+		return diag_path;
+	}
+	return "";
+}
+
+function rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, reason, preserve_user_config, latest_version) {
 	updates_log("Original RouteX self-update error: " + reason, "error");
 	updates_log("Rolling back RouteX to previous version " + prev_version, "warn");
-	let rb_ok = true;
-	if (length(rb_files) > 0) {
+	let res = {
+		ok: false,
+		phase: "rolling_back",
+		packages_restored: false,
+		config_restored: false,
+		service_started: false,
+		health_check: false,
+		failure_class: "",
+		root_cause: "",
+		diag_file: "",
+		recovery_cmd: "sh install.sh --recover-rollback"
+	};
+
+	let pkgs_already_match = false;
+	if (prev_version != "" && installed_package_version("routex") == prev_version && file_exists(SERVICE_INIT)) {
+		let need_app = false;
+		for (let f in (rb_files || [])) {
+			if (match(as_string(f), /luci-app-routex_/))
+				need_app = true;
+		}
+		if (!need_app || installed_package_version("luci-app-routex") == prev_version)
+			pkgs_already_match = true;
+	}
+
+	let pkgs_ok = true;
+	if (pkgs_already_match) {
+		updates_log("RouteX packages already match previous version " + prev_version + "; skipping reinstall");
+	} else if (length(rb_files) > 0) {
 		let rb_cmd = is_apk() ? pkg_install_files_command(rb_files) : command_from_args([ "opkg", "install", "--force-downgrade", "--force-reinstall", ...rb_files ]);
 		if (!run_logged_install("Rolling back RouteX to " + prev_version, rb_cmd))
-			rb_ok = false;
+			pkgs_ok = false;
 	}
-	if (prev_version != "" && installed_package_version("routex") != "" && installed_package_version("routex") != prev_version)
-		rb_ok = false;
-	if (backup_config != "" && file_exists(backup_config)) {
+	if (prev_version != "" && installed_package_version("routex") != prev_version)
+		pkgs_ok = false;
+	res.packages_restored = pkgs_ok;
+
+	let cfg_ok = true;
+	if (preserve_user_config) {
+		updates_log("Preserving user-modified " + CONFIG_FILE + " during recovery retry");
+	} else if (backup_config != "" && file_exists(backup_config)) {
 		if (!command_success_from_args([ "cp", "-f", backup_config, CONFIG_FILE ]))
-			rb_ok = false;
+			cfg_ok = false;
 		command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
 	}
+	res.config_restored = cfg_ok;
+
 	remove_file("/var/luci-indexcache");
 	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");
 	command_success("rm -rf /tmp/luci-modulecache/ 2>/dev/null");
 	if (file_exists("/etc/init.d/rpcd") && !command_success_from_args([ "/etc/init.d/rpcd", "reload" ]))
 		command_success_from_args([ "/etc/init.d/rpcd", "restart" ]);
 	command_success_from_args([ "killall", "-HUP", "rpcd" ]);
+
+	let svc_output = "";
 	if (was_running) {
 		routex_was_running = true;
-		if (file_exists(SERVICE_INIT))
+		if (file_exists(SERVICE_INIT)) {
 			command_success_from_args([ SERVICE_INIT, "enable" ]);
-		restart_routex_after_successful_change();
-		if (!wait_routex_running_after_sing_box_change())
-			rb_ok = false;
-	} else if (file_exists(SERVICE_INIT)) {
-		command_success_from_args([ SERVICE_INIT, "stop" ]);
+			let restart_res = capture_command_from_args([ SERVICE_INIT, "restart" ]);
+			svc_output = restart_res.output;
+			if (restart_res.code == 0) {
+				res.service_started = true;
+				if (wait_routex_running_after_sing_box_change()) {
+					res.health_check = true;
+				} else {
+					let classified = classify_routex_service_failure(svc_output, "health_check");
+					res.failure_class = classified.failure_class;
+					res.root_cause = classified.root_cause;
+				}
+			} else {
+				let classified = classify_routex_service_failure(svc_output, "service_start");
+				res.failure_class = classified.failure_class;
+				res.root_cause = classified.root_cause;
+			}
+		} else {
+			res.failure_class = "service_start";
+			res.root_cause = SERVICE_INIT + " is missing after rollback";
+		}
+	} else {
+		if (file_exists(SERVICE_INIT))
+			command_success_from_args([ SERVICE_INIT, "stop" ]);
+		res.service_started = true;
+		res.health_check = true;
 	}
+
 	clear_version_caches();
-	if (rb_ok)
-		updates_log("Rollback result: restored RouteX " + prev_version + " and verified previous state");
-	else
-		updates_log("Rollback result: failed to fully restore RouteX " + prev_version, "error");
-	return rb_ok;
+	res.ok = res.packages_restored && res.config_restored && res.service_started && res.health_check;
+	if (res.ok) {
+		res.phase = "completed";
+		updates_log(sprintf("Rollback result: restored RouteX %s and verified previous state (packages_restored=1 config_restored=1 service_started=1 health_check=1)", prev_version));
+		return res;
+	}
+
+	if (res.packages_restored && (!res.service_started || !res.health_check)) {
+		res.phase = res.failure_class == "config_validation" ? "rollback_failed_config" : "rollback_failed_service";
+		res.diag_file = save_routex_rollback_diagnostics(res.phase, prev_version, latest_version || "", reason, res, svc_output);
+		write_routex_update_state(res.phase, prev_version, latest_version || "", was_running, backup_config, rb_files, res);
+		updates_log(sprintf(
+			"Rollback status (%s): packages_restored=%d config_restored=%d service_started=%d health_check=%d; RouteX %s packages are already installed (no factory reset required); root cause (%s): %s; fix /etc/config/routex and retry recovery (%s)",
+			res.phase,
+			res.packages_restored ? 1 : 0,
+			res.config_restored ? 1 : 0,
+			res.service_started ? 1 : 0,
+			res.health_check ? 1 : 0,
+			prev_version,
+			res.failure_class,
+			res.root_cause,
+			res.recovery_cmd
+		), "error");
+	} else {
+		res.phase = "rolling_back";
+		if (res.failure_class == "")
+			res.failure_class = "package_restore";
+		if (res.root_cause == "")
+			res.root_cause = "Failed to restore RouteX " + prev_version + " packages";
+		res.diag_file = save_routex_rollback_diagnostics(res.phase, prev_version, latest_version || "", reason, res, svc_output);
+		updates_log("Rollback result: failed to fully restore RouteX " + prev_version + " (" + res.root_cause + ")", "error");
+	}
+	return res;
+}
+
+function rollback_failure_summary(prev_version, res, fallback_prefix) {
+	if (res && res.packages_restored && (!res.service_started || !res.health_check)) {
+		return sprintf(
+			"RouteX %s packages are restored (packages_restored=1, config_restored=%d, service_started=%d, health_check=%d), but service failed to start (%s): %s. No factory reset required; fix /etc/config/routex and run %s or retry in LuCI. Diagnostics: %s",
+			prev_version,
+			res.config_restored ? 1 : 0,
+			res.service_started ? 1 : 0,
+			res.health_check ? 1 : 0,
+			res.phase,
+			res.root_cause || "unknown error",
+			res.recovery_cmd || "sh install.sh --recover-rollback",
+			res.diag_file || (UPDATE_STATE_DIR + "/rollback-diagnostics.log")
+		);
+	}
+	return fallback_prefix + "; rollback materials preserved in " + UPDATE_STATE_DIR;
 }
 
 function recover_interrupted_routex_self_update() {
@@ -3634,18 +4044,19 @@ function recover_interrupted_routex_self_update() {
 			else if ((m[1] == "STATE_PKG_BACKEND" || m[1] == "STATE_PKG_APP" || m[1] == "STATE_PKG_I18N") && m[2] != "")
 				push(rb_files, m[2]);
 		}
-		if (phase == "" || phase == "prepared") {
+		if (phase == "" || phase == "prepared" || phase == "completed") {
 			clear_routex_update_state();
 			return false;
 		}
+		let preserve_cfg = (phase == "rollback_failed_config" || phase == "rollback_failed_service");
 		updates_log("Detected interrupted CLI RouteX update (owner: cli, phase: " + phase + "); recovering previous version " + old_ver, "warn");
-		let ok = rollback_routex_self_update(old_ver, rb_files, cfg_bak, was_run == 1, "Recovered interrupted CLI update from phase " + phase);
-		if (ok) {
+		let rb_res = rollback_routex_self_update(old_ver, rb_files, cfg_bak, was_run == 1, "Recovered interrupted CLI update from phase " + phase, preserve_cfg, target_ver);
+		if (rb_res.ok) {
 			clear_routex_update_state();
 			action_success("routex", "install", "Recovered interrupted CLI RouteX update and restored " + old_ver, old_ver, target_ver, 0, "recovered");
 		}
 		release_routex_state_lock();
-		action_fail("routex", "install", "Failed to recover interrupted CLI RouteX update; rollback materials preserved in " + UPDATE_STATE_DIR, old_ver, target_ver);
+		action_fail("routex", "install", rollback_failure_summary(old_ver, rb_res, "Failed to recover interrupted CLI RouteX update"), old_ver, target_ver);
 		return true;
 	}
 	let raw = read_file(state_path);
@@ -3659,20 +4070,22 @@ function recover_interrupted_routex_self_update() {
 		clear_routex_update_state();
 		return false;
 	}
-	if (st.phase == "prepared") {
+	if (st.phase == "prepared" || st.phase == "completed") {
 		clear_routex_update_state();
 		return false;
 	}
 	let st_owner = st.owner || "luci";
+	let preserve_cfg = (st.phase == "rollback_failed_config" || st.phase == "rollback_failed_service");
 	updates_log("Detected interrupted RouteX self-update (owner: " + st_owner + ", phase: " + st.phase + "); recovering previous version " + st.prev_version, "warn");
-	write_routex_update_state("rolling_back", st.prev_version, st.latest_version, st.was_running == 1, st.backup_config, st.rb_files);
-	let ok = rollback_routex_self_update(st.prev_version, st.rb_files || [], st.backup_config || "", st.was_running == 1, "Recovered interrupted LuCI self-update from phase " + st.phase);
-	if (ok) {
+	if (!preserve_cfg)
+		write_routex_update_state("rolling_back", st.prev_version, st.latest_version, st.was_running == 1, st.backup_config, st.rb_files);
+	let rb_res = rollback_routex_self_update(st.prev_version, st.rb_files || [], st.backup_config || "", st.was_running == 1, "Recovered interrupted LuCI self-update from phase " + st.phase, preserve_cfg, st.latest_version);
+	if (rb_res.ok) {
 		clear_routex_update_state();
 		action_success("routex", "install", "Recovered interrupted RouteX self-update and restored " + st.prev_version, st.prev_version, st.latest_version, 0, "recovered");
 	}
 	release_routex_state_lock();
-	action_fail("routex", "install", "Failed to recover interrupted RouteX self-update; rollback materials preserved in " + UPDATE_STATE_DIR, st.prev_version, st.latest_version);
+	action_fail("routex", "install", rollback_failure_summary(st.prev_version, rb_res, "Failed to recover interrupted RouteX self-update"), st.prev_version, st.latest_version);
 	return true;
 }
 
@@ -3747,28 +4160,32 @@ function install_routex() {
 			push(files, i18n_file);
 		if (!run_logged_install("Installing RouteX release " + latest_version + " packages", pkg_install_files_command(files))) {
 			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
-			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "APK package installation failed"))
+			let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "APK package installation failed", false, latest_version);
+			if (rb_res.ok)
 				clear_routex_update_state();
-			action_fail("routex", "install", package_failure_message("Failed to install RouteX release packages"), prev_version, latest_version);
+			action_fail("routex", "install", rb_res.ok ? package_failure_message("Failed to install RouteX release packages") : rollback_failure_summary(prev_version, rb_res, package_failure_message("Failed to install RouteX release packages")), prev_version, latest_version);
 		}
 	} else {
 		if (!run_logged_install("Installing LuCI app package " + release.app_name, pkg_install_files_command([ app_file ]))) {
 			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
-			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI app package"))
+			let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI app package", false, latest_version);
+			if (rb_res.ok)
 				clear_routex_update_state();
-			action_fail("routex", "install", package_failure_message("Failed to install LuCI app package"), prev_version, latest_version);
+			action_fail("routex", "install", rb_res.ok ? package_failure_message("Failed to install LuCI app package") : rollback_failure_summary(prev_version, rb_res, package_failure_message("Failed to install LuCI app package")), prev_version, latest_version);
 		}
 		if (i18n_file != "" && !run_logged_install("Installing LuCI Russian i18n package " + release.i18n_name, pkg_install_files_command([ i18n_file ]))) {
 			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
-			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI Russian i18n package"))
+			let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install LuCI Russian i18n package", false, latest_version);
+			if (rb_res.ok)
 				clear_routex_update_state();
-			action_fail("routex", "install", package_failure_message("Failed to install LuCI Russian i18n package"), prev_version, latest_version);
+			action_fail("routex", "install", rb_res.ok ? package_failure_message("Failed to install LuCI Russian i18n package") : rollback_failure_summary(prev_version, rb_res, package_failure_message("Failed to install LuCI Russian i18n package")), prev_version, latest_version);
 		}
 		if (!run_logged_install("Installing RouteX package " + release.backend_name, pkg_install_files_command([ backend_file ]))) {
 			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
-			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install RouteX backend package"))
+			let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "Failed to install RouteX backend package", false, latest_version);
+			if (rb_res.ok)
 				clear_routex_update_state();
-			action_fail("routex", "install", package_failure_message("Failed to install RouteX package"), prev_version, latest_version);
+			action_fail("routex", "install", rb_res.ok ? package_failure_message("Failed to install RouteX package") : rollback_failure_summary(prev_version, rb_res, package_failure_message("Failed to install RouteX package")), prev_version, latest_version);
 		}
 	}
 
@@ -3783,9 +4200,10 @@ function install_routex() {
 		restart_routex_after_successful_change();
 		if (!wait_routex_running_after_sing_box_change()) {
 			write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
-			if (rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "RouteX service failed health check after self-update"))
+			let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, "RouteX service failed health check after self-update", false, latest_version);
+			if (rb_res.ok)
 				clear_routex_update_state();
-			action_fail("routex", "install", "RouteX self-update failed health check; previous version restored", prev_version, latest_version);
+			action_fail("routex", "install", rb_res.ok ? "RouteX self-update failed health check; previous version restored" : rollback_failure_summary(prev_version, rb_res, "RouteX self-update failed health check"), prev_version, latest_version);
 		}
 	}
 	if (pre_install_pubkey_raw != "" && file_nonempty(DEFAULT_SIGNING_PUBKEY)) {

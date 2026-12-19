@@ -35,9 +35,18 @@ function job_pid_path(id) { return RUN_DIR + "/" + id + ".pid"; }
 function write_job_state(id, state) {
 	ensure_run_dir();
 	let p = job_json_path(id);
-	let tmp = p + ".tmp";
-	fs.writefile(tmp, sprintf("%.2J\n", state));
-	fs.rename(tmp, p);
+	let tmp = p + ".tmp." + int(clock()[1]);
+	let payload = sprintf("%.2J\n", state);
+	let written = fs.writefile(tmp, payload);
+	if (written == null || written != length(payload)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (!fs.rename(tmp, p)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 function read_job_state(id) {
@@ -46,8 +55,16 @@ function read_job_state(id) {
 }
 
 function is_pid_alive(pid) {
-	if (!pid || int(pid) <= 1) return false;
-	return fs.stat("/proc/" + int(pid)) != null;
+	let p = int(pid || 0);
+	if (p <= 1) return false;
+	let raw = fs.readfile("/proc/" + p + "/status");
+	if (!raw) return false;
+	for (let line in split(raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m)
+			return m[1] != "Z" && m[1] != "X";
+	}
+	return false;
 }
 
 function find_active_job(kind) {
@@ -456,6 +473,20 @@ function handle_action(raw_json) {
 		if (!valid_job_id(id)) return { success: false, error: "Invalid job_id" };
 		let st = read_job_state(id);
 		if (!st) return { success: false, error: "Job not found" };
+		if (st.status == "running" || st.status == "queued") {
+			let pid_raw = fs.readfile(job_pid_path(id));
+			let pid = pid_raw ? int(backend.trim_str(pid_raw)) : 0;
+			let age = time() - int(st.started_at || 0);
+			let within_grace = (st.status == "queued" && pid <= 1 && age >= 0 && age < 5);
+			let timed_out = age > 600;
+			if (timed_out || (!within_grace && (pid <= 1 || !is_pid_alive(pid)))) {
+				st.status = "error";
+				st.error = timed_out ? "Job timed out" : "Worker process exited unexpectedly";
+				st.finished_at = time();
+				write_job_state(id, st);
+				fs.unlink(job_pid_path(id));
+			}
+		}
 		return { success: true, state: st };
 	}
 	if (action == "cancel_job") {

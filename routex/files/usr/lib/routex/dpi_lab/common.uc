@@ -108,8 +108,11 @@ function write_json_atomic(path, data) {
 		ensure_dir(dir);
 	let tmp = path + ".tmp." + current_pid();
 	let encoded = sprintf("%.2J\n", data);
-	if (fs.writefile(tmp, encoded) == null)
+	let written = fs.writefile(tmp, encoded);
+	if (written == null || written != length(encoded)) {
+		fs.unlink(tmp);
 		return false;
+	}
 	if (!fs.rename(tmp, path)) {
 		fs.unlink(tmp);
 		return false;
@@ -122,10 +125,125 @@ function cmd_exists(name) {
 	return r.code == 0 && length(trim_str(r.out)) > 0;
 }
 
+function get_pid_state(pid) {
+	let p = int(pid || 0);
+	if (p <= 1) return null;
+	let raw = fs.readfile("/proc/" + p + "/status");
+	if (!raw) return null;
+	for (let line in split(raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m)
+			return m[1];
+	}
+	return null;
+}
+
+function is_pid_zombie(pid) {
+	let st = get_pid_state(pid);
+	return st == "Z" || st == "X";
+}
+
 function is_pid_alive(pid) {
 	let p = int(pid || 0);
 	if (p <= 1) return false;
-	return fs.stat("/proc/" + p) != null;
+	let st = get_pid_state(pid);
+	return st != null && st != "Z" && st != "X";
+}
+
+function get_pid_starttime(pid) {
+	let p = int(pid || 0);
+	if (p <= 1) return null;
+	let raw = fs.readfile("/proc/" + p + "/stat");
+	if (!raw) return null;
+	let rp = rindex(raw, ")");
+	if (rp < 0) return null;
+	let rest = substr(raw, rp + 2);
+	let fields = split(rest, " ");
+	if (length(fields) <= 19 || !match(fields[19], /^\d+$/))
+		return null;
+	return fields[19];
+}
+
+function read_pid_cmdline(pid) {
+	let p = int(pid || 0);
+	if (p <= 1) return null;
+	let raw = fs.readfile("/proc/" + p + "/cmdline");
+	if (raw == null || length(raw) == 0)
+		return null;
+	let parts = split(raw, "\x00");
+	while (length(parts) > 0 && parts[length(parts) - 1] == "")
+		pop(parts);
+	return length(parts) > 0 ? parts : null;
+}
+
+function is_dpi_lab_worker_pid(pid, job_id, expected_starttime) {
+	if (!is_pid_alive(pid))
+		return false;
+	if (expected_starttime != null && as_string(expected_starttime) != "") {
+		let actual_st = get_pid_starttime(pid);
+		if (!actual_st || actual_st != as_string(expected_starttime))
+			return false;
+	}
+	let argv = read_pid_cmdline(pid);
+	if (!argv)
+		return false;
+	let has_script = false;
+	let has_run_job = false;
+	let has_job_id = job_id == null || as_string(job_id) == "";
+	let jid = as_string(job_id);
+	for (let arg in argv) {
+		if (match(arg, /(^|\/)dpi_lab\/lab\.uc$/))
+			has_script = true;
+		if (arg == "run-job")
+			has_run_job = true;
+		if (!has_job_id && arg == jid)
+			has_job_id = true;
+	}
+	return has_script && has_run_job && has_job_id;
+}
+
+function is_dpi_lab_sandbox_child_pid(pid, opts) {
+	if (!is_pid_alive(pid))
+		return false;
+	let o = type(opts) == "object" ? opts : {};
+	if (o.starttime != null && as_string(o.starttime) != "") {
+		let actual_st = get_pid_starttime(pid);
+		if (!actual_st || actual_st != as_string(o.starttime))
+			return false;
+	}
+	let argv = read_pid_cmdline(pid);
+	if (!argv)
+		return false;
+	let has_bin = false;
+	let has_qnum = false;
+	let q1 = "--qnum=" + SANDBOX_QUEUE_ZAPRET;
+	let q2 = "--qnum=" + SANDBOX_QUEUE_ZAPRET2;
+	let q_expected = o.queue_num ? ("--qnum=" + int(o.queue_num)) : null;
+	for (let i = 0; i < length(argv); i++) {
+		let arg = argv[i];
+		if (i <= 1 && match(arg, /(^|\/)nfqws2?$/))
+			has_bin = true;
+		if (q_expected != null) {
+			if (arg == q_expected)
+				has_qnum = true;
+		} else if (arg == q1 || arg == q2) {
+			has_qnum = true;
+		}
+	}
+	return has_bin && has_qnum;
+}
+
+function is_routex_process_pid(pid) {
+	if (!is_pid_alive(pid))
+		return false;
+	let argv = read_pid_cmdline(pid);
+	if (!argv)
+		return false;
+	for (let arg in argv) {
+		if (match(arg, /(^|\/)routex([-.][A-Za-z0-9_]+)?(\/|$)/))
+			return true;
+	}
+	return false;
 }
 
 function valid_id(id) {
@@ -284,7 +402,14 @@ return {
 	write_json_atomic,
 	capture_cmd,
 	cmd_exists,
+	get_pid_state,
+	is_pid_zombie,
 	is_pid_alive,
+	get_pid_starttime,
+	read_pid_cmdline,
+	is_dpi_lab_worker_pid,
+	is_dpi_lab_sandbox_child_pid,
+	is_routex_process_pid,
 	valid_id,
 	scrub_secrets,
 	scrub_object,

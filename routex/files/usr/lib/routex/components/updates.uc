@@ -827,7 +827,9 @@ function write_crontab_text(text) {
 	if (tmp == "")
 		return false;
 
-	if (fs.writefile(tmp, as_string(text)) == null) {
+	let payload = as_string(text);
+	let written = fs.writefile(tmp, payload);
+	if (written == null || written != length(payload)) {
 		fs.unlink(tmp);
 		return false;
 	}
@@ -1157,7 +1159,18 @@ function subscription_cleanup_jobs() {
 
 function pid_running(pid) {
 	pid = as_string(pid);
-	return job_pid_valid(pid) && command_success_from_args([ "kill", "-0", pid ]);
+	if (!job_pid_valid(pid))
+		return false;
+	let st_raw = fs.readfile("/proc/" + pid + "/status");
+	if (st_raw != null) {
+		for (let line in split(st_raw, /\r?\n/)) {
+			let m = match(line, /^State:\s+([A-Za-z])/);
+			if (m)
+				return m[1] != "Z" && m[1] != "X";
+		}
+		return false;
+	}
+	return command_success_from_args([ "kill", "-0", pid ]);
 }
 
 function write_subscription_stale_job_state(path) {

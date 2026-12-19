@@ -7,9 +7,12 @@ let as_string = common.as_string;
 
 const UCI_STATE_FILE = getenv("ROUTEX_UCI_STATE_FILE") || getenv("UCI_STATE") || "";
 const UCI_LOG_FILE = getenv("ROUTEX_UCI_LOG_FILE") || getenv("UCI_LOG") || "";
+const UCI_CONFIG_DIR = getenv("ROUTEX_UCI_CONFIG_DIR") || "";
+const UCI_SAVEDIR = getenv("ROUTEX_UCI_SAVEDIR") || "";
 
 let runtime_cursor = false;
 let loaded_packages = {};
+let load_errors = {};
 
 function words(value) {
 	value = trim(as_string(value));
@@ -267,7 +270,10 @@ function cursor() {
 		return runtime_cursor;
 
 	try {
-		runtime_cursor = require("uci").cursor();
+		if (UCI_CONFIG_DIR != "" || UCI_SAVEDIR != "")
+			runtime_cursor = require("uci").cursor(UCI_CONFIG_DIR != "" ? UCI_CONFIG_DIR : null, UCI_SAVEDIR != "" ? UCI_SAVEDIR : null);
+		else
+			runtime_cursor = require("uci").cursor();
 	}
 	catch (e) {
 		runtime_cursor = null;
@@ -279,6 +285,11 @@ function available() {
 	return fixture_enabled() || cursor() != null;
 }
 
+function last_error(package_name) {
+	package_name = as_string(package_name);
+	return as_string(load_errors[package_name] || "");
+}
+
 function load(package_name) {
 	package_name = as_string(package_name);
 	if (fixture_enabled())
@@ -287,16 +298,29 @@ function load(package_name) {
 		return true;
 
 	let c = cursor();
-	if (c == null)
+	if (c == null) {
+		load_errors[package_name] = "UCI cursor unavailable";
 		return false;
+	}
 
 	try {
-		if (!c.load(package_name))
+		if (!c.load(package_name)) {
+			let err = "";
+			try {
+				err = as_string(c.error() || "");
+			}
+			catch (e2) {
+				err = "";
+			}
+			load_errors[package_name] = err != "" ? err : "Failed to load package";
 			return false;
+		}
+		delete load_errors[package_name];
 		loaded_packages[package_name] = true;
 		return true;
 	}
 	catch (e) {
+		load_errors[package_name] = as_string(e);
 		return false;
 	}
 }
@@ -344,7 +368,8 @@ function get_all(package_name, section_name) {
 		return null;
 
 	try {
-		load(package_name);
+		if (!load(package_name))
+			return null;
 		section_name = resolve_section_name(c, package_name, section_name);
 		if (section_name == "")
 			return null;
@@ -437,7 +462,8 @@ function add(package_name, type_name) {
 		return "";
 
 	try {
-		load(package_name);
+		if (!load(package_name))
+			return "";
 		let section = c.add(as_string(package_name), as_string(type_name));
 		return as_string(section);
 	}
@@ -564,7 +590,8 @@ function sections(package_name, type_name) {
 
 	let result = [];
 	try {
-		load(package_name);
+		if (!load(package_name))
+			return [];
 		c.foreach(package_name, as_string(type_name), function(section) {
 			let name = section_name(section);
 			if (name != "")
@@ -594,7 +621,8 @@ function section_objects(package_name, type_name) {
 
 	let result = [];
 	try {
-		load(package_name);
+		if (!load(package_name))
+			return [];
 		c.foreach(package_name, as_string(type_name), function(section) {
 			if (type(section) == "object")
 				push(result, section);
@@ -609,6 +637,7 @@ function section_objects(package_name, type_name) {
 return {
 	available,
 	load,
+	last_error,
 	get,
 	get_all,
 	exists,

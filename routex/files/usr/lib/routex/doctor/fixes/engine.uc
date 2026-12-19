@@ -395,10 +395,51 @@ function fix_fw_reapply_routex(issue) {
 	};
 }
 
+function valid_rt_table_name(value) {
+	return type(value) == "string" && match(value, /^[A-Za-z0-9_.-]{1,64}$/) != null;
+}
+
+function valid_fwmark_value(value) {
+	return type(value) == "string" && match(value, /^(0x[0-9a-fA-F]{1,8}|[0-9]{1,10})(\/(0x[0-9a-fA-F]{1,8}|[0-9]{1,10}))?$/) != null;
+}
+
+function rule_table_present(rules_output, rt_table) {
+	let needle = "lookup " + rt_table;
+	for (let line in split(lib.as_string(rules_output), /\r?\n/)) {
+		let pos = index(line, needle);
+		if (pos < 0)
+			continue;
+		let after = substr(line, pos + length(needle), 1);
+		if (after == "" || after == " " || after == "\t")
+			return true;
+	}
+	return false;
+}
+
 function fix_net_reapply_routes(issue) {
 	// Never modify LAN IP or WAN settings! Only restore RouteX's own rt_tables entry & service route.
-	let rt_table = lib.constants.RT_TABLE_NAME || "routex";
-	let rt_file = "/etc/iproute2/rt_tables";
+	let rt_table = lib.trim_str(lib.constants.RT_TABLE_NAME || "routex");
+	let fakeip_mark = lib.trim_str(lib.constants.NFT_FAKEIP_MARK || "0x04000000");
+	if (!valid_rt_table_name(rt_table)) {
+		return {
+			attempted: false,
+			ok: false,
+			error: "invalid_rt_table",
+			message: "Недопустимое имя таблицы маршрутизации RouteX.",
+			modified_files: []
+		};
+	}
+	if (!valid_fwmark_value(fakeip_mark)) {
+		return {
+			attempted: false,
+			ok: false,
+			error: "invalid_fakeip_mark",
+			message: "Недопустимое значение fwmark RouteX.",
+			modified_files: []
+		};
+	}
+
+	let rt_file = getenv("ROUTEX_RT_TABLES") || "/etc/iproute2/rt_tables";
 	let modified = [];
 	let bak_id = "";
 
@@ -408,18 +449,22 @@ function fix_net_reapply_routes(issue) {
 		if (!bak.success)
 			return { attempted: false, ok: false, message: "Не удалось создать резервную копию " + rt_file + " (" + bak.error + ").", modified_files: [] };
 		bak_id = bak.id;
-		lib.ensure_dir("/etc/iproute2", 493);
+		let rt_dir = replace(rt_file, /\/[^\/]+$/, "");
+		if (rt_dir != "" && rt_dir != rt_file)
+			lib.ensure_dir(rt_dir, 493);
 		let updated = raw + (length(raw) > 0 && substr(raw, length(raw) - 1) != "\n" ? "\n" : "") + "200 " + rt_table + "\n";
-		if (fs.writefile(rt_file, updated) == null) {
+		let written = fs.writefile(rt_file, updated);
+		if (written == null || written != length(updated)) {
 			backup_mgr.rollback_backup(bak.id);
 			return { attempted: true, ok: false, message: "Ошибка обновления " + rt_file + "; выполнен откат.", modified_files: [], backup_id: bak.id, rolled_back: true };
 		}
 		push(modified, rt_file);
 	}
 
-	let fakeip_mark = lib.constants.NFT_FAKEIP_MARK || "0x04000000";
-	lib.run_cmd("ip -4 rule show | grep -q 'lookup " + rt_table + "' || ip -4 rule add fwmark " + fakeip_mark + " table " + rt_table + " priority 105", 5);
-	let r_res = lib.run_cmd("ip -4 route replace local 0.0.0.0/0 dev lo table " + rt_table, 5);
+	let rules_res = lib.run_args([ "ip", "-4", "rule", "show" ], 5);
+	if (rules_res.status != 0 || !rule_table_present(rules_res.output, rt_table))
+		lib.run_args([ "ip", "-4", "rule", "add", "fwmark", fakeip_mark, "table", rt_table, "priority", "105" ], 5);
+	let r_res = lib.run_args([ "ip", "-4", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", rt_table ], 5);
 
 	return {
 		attempted: true,
@@ -588,4 +633,4 @@ function apply_fix(issue, confirmed, chosen_variant) {
 	};
 }
 
-return { apply_fix, recheck_category };
+return { apply_fix, recheck_category, fix_net_reapply_routes };

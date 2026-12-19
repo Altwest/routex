@@ -232,10 +232,47 @@ function current_pid() {
 	return cached_pid;
 }
 
+function get_pid_state(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1) return null;
+	let raw = fs.readfile("/proc/" + pid + "/status");
+	if (!raw) return null;
+	for (let line in split(raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m) return m[1];
+	}
+	return null;
+}
+
+function get_pid_starttime(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1) return null;
+	let raw = fs.readfile("/proc/" + pid + "/stat");
+	if (!raw) return null;
+	let rp = rindex(raw, ")");
+	if (rp < 0) return null;
+	let fields = split(substr(raw, rp + 2), " ");
+	if (length(fields) <= 19 || !match(fields[19], /^\d+$/))
+		return null;
+	return fields[19];
+}
+
 function is_pid_alive(pid) {
-	pid = int(pid);
+	pid = int(pid || 0);
 	if (pid <= 1) return false;
-	return fs.stat("/proc/" + pid) != null;
+	let st = get_pid_state(pid);
+	return st != null && st != "Z" && st != "X";
+}
+
+function is_pid_incarnation_alive(pid, expected_ticks) {
+	if (!is_pid_alive(pid))
+		return false;
+	let exp = trim_str(expected_ticks);
+	if (exp != "" && match(exp, /^\d+$/)) {
+		let actual = get_pid_starttime(pid);
+		return actual != null && actual == exp;
+	}
+	return true;
 }
 
 function ensure_dir(path) {
@@ -288,13 +325,45 @@ function read_json_file(path) {
 	}
 }
 
+function run_checked_pipe(stages) {
+	if (type(stages) != "array" || length(stages) == 0)
+		return 1;
+	if (length(stages) == 1)
+		return run_cmd(stages[0]);
+	let base = "/tmp/.rx_pipe_" + current_pid() + "_" + int(clock()[0]) + "_" + int(clock()[1]);
+	let status_files = [];
+	let parts = [];
+	for (let i = 0; i < length(stages) - 1; i++) {
+		let sf = base + "_" + i + ".rc";
+		push(status_files, sf);
+		push(parts, "( ( " + stages[i] + " ); _rc=$?; [ $_rc -eq 0 ] || printf '%s\\n' $_rc > " + shell_quote(sf) + " )");
+	}
+	push(parts, stages[length(stages) - 1]);
+	let last_rc = run_cmd(join(" | ", parts));
+	let final_rc = last_rc;
+	for (let sf in status_files) {
+		let raw = fs.readfile(sf);
+		fs.unlink(sf);
+		if (final_rc == 0 && raw != null && trim_str(raw) != "") {
+			let s_rc = int(trim_str(raw));
+			if (s_rc != 0)
+				final_rc = s_rc;
+		}
+	}
+	return final_rc;
+}
+
 function write_text_atomic(path, text) {
 	let dir = replace(as_string(path), /\/[^\/]+$/, "");
 	if (dir != "" && dir != path)
 		ensure_dir(dir);
+	let payload = as_string(text);
 	let tmp = path + ".tmp." + current_pid();
-	if (fs.writefile(tmp, as_string(text)) == null)
+	let written = fs.writefile(tmp, payload);
+	if (written == null || written != length(payload)) {
+		fs.unlink(tmp);
 		return false;
+	}
 	if (!fs.rename(tmp, path)) {
 		fs.unlink(tmp);
 		return false;
@@ -306,8 +375,141 @@ function write_json_atomic(path, data) {
 	return write_text_atomic(path, sprintf("%.2J\n", data));
 }
 
+const LOCK_GRACE_SEC = 5;
+
 function read_pid_file(path) {
-	return int(trim_str(fs.readfile(path) || "0"));
+	let raw = fs.readfile(path);
+	if (raw == null)
+		return 0;
+	let first = trim_str(split(raw, /\r?\n/)[0]);
+	return match(first, /^[1-9][0-9]{0,19}$/) ? int(first) : 0;
+}
+
+function read_lock_owner(lock_dir) {
+	let pid = read_pid_file(lock_dir + "/pid");
+	let ticks_raw = fs.readfile(lock_dir + "/ticks");
+	let ticks = ticks_raw != null ? trim_str(split(ticks_raw, /\r?\n/)[0]) : "";
+	if (!match(ticks, /^\d+$/))
+		ticks = "";
+	return { pid, ticks };
+}
+
+function open_lock_guard(lock_dir, blocking) {
+	let guard_path = lock_dir + ".guard";
+	let info = fs.lstat(guard_path);
+	if (info && info.type != "file")
+		return null;
+	let f = fs.open(guard_path, "ae", 384);
+	if (!f)
+		return null;
+	if (f.lock(blocking ? "x" : "xn"))
+		return f;
+	f.close();
+	return null;
+}
+
+function write_lock_owner(lock_dir, pid, ticks) {
+	let p_text = "" + pid + "\n";
+	let pf = fs.open(lock_dir + "/pid", "we", 384);
+	if (!pf)
+		return false;
+	let pok = pf.write(p_text) == length(p_text);
+	pf.close();
+	if (!pok || fs.readfile(lock_dir + "/pid") != p_text)
+		return false;
+	if (ticks && match(ticks, /^\d+$/)) {
+		let t_text = ticks + "\n";
+		let tf = fs.open(lock_dir + "/ticks", "we", 384);
+		if (tf) {
+			tf.write(t_text);
+			tf.close();
+		}
+	}
+	return true;
+}
+
+function remove_lock_dir(lock_dir) {
+	let info = fs.lstat(lock_dir);
+	if (!info)
+		return true;
+	if (info.type != "directory")
+		return false;
+	fs.unlink(lock_dir + "/pid");
+	fs.unlink(lock_dir + "/ticks");
+	return fs.rmdir(lock_dir) != false;
+}
+
+function lock_dir_held_locked(lock_dir, me, my_ticks) {
+	let st = fs.lstat(lock_dir);
+	if (!st)
+		return { held: false, owned_by_me: false };
+	if (st.type != "directory")
+		return { held: true, owned_by_me: false };
+	let owner = read_lock_owner(lock_dir);
+	if (owner.pid == me && (owner.ticks == "" || owner.ticks == my_ticks))
+		return { held: true, owned_by_me: true };
+	if (owner.pid > 1 && is_pid_incarnation_alive(owner.pid, owner.ticks))
+		return { held: true, owned_by_me: false };
+	// Grace period for missing/empty/corrupted owner metadata
+	if (owner.pid <= 1 && (time() - int(st.mtime || 0)) < LOCK_GRACE_SEC)
+		return { held: true, owned_by_me: false };
+	return { held: false, owned_by_me: false, stale: true };
+}
+
+function acquire_dir_lock(lock_dir) {
+	let me = current_pid();
+	let my_ticks = get_pid_starttime(me) || "";
+	let guard = open_lock_guard(lock_dir, true);
+	if (!guard)
+		return false;
+	let ok = false;
+	try {
+		if (fs.mkdir(lock_dir, 448)) {
+			ok = write_lock_owner(lock_dir, me, my_ticks);
+			if (!ok)
+				remove_lock_dir(lock_dir);
+		} else {
+			let state = lock_dir_held_locked(lock_dir, me, my_ticks);
+			if (state.owned_by_me) {
+				ok = true;
+			} else if (!state.held && state.stale) {
+				if (remove_lock_dir(lock_dir) && fs.mkdir(lock_dir, 448)) {
+					ok = write_lock_owner(lock_dir, me, my_ticks);
+					if (!ok)
+						remove_lock_dir(lock_dir);
+				}
+			}
+		}
+	} catch (e) {
+		ok = false;
+	}
+	guard.close();
+	return ok;
+}
+
+function release_dir_lock(lock_dir, force) {
+	let me = current_pid();
+	let my_ticks = get_pid_starttime(me) || "";
+	let guard = open_lock_guard(lock_dir, true);
+	if (!guard)
+		return false;
+	let ok = false;
+	try {
+		let st = fs.lstat(lock_dir);
+		if (!st) {
+			ok = true;
+		} else if (st.type == "directory") {
+			let owner = read_lock_owner(lock_dir);
+			let is_mine = owner.pid == me && (owner.ticks == "" || owner.ticks == my_ticks);
+			let is_dead = owner.pid > 1 && !is_pid_incarnation_alive(owner.pid, owner.ticks);
+			if (force || is_mine || is_dead)
+				ok = remove_lock_dir(lock_dir);
+		}
+	} catch (e) {
+		ok = false;
+	}
+	guard.close();
+	return ok;
 }
 
 function get_apply_lock_pid() {
@@ -316,12 +518,14 @@ function get_apply_lock_pid() {
 
 function apply_lock_held() {
 	let lock_dir = JOBS_DIR + "/apply.lock.d";
-	let st = fs.stat(lock_dir);
+	let st = fs.lstat(lock_dir);
 	if (st != null) {
-		let lpid = read_pid_file(lock_dir + "/pid");
-		if (is_pid_alive(lpid))
+		if (st.type != "directory")
 			return true;
-		if (lpid <= 1 && (time() - (st.mtime || 0)) < 5)
+		let owner = read_lock_owner(lock_dir);
+		if (owner.pid > 1 && is_pid_incarnation_alive(owner.pid, owner.ticks))
+			return true;
+		if (owner.pid <= 1 && (time() - int(st.mtime || 0)) < LOCK_GRACE_SEC)
 			return true;
 	}
 	if (is_pid_alive(read_pid_file(JOBS_DIR + "/current.pid")))
@@ -332,69 +536,24 @@ function apply_lock_held() {
 function try_lock_apply() {
 	ensure_dirs();
 	let me = current_pid();
-	let lock_dir = JOBS_DIR + "/apply.lock.d";
-	let pid_file = lock_dir + "/pid";
 	let job_pid = read_pid_file(JOBS_DIR + "/current.pid");
 	if (is_pid_alive(job_pid) && job_pid != me)
 		return false;
-
-	for (let attempt = 0; attempt < 2; attempt++) {
-		if (fs.mkdir(lock_dir)) {
-			fs.writefile(pid_file, "" + me + "\n");
-			return true;
-		}
-		let lpid = read_pid_file(pid_file);
-		if (lpid == me)
-			return true;
-		if (is_pid_alive(lpid))
-			return false;
-		let st = fs.stat(lock_dir);
-		if (lpid <= 1 && st && (time() - (st.mtime || 0)) < 5)
-			return false;
-		// Stale lock from a crashed process — reclaim and retry once
-		fs.unlink(pid_file);
-		fs.rmdir(lock_dir);
-	}
-	return false;
+	return acquire_dir_lock(JOBS_DIR + "/apply.lock.d");
 }
 
 function unlock_apply(force) {
-	let me = current_pid();
-	let lock_dir = JOBS_DIR + "/apply.lock.d";
-	let pid_file = lock_dir + "/pid";
-	let lpid = read_pid_file(pid_file);
-	if (force || lpid == me || (lpid > 1 && !is_pid_alive(lpid))) {
-		fs.unlink(pid_file);
-		fs.rmdir(lock_dir);
-	}
+	release_dir_lock(JOBS_DIR + "/apply.lock.d", force);
 }
 
-// Lightweight per-subsystem atomic mkdir lock (e.g. "net" for :53535/nft, "stats_cfg" for stats toggle)
+// Lightweight per-subsystem flock-guarded mkdir lock (e.g. "net" for :53535/nft, "stats_cfg" for stats toggle)
 function acquire_named_lock(name, wait_sec) {
 	ensure_dirs();
-	let me = current_pid();
 	let lock_dir = JOBS_DIR + "/" + name + ".lock.d";
-	let pid_file = lock_dir + "/pid";
 	let deadline = time() + int(wait_sec || 5);
 	while (true) {
-		if (fs.mkdir(lock_dir)) {
-			fs.writefile(pid_file, "" + me + "\n");
+		if (acquire_dir_lock(lock_dir))
 			return true;
-		}
-		let lpid = read_pid_file(pid_file);
-		if (lpid == me)
-			return true;
-		let st = fs.stat(lock_dir);
-		if (lpid > 1 && !is_pid_alive(lpid)) {
-			fs.unlink(pid_file);
-			fs.rmdir(lock_dir);
-			continue;
-		}
-		if (lpid <= 1 && st && (time() - (st.mtime || 0)) >= 5) {
-			fs.unlink(pid_file);
-			fs.rmdir(lock_dir);
-			continue;
-		}
 		if (time() >= deadline)
 			return false;
 		run_cmd("sleep 1");
@@ -402,14 +561,7 @@ function acquire_named_lock(name, wait_sec) {
 }
 
 function release_named_lock(name, force) {
-	let me = current_pid();
-	let lock_dir = JOBS_DIR + "/" + name + ".lock.d";
-	let pid_file = lock_dir + "/pid";
-	let lpid = read_pid_file(pid_file);
-	if (force || lpid == me || (lpid > 1 && !is_pid_alive(lpid))) {
-		fs.unlink(pid_file);
-		fs.rmdir(lock_dir);
-	}
+	release_dir_lock(JOBS_DIR + "/" + name + ".lock.d", force);
 }
 
 function valid_id(s) {
@@ -1066,7 +1218,12 @@ return {
 	unlock_apply,
 	acquire_named_lock,
 	release_named_lock,
+	acquire_dir_lock,
+	release_dir_lock,
+	get_pid_starttime,
+	is_pid_incarnation_alive,
 	remove_tree,
+	run_checked_pipe,
 	MAX_LISTS_SIZE,
 	log_syslog
 };

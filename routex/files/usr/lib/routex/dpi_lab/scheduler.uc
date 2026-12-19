@@ -92,20 +92,75 @@ function save_scheduler_state(st) {
 	return common.write_json_atomic(common.SCHEDULER_STATE_FILE, st);
 }
 
-// Check if another heavy RouteX operation is running
-function is_routex_heavy_op_running() {
-	let lock_paths = [
-		"/var/run/routex/operation.lock",
-		"/var/run/routex/service-action.lock"
-	];
-	for (let p in lock_paths) {
-		if (fs.stat(p) != null) {
-			let raw = fs.readfile(p);
-			let pid = raw ? int(common.trim_str(raw)) : 0;
-			if (pid > 1 && common.is_pid_alive(pid))
-				return true;
-		}
+function is_valid_numeric_pid(value) {
+	let s = common.trim_str(value);
+	return match(s, /^[1-9][0-9]{0,19}$/) != null ? int(s) : 0;
+}
+
+function is_operation_owner_active(owner_path) {
+	let info = fs.lstat(owner_path);
+	if (!info || info.type != "file" || info.size <= 0 || info.size > 4096)
+		return false;
+
+	let owner = common.read_json_file(owner_path);
+	if (type(owner) != "object")
+		return false;
+
+	let pid = is_valid_numeric_pid(owner.pid);
+	if (pid <= 1 || !common.is_pid_alive(pid))
+		return false;
+
+	let expected_ticks = owner.ticks != null ? common.trim_str(owner.ticks)
+		: (owner.starttime != null ? common.trim_str(owner.starttime) : "");
+	if (expected_ticks != "") {
+		let actual_ticks = common.get_pid_starttime(pid);
+		return actual_ticks != null && actual_ticks == expected_ticks;
 	}
+
+	return common.is_routex_process_pid(pid);
+}
+
+function is_dir_lock_pid_active(pid_path) {
+	let info = fs.lstat(pid_path);
+	if (!info || info.type != "file" || info.size <= 0 || info.size > 128)
+		return false;
+
+	let raw = fs.readfile(pid_path);
+	if (raw == null)
+		return false;
+
+	let first_line = split(raw, /\r?\n/)[0];
+	let pid = is_valid_numeric_pid(first_line);
+	if (pid <= 1 || !common.is_pid_alive(pid))
+		return false;
+
+	return common.is_routex_process_pid(pid);
+}
+
+// Check if another heavy RouteX operation is running (read-only; never kills or removes locks)
+function is_routex_heavy_op_running() {
+	let runtime_dir = getenv("ROUTEX_RUNTIME_STATE_DIR") || "/var/run/routex";
+	let ui_state_dir = getenv("ROUTEX_UI_STATE_DIR") || (runtime_dir + "/ui-state");
+	let ui_service_lock_dir = getenv("ROUTEX_UI_SERVICE_ACTION_LOCK_DIR") || (ui_state_dir + "/service-actions.lock");
+
+	// 1. Check operation-owner.json (operation.lock itself is an empty flock file, never a PID file)
+	if (is_operation_owner_active(runtime_dir + "/operation-owner.json"))
+		return true;
+
+	// 2. Check service-actions.lock/pid (both runtime root and ui-state locations)
+	let pid_lock_paths = [
+		runtime_dir + "/service-actions.lock/pid",
+		ui_service_lock_dir + "/pid"
+	];
+	let seen = {};
+	for (let p in pid_lock_paths) {
+		if (seen[p])
+			continue;
+		seen[p] = true;
+		if (is_dir_lock_pid_active(p))
+			return true;
+	}
+
 	return false;
 }
 

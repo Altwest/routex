@@ -352,6 +352,64 @@ function verify_snapshot(id, work_dir) {
 	};
 }
 
+function restore_into_missing_target(id, verified, prepared, hooks) {
+	let candidate = read_limited(prepared.path, MAX_FILE);
+	if (candidate == null || length(candidate) == 0)
+		return failure("invalid_config_file");
+
+	let slash = rindex(TARGET, "/");
+	let target_parent = slash > 0 ? substr(TARGET, 0, slash) : ".";
+	let parent_info = fs.lstat(target_parent);
+	if (!parent_info || parent_info.type != "directory")
+		return failure("storage_unavailable");
+
+	if (!hooks.validate(prepared.path))
+		return failure("candidate_check_failed");
+	if (read_limited(prepared.path, MAX_FILE) != candidate)
+		return failure("candidate_changed");
+
+	let avail = storage.available_bytes(target_parent);
+	if (avail >= 0 && avail < length(candidate) + MIN_FREE_MARGIN)
+		return failure("insufficient_space");
+
+	let service = hooks.capture();
+	if (type(service) != "object" || type(service.running) != "bool" || type(service.enabled) != "bool")
+		return failure("service_state_unavailable");
+
+	if (fs.lstat(TARGET) != null)
+		return failure("conflict");
+
+	let stamp = clock();
+	let job_id = sprintf("h-%x-%x", stamp[0], stamp[1]);
+	if (!durable_write(TARGET, candidate)) {
+		if (fs.lstat(TARGET) != null) {
+			fs.unlink(TARGET);
+			system("sync");
+		}
+		return failure("replace_failed", { restored: true, rollback_error: null, backup_id: null });
+	}
+
+	if (service.running && !hooks.activate(service)) {
+		let unlinked = fs.unlink(TARGET) != false && system("sync") == 0;
+		let svc_restored = hooks.restore(service);
+		let restored = unlinked && svc_restored === true;
+		return failure("activation_failed", {
+			restored,
+			rollback_error: restored ? null : (unlinked ? "restore_service_failed" : "restore_unlink_failed"),
+			backup_id: null
+		});
+	}
+
+	return {
+		success: true,
+		restored_id: id,
+		restored_version: verified.snapshot.version,
+		backup_id: null,
+		backup_version: null,
+		job_id
+	};
+}
+
 function restore_snapshot(id) {
 	let lock = locks.acquire("history-restore");
 	if (!lock)
@@ -368,35 +426,49 @@ function restore_snapshot(id) {
 			if (!verified.success) {
 				result = verified;
 			} else {
-				let expected_digest = hash_file(TARGET);
-				if (!expected_digest) {
-					result = failure("read_failed");
+				let target_info = fs.lstat(TARGET);
+				if (target_info != null && target_info.type != "file") {
+					result = failure("invalid_config_file");
 				} else {
-					let pre = snapshot_current("pre_restore", id);
-					if (!pre.success) {
-						result = failure(pre.error || "backup_failed");
+					let prepared = runtime.prepare(verified.document, work_dir);
+					if (!prepared.success) {
+						result = failure(prepared.error || "prepare_failed");
 					} else {
-						let prepared = runtime.prepare(verified.document, work_dir);
-						if (!prepared.success) {
-							result = failure(prepared.error || "prepare_failed");
+						let hooks = runtime.hooks(verified.document, work_dir);
+						if (target_info == null) {
+							result = restore_into_missing_target(id, verified, prepared, hooks);
 						} else {
-							let hooks = runtime.hooks(verified.document, work_dir);
-							let tx = transaction.apply(prepared.path, expected_digest, "history-restore", hooks);
-							if (tx.success) {
-								result = {
-									success: true,
-									restored_id: id,
-									restored_version: verified.snapshot.version,
-									backup_id: pre.entry.id,
-									backup_version: pre.entry.version,
-									job_id: tx.job_id
-								};
+							let current_text = read_limited(TARGET, MAX_FILE);
+							let expected_digest = hash_file(TARGET);
+							if (current_text == null || !expected_digest) {
+								result = failure("read_failed");
 							} else {
-								result = failure(tx.error || "apply_failed", {
-									restored: tx.restored === true,
-									rollback_error: tx.rollback_error || null,
-									backup_id: pre.entry.id
-								});
+								let pre = null;
+								if (length(current_text) > 0) {
+									pre = snapshot_current("pre_restore", id);
+									if (!pre.success) {
+										result = failure(pre.error || "backup_failed");
+									}
+								}
+								if (result == null) {
+									let tx = transaction.apply(prepared.path, expected_digest, "history-restore", hooks);
+									if (tx.success) {
+										result = {
+											success: true,
+											restored_id: id,
+											restored_version: verified.snapshot.version,
+											backup_id: pre ? pre.entry.id : null,
+											backup_version: pre ? pre.entry.version : null,
+											job_id: tx.job_id
+										};
+									} else {
+										result = failure(tx.error || "apply_failed", {
+											restored: tx.restored === true,
+											rollback_error: tx.rollback_error || null,
+											backup_id: pre ? pre.entry.id : null
+										});
+									}
+								}
 							}
 						}
 					}

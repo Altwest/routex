@@ -1766,6 +1766,18 @@ function validate_alice_settings(settings) {
 }
 
 function validate_runtime_config(context) {
+	if (fixture_uci_data == null) {
+		if (!uci_core().load(CONFIG_NAME)) {
+			let err = uci_core().last_error(CONFIG_NAME);
+			fail_validation(err != ""
+				? ("Failed to load UCI configuration '" + CONFIG_NAME + "': " + err)
+				: ("Failed to load UCI configuration '" + CONFIG_NAME + "'"));
+		}
+		let raw_settings = uci_core().get_all(CONFIG_NAME, "settings");
+		if (type(raw_settings) != "object" || option(raw_settings, ".name", "") == "")
+			fail_validation("UCI configuration '" + CONFIG_NAME + "' is empty or missing required 'settings' section");
+	}
+
 	let settings = settings_section();
 	let sections = sections_by_type("section");
 

@@ -1631,6 +1631,11 @@ function clash_auth(args) {
 	return out;
 }
 
+const CLASH_CONNECT_TIMEOUT = getenv("ROUTEX_CLASH_CONNECT_TIMEOUT") || "2";
+const CLASH_MAX_TIME = getenv("ROUTEX_CLASH_MAX_TIME") || "5";
+const CLASH_CONNECTIONS_MAX_BYTES = int(getenv("ROUTEX_CLASH_CONNECTIONS_MAX_BYTES") || "2097152");
+const CLASH_CONNECTIONS_RAW_MAX_BYTES = int(getenv("ROUTEX_CLASH_CONNECTIONS_RAW_MAX_BYTES") || "33554432");
+
 function clash_capture(args) {
 	// Bound the read before parsing JSON, also for chunked replies or older
 	// curl versions which enforce --max-filesize only with Content-Length.
@@ -1645,9 +1650,34 @@ function clash_capture(args) {
 	// Closing the read end stops a streaming producer; the transport deadline
 	// also bounds pclose if the peer stops sending instead of closing.
 	let status = normalize_status(pipe.close());
+	if (status == 28)
+		return { status: 1, output: "", error: "timeout" };
 	if (oversized || status == 63)
 		return { status: 1, output: "", error: "response_too_large" };
 	return { status, output: status == 0 ? data : "", error: status == 0 ? "" : "api_failed" };
+}
+
+function clash_capture_connections(args, summary_only) {
+	let output_limit = CLASH_CONNECTIONS_MAX_BYTES > 0 ? CLASH_CONNECTIONS_MAX_BYTES : 2097152;
+	let raw_limit = CLASH_CONNECTIONS_RAW_MAX_BYTES > output_limit ? CLASH_CONNECTIONS_RAW_MAX_BYTES : 33554432;
+	let bounded = clash_auth(args);
+	splice(bounded, 1, 0, "--max-filesize", "" + raw_limit);
+	let pipe = fs.popen(command_from_args(bounded) + " 2>/dev/null", "r");
+	if (!pipe)
+		return { status: 1, value: null, error: "api_failed" };
+	let parsed = connections_view.read_filtered_connections_stream(pipe, {
+		output_limit,
+		raw_limit,
+		summary_only
+	});
+	let status = normalize_status(pipe.close());
+	if (status == 28)
+		return { status: 1, value: null, error: "timeout" };
+	if (parsed.error == "response_too_large" || status == 63)
+		return { status: 1, value: null, error: "response_too_large" };
+	if (status != 0 || !parsed.ok)
+		return { status: 1, value: null, error: parsed.error || "api_failed" };
+	return { status: 0, value: parsed.value, error: "" };
 }
 
 function clash_proxy_type_map(base_url) {
@@ -1796,7 +1826,7 @@ function clash_api(action, arg1, arg2, arg3) {
 	}
 
 	if (action == "get_proxies") {
-		let args = [ "curl", "--max-time", "5", "--fail", "-s" ];
+		let args = [ "curl", "--connect-timeout", CLASH_CONNECT_TIMEOUT, "--max-time", CLASH_MAX_TIME, "--fail", "-s" ];
 		push(args, base_url + "/proxies");
 		let response=clash_capture(args);
 		let value;
@@ -1809,20 +1839,14 @@ function clash_api(action, arg1, arg2, arg3) {
 	}
 
 	if (action == "get_connections" || action == "get_connections_summary") {
-		let args = [ "curl", "--max-time", "5", "--fail", "-s" ];
+		let args = [ "curl", "--connect-timeout", CLASH_CONNECT_TIMEOUT, "--max-time", CLASH_MAX_TIME, "--fail", "-s" ];
 		push(args, base_url + "/connections");
-		let response = clash_capture(args);
-		let value;
-		try { value = json(response.output); } catch (e) { value = null; }
-		if (response.status != 0 || type(value?.connections) != "array")
+		// Stream-filter direct/dns-in records BEFORE enforcing the response size
+		// cap and normalize connections: null to an empty array.
+		let response = clash_capture_connections(args, action == "get_connections_summary");
+		if (response.status != 0 || type(response.value) != "object")
 			return clash_json_error("connections_" + (response.error || "api_failed"));
-		// Keep the core's raw connections intact, but protect every RouteX
-		// consumer from Tachyon's unbounded direct/dns-in UDP records.
-		value = connections_view.filter_dashboard_payload(value);
-		if (action == "get_connections_summary")
-			value = { connections: length(value.connections), uploadTotal: value.uploadTotal,
-				downloadTotal: value.downloadTotal, memory: value.memory };
-		print(sprintf("%J\n", value));
+		print(sprintf("%J\n", response.value));
 		return 0;
 	}
 
@@ -1950,16 +1974,22 @@ function clash_api(action, arg1, arg2, arg3) {
 	if (action == "close_connection") {
 		if (as_string(arg1) == "")
 			return clash_json_error("connection_id required");
-		let args = [ "curl", "-X", "DELETE", "-s", "-w", "\n%{http_code}", base_url + "/connections/" + clash_urlencode(arg1) ];
-		let result = status_capture([ "clash-close-connection-result", arg1 ], command_output(command_from_args(clash_auth(args))));
+		let args = [ "curl", "-X", "DELETE", "-s", "--connect-timeout", CLASH_CONNECT_TIMEOUT, "--max-time", CLASH_MAX_TIME, "-w", "\n%{http_code}", base_url + "/connections/" + clash_urlencode(arg1) ];
+		let response = command_capture(command_from_args(clash_auth(args)) + " 2>/dev/null");
+		if (response.status == 28)
+			return clash_json_error("close_connection_timeout");
+		let result = status_capture([ "clash-close-connection-result", arg1 ], response.status == 0 ? response.output : "");
 		if (result.output != "")
 			print(result.output);
 		return result.status;
 	}
 
 	if (action == "close_all_connections") {
-		let args = [ "curl", "-X", "DELETE", "-s", "-w", "\n%{http_code}", base_url + "/connections" ];
-		let result = status_capture([ "clash-close-all-connections-result" ], command_output(command_from_args(clash_auth(args))));
+		let args = [ "curl", "-X", "DELETE", "-s", "--connect-timeout", CLASH_CONNECT_TIMEOUT, "--max-time", CLASH_MAX_TIME, "-w", "\n%{http_code}", base_url + "/connections" ];
+		let response = command_capture(command_from_args(clash_auth(args)) + " 2>/dev/null");
+		if (response.status == 28)
+			return clash_json_error("close_all_connections_timeout");
+		let result = status_capture([ "clash-close-all-connections-result" ], response.status == 0 ? response.output : "");
 		if (result.output != "")
 			print(result.output);
 		return result.status;

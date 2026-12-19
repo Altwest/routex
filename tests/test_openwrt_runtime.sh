@@ -603,3 +603,1858 @@ if (length(tb) != 1 || tb[0].name != "wg0" || tb[0].label != "Renamed WG Tunnel"
 print("[PASS] Catalog UCI migration, idempotency, download-via-section, and rename resilience verified\n");
 EOF
 ROUTEX_LIB="$LIB_DIR" ucode -L "$LIB_DIR" "$TMP_SUB/check_catalog_migration.uc"
+
+echo "[*] Checking DPI Lab sandbox.uc strategy tokenization and shell-injection protection..."
+mkdir -p "$TMP_SUB/dpi_bin" "$TMP_SUB/dpi_run" "$TMP_SUB/dpi_data"
+cat >"$TMP_SUB/dpi_bin/nft" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$TMP_SUB/dpi_bin/nfqws" <<'EOF'
+#!/bin/sh
+if [ -n "${ROUTEX_TEST_ARGV_OUT:-}" ]; then
+	: >"$ROUTEX_TEST_ARGV_OUT"
+	for a in "$@"; do
+		printf '%s\n' "$a" >>"$ROUTEX_TEST_ARGV_OUT"
+	done
+fi
+sleep 5
+EOF
+cp "$TMP_SUB/dpi_bin/nfqws" "$TMP_SUB/dpi_bin/nfqws2"
+chmod 755 "$TMP_SUB/dpi_bin/nft" "$TMP_SUB/dpi_bin/nfqws" "$TMP_SUB/dpi_bin/nfqws2"
+
+cat >"$TMP_SUB/check_dpi_sandbox.uc" <<'EOF'
+let fs = require("fs");
+let sandbox = require("dpi_lab.sandbox");
+
+let tmp_dir = getenv("ROUTEX_TEST_TMP");
+let argv_out = getenv("ROUTEX_TEST_ARGV_OUT");
+let pwn1 = tmp_dir + "/pwned_cmd";
+let pwn2 = tmp_dir + "/pwned_redir";
+
+// 1. Reject disallowed shell metacharacters in validate_session()
+let bad_cases = [
+	[ "semicolon", "--filter-tcp=443; touch " + pwn1 ],
+	[ "pipe", "--filter-tcp=443 | id" ],
+	[ "cmd_subst", "--filter-tcp=443 $(touch " + pwn1 + ")" ],
+	[ "backticks", "--filter-tcp=443 `touch " + pwn1 + "`" ],
+	[ "redir_out", "--filter-tcp=443 > " + pwn2 ],
+	[ "redir_in", "--filter-tcp=443 < /etc/passwd" ],
+	[ "comment_hash", "--filter-tcp=443 # comment" ],
+	[ "single_quote", "--filter-tcp='443'" ],
+	[ "double_quote", "--filter-tcp=\"443\"" ],
+	[ "backslash", "--filter-tcp=443 \\n" ]
+];
+
+for (let tc in bad_cases) {
+	let label = tc[0];
+	let opt = tc[1];
+	let created = sandbox.create_session({
+		component: "zapret",
+		service: "test",
+		strategy_id: "bad_" + label,
+		strategy_opt: opt,
+		target_ips: [ "1.1.1.1" ]
+	});
+	if (!created.ok) {
+		warn("create_session failed for " + label + "\n");
+		exit(1);
+	}
+	let v = sandbox.validate_session(created.session);
+	sandbox.cleanup_session(created.session);
+	if (v.ok !== false || v.error != "invalid_strategy") {
+		warn("Expected invalid_strategy for " + label + ", got: " + sprintf("%J", v) + "\n");
+		exit(1);
+	}
+}
+
+// 2. Verify --filter-tcp=443 --payload=tls_client_hello tokenization (zapret2)
+let c_tok = sandbox.create_session({
+	component: "zapret2",
+	service: "test",
+	strategy_id: "tok_test",
+	strategy_opt: "  --filter-tcp=443\t --payload=tls_client_hello  ",
+	target_ips: [ "1.1.1.1" ]
+});
+if (!c_tok.ok) {
+	warn("create_session failed for tok_test\n");
+	exit(1);
+}
+let comp2 = sandbox.get_component_info("zapret2");
+c_tok.session.state = "prepared";
+let s_tok = sandbox.start_session(c_tok.session, comp2);
+if (!s_tok.ok) {
+	warn("start_session failed for tok_test: " + sprintf("%J", s_tok) + "\n");
+	exit(1);
+}
+let tok_lines = split(trim(fs.readfile(argv_out) || ""), "\n");
+sandbox.cleanup_session(c_tok.session);
+let expected_tok = [ "--qnum=" + comp2.queue_num ];
+for (let ba in comp2.base_args)
+	push(expected_tok, ba);
+push(expected_tok, "--filter-tcp=443");
+push(expected_tok, "--payload=tls_client_hello");
+if (sprintf("%J", tok_lines) != sprintf("%J", expected_tok)) {
+	warn("Tokenization mismatch: got=" + sprintf("%J", tok_lines) + " expected=" + sprintf("%J", expected_tok) + "\n");
+	exit(1);
+}
+
+// 3. Defense-in-depth: even if start_session is invoked directly with malicious tokens,
+//    shell metacharacters are quoted as literal argv and NEVER executed by sh
+let comp1 = sandbox.get_component_info("zapret");
+let c_inj = sandbox.create_session({
+	component: "zapret",
+	service: "test",
+	strategy_id: "inj_test",
+	strategy_opt: "--filter-tcp=443 ; touch " + pwn1 + " > " + pwn2 + " #",
+	target_ips: [ "1.1.1.1" ]
+});
+if (!c_inj.ok) {
+	warn("create_session failed for inj_test\n");
+	exit(1);
+}
+c_inj.session.state = "prepared";
+let s_inj = sandbox.start_session(c_inj.session, comp1);
+if (!s_inj.ok) {
+	warn("start_session failed for inj_test: " + sprintf("%J", s_inj) + "\n");
+	exit(1);
+}
+let inj_lines = split(trim(fs.readfile(argv_out) || ""), "\n");
+sandbox.cleanup_session(c_inj.session);
+if (fs.stat(pwn1) != null || fs.stat(pwn2) != null) {
+	warn("Shell injection executed in start_session!\n");
+	exit(1);
+}
+if (index(inj_lines, ";") < 0 || index(inj_lines, "touch") < 0 || index(inj_lines, "#") < 0) {
+	warn("Malicious tokens were not passed literally as quoted argv: " + sprintf("%J", inj_lines) + "\n");
+	exit(1);
+}
+
+// 4. Standard DPI strategy passes validate_session and launches with exact unmodified arguments
+let std_opt = "--filter-tcp=443 --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=11 --dpi-desync-fooling=badsum --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com";
+let c_std = sandbox.create_session({
+	component: "zapret",
+	service: "youtube",
+	strategy_id: "std_test",
+	strategy_opt: std_opt,
+	target_ips: [ "1.1.1.1" ]
+});
+if (!c_std.ok) {
+	warn("create_session failed for std_test\n");
+	exit(1);
+}
+let v_std = sandbox.validate_session(c_std.session);
+if (!v_std.ok) {
+	sandbox.cleanup_session(c_std.session);
+	warn("validate_session rejected standard DPI strategy: " + sprintf("%J", v_std) + "\n");
+	exit(1);
+}
+let s_std = sandbox.start_session(c_std.session, v_std.comp);
+if (!s_std.ok) {
+	sandbox.cleanup_session(c_std.session);
+	warn("start_session failed for std_test: " + sprintf("%J", s_std) + "\n");
+	exit(1);
+}
+let std_lines = split(trim(fs.readfile(argv_out) || ""), "\n");
+sandbox.cleanup_session(c_std.session);
+let expected_std = [ "--qnum=" + v_std.comp.queue_num ];
+for (let ba in v_std.comp.base_args)
+	push(expected_std, ba);
+for (let w in split(std_opt, " "))
+	push(expected_std, w);
+if (sprintf("%J", std_lines) != sprintf("%J", expected_std)) {
+	warn("Standard DPI strategy args altered: got=" + sprintf("%J", std_lines) + " expected=" + sprintf("%J", expected_std) + "\n");
+	exit(1);
+}
+
+print("[PASS] DPI Lab sandbox.uc tokenization, metacharacter rejection, quoting isolation, and standard strategy launch verified\n");
+EOF
+PATH="$TMP_SUB/dpi_bin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_DPI_LAB_RUN_DIR="$TMP_SUB/dpi_run" \
+ROUTEX_DPI_LAB_DATA_DIR="$TMP_SUB/dpi_data" \
+ZAPRET_NFQWS_BIN="$TMP_SUB/dpi_bin/nfqws" \
+ZAPRET2_NFQWS2_BIN="$TMP_SUB/dpi_bin/nfqws2" \
+ROUTEX_TEST_TMP="$TMP_SUB" \
+ROUTEX_TEST_ARGV_OUT="$TMP_SUB/dpi_argv.out" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_dpi_sandbox.uc"
+
+echo "[*] Checking RouteX stop cleans up DPI Lab worker, child nfqws2, nft table, zombies, and PID reuse..."
+mkdir -p "$TMP_SUB/dpi_stop_bin" "$TMP_SUB/dpi_stop_run" "$TMP_SUB/dpi_stop_data" "$TMP_SUB/dpi_stop_rt"
+NFT_TABLE_STATE="$TMP_SUB/dpi_stop_nft_table.present"
+rm -f "$NFT_TABLE_STATE"
+
+cat >"$TMP_SUB/dpi_stop_bin/nft" <<'EOF'
+#!/bin/sh
+STATE="${ROUTEX_TEST_NFT_STATE:-}"
+if [ "$1" = "-f" ] && [ -n "$2" ]; then
+	if grep -q "RouteXLabSandbox" "$2" 2>/dev/null; then
+		: >"$STATE"
+	fi
+	exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "RouteXLabSandbox" ]; then
+	[ -f "$STATE" ] && exit 0
+	exit 1
+fi
+if [ "$1" = "delete" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "RouteXLabSandbox" ]; then
+	rm -f "$STATE"
+	exit 0
+fi
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/dpi_stop_bin/nft"
+
+cat >"$TMP_SUB/dpi_stop_bin/nfqws2" <<'EOF'
+#!/bin/sh
+trap 'exit 0' TERM INT
+while :; do
+	sleep 1
+done
+EOF
+chmod 0755 "$TMP_SUB/dpi_stop_bin/nfqws2"
+
+cat >"$TMP_SUB/dpi_stop_bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+*generate_204*)
+	printf '204'
+	exit 0
+	;;
+*)
+	sleep 30
+	exit 0
+	;;
+esac
+EOF
+chmod 0755 "$TMP_SUB/dpi_stop_bin/curl"
+
+cat >"$TMP_SUB/dpi_stop_bin/nslookup" <<'EOF'
+#!/bin/sh
+if [ -n "${ROUTEX_TEST_NFT_STATE:-}" ] && [ -f "$ROUTEX_TEST_NFT_STATE" ]; then
+	trap 'exit 0' TERM INT
+	while :; do
+		sleep 1
+	done
+fi
+printf 'Server: 127.0.0.1\nAddress 1: 127.0.0.1\n\nName: %s\nAddress 1: 1.1.1.1\n' "$1"
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/dpi_stop_bin/nslookup"
+
+cat >"$TMP_SUB/dpi_stop_bin/routex-stub" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/dpi_stop_bin/routex-stub"
+
+# Start an unrelated process to verify PID-reuse protection never kills it
+sleep 60 &
+UNRELATED_PID=$!
+
+# Spawn a real zombie process (child exits immediately while parent stays alive without reaping)
+ZOMBIE_PID_FILE="$TMP_SUB/dpi_stop_zombie.pid"
+rm -f "$ZOMBIE_PID_FILE"
+sh -c 'sh -c "exit 0" & echo "$!" > "$1"; sleep 60' _ "$ZOMBIE_PID_FILE" &
+ZOMBIE_PARENT_PID=$!
+
+cat >"$TMP_SUB/check_dpi_stop.uc" <<'EOF'
+let fs = require("fs");
+let common = require("dpi_lab.common");
+
+let lib_dir = getenv("ROUTEX_LIB");
+let lab_uc = lib_dir + "/dpi_lab/lab.uc";
+let initd_uc = lib_dir + "/service/initd.uc";
+let nft_state = getenv("ROUTEX_TEST_NFT_STATE");
+let unrelated_pid = int(getenv("ROUTEX_TEST_UNRELATED_PID") || 0);
+let zombie_pid_file = getenv("ROUTEX_TEST_ZOMBIE_PID_FILE");
+
+// Wait for zombie process to enter Z state
+let zombie_pid = 0;
+for (let i = 0; i < 40; i++) {
+	let zraw = fs.readfile(zombie_pid_file);
+	if (zraw) {
+		zombie_pid = int(common.trim_str(zraw));
+		if (zombie_pid > 1 && common.is_pid_zombie(zombie_pid))
+			break;
+	}
+	sleep(50);
+}
+if (zombie_pid <= 1 || !common.is_pid_zombie(zombie_pid)) {
+	warn("Failed to create zombie process for test (pid=" + zombie_pid + ", state=" + sprintf("%J", common.get_pid_state(zombie_pid)) + ")\n");
+	exit(1);
+}
+if (common.is_pid_alive(zombie_pid)) {
+	warn("is_pid_alive() must return false for zombie pid " + zombie_pid + "\n");
+	exit(1);
+}
+
+// 1. Start DPI Lab async job
+let start_res = common.capture_cmd("ucode -L " + common.shell_quote(lib_dir) + " " + common.shell_quote(lab_uc) + " action " + common.shell_quote('{"action":"start_test","mode":"quick","services":["youtube"],"components":["zapret2"]}'));
+if (start_res.code != 0) {
+	warn("Failed to start DPI Lab job: " + start_res.out + "\n");
+	exit(1);
+}
+let start_json = json(start_res.out);
+if (!start_json || !start_json.success || !start_json.job_id) {
+	warn("Unexpected start_test response: " + start_res.out + "\n");
+	exit(1);
+}
+let job_id = start_json.job_id;
+let job_pid_file = common.JOBS_DIR + "/" + job_id + ".pid";
+
+// 2. Verify worker + child nfqws2 + nft table are all active
+let worker_pid = 0;
+let child_pid = 0;
+let sbx_name = "";
+for (let i = 0; i < 100; i++) {
+	let wraw = fs.readfile(job_pid_file);
+	if (wraw) worker_pid = int(common.trim_str(wraw));
+	let entries = fs.stat(common.SANDBOX_ROOT) != null ? (fs.lsdir(common.SANDBOX_ROOT) || []) : [];
+	for (let name in entries) {
+		if (!match(name, /^sbx_/)) continue;
+		let craw = fs.readfile(common.SANDBOX_ROOT + "/" + name + "/child.pid");
+		if (craw) {
+			let cp = int(common.trim_str(craw));
+			if (cp > 1 && common.is_dpi_lab_sandbox_child_pid(cp, { queue_num: common.SANDBOX_QUEUE_ZAPRET2 })) {
+				child_pid = cp;
+				sbx_name = name;
+				break;
+			}
+		}
+	}
+	if (worker_pid > 1 && common.is_dpi_lab_worker_pid(worker_pid, job_id) &&
+		child_pid > 1 && fs.stat(nft_state) != null)
+		break;
+	sleep(100);
+}
+if (worker_pid <= 1 || !common.is_dpi_lab_worker_pid(worker_pid, job_id)) {
+	warn("DPI Lab worker did not start as expected (pid=" + worker_pid + ")\n");
+	exit(1);
+}
+if (child_pid <= 1 || !common.is_dpi_lab_sandbox_child_pid(child_pid, { queue_num: common.SANDBOX_QUEUE_ZAPRET2 })) {
+	warn("DPI Lab child nfqws2 did not start as expected (pid=" + child_pid + ")\n");
+	exit(1);
+}
+let nft_before = common.capture_cmd("nft list table inet " + common.NFT_SANDBOX_TABLE);
+if (nft_before.code != 0) {
+	warn("RouteXLabSandbox nft table was not present before stop\n");
+	exit(1);
+}
+
+// 3. Inject PID-reuse traps (job pid + sandbox child.pid pointing to unrelated process) and zombie trap
+common.write_json_atomic(common.JOBS_DIR + "/lab_reused_0001.json", {
+	job_id: "lab_reused_0001",
+	status: "running",
+	worker_pid: unrelated_pid,
+	created_at: time(),
+	updated_at: time()
+});
+fs.writefile(common.JOBS_DIR + "/lab_reused_0001.pid", unrelated_pid + "\n");
+
+common.ensure_dir(common.SANDBOX_ROOT + "/sbx_reused_0001");
+common.write_json_atomic(common.SANDBOX_ROOT + "/sbx_reused_0001/state.json", {
+	id: "sbx_reused_0001",
+	child_pid: unrelated_pid,
+	queue_num: common.SANDBOX_QUEUE_ZAPRET2
+});
+fs.writefile(common.SANDBOX_ROOT + "/sbx_reused_0001/child.pid", unrelated_pid + "\n");
+
+common.ensure_dir(common.SANDBOX_ROOT + "/sbx_zombie_0001");
+common.write_json_atomic(common.SANDBOX_ROOT + "/sbx_zombie_0001/state.json", {
+	id: "sbx_zombie_0001",
+	child_pid: zombie_pid,
+	queue_num: common.SANDBOX_QUEUE_ZAPRET2
+});
+fs.writefile(common.SANDBOX_ROOT + "/sbx_zombie_0001/child.pid", zombie_pid + "\n");
+
+// 4. Stop RouteX via initd.uc stop-service (the exact path used by /etc/init.d/routex stop)
+let stop_res = common.capture_cmd("ucode -L " + common.shell_quote(lib_dir) + " " + common.shell_quote(initd_uc) + " stop-service " + common.current_pid());
+if (stop_res.code != 0) {
+	warn("initd.uc stop-service failed (code=" + stop_res.code + "): " + stop_res.out + "\n");
+	exit(1);
+}
+
+// 5. Verify worker and child nfqws2 are terminated
+if (common.is_pid_alive(worker_pid)) {
+	warn("DPI Lab worker pid " + worker_pid + " is still alive after RouteX stop!\n");
+	exit(1);
+}
+if (common.is_pid_alive(child_pid)) {
+	warn("DPI Lab child nfqws2 pid " + child_pid + " is still alive after RouteX stop!\n");
+	exit(1);
+}
+
+// 6. Verify all sandbox dirs, lock, dirty flag, and job PID files are removed
+let remaining_sbx = fs.stat(common.SANDBOX_ROOT) != null ? (fs.lsdir(common.SANDBOX_ROOT) || []) : [];
+if (length(remaining_sbx) != 0) {
+	warn("Sandbox directory not empty after stop: " + sprintf("%J", remaining_sbx) + "\n");
+	exit(1);
+}
+if (fs.stat(common.RUN_DIR + "/sandbox_active.json") != null) {
+	warn("sandbox_active.json still present after stop\n");
+	exit(1);
+}
+if (fs.stat(common.CLEANUP_LOCK_FILE) != null) {
+	warn("cleanup_dirty.flag present after stop\n");
+	exit(1);
+}
+for (let f in (fs.lsdir(common.JOBS_DIR) || [])) {
+	if (match(f, /\.pid$/)) {
+		warn("Job PID file not removed after stop: " + f + "\n");
+		exit(1);
+	}
+}
+
+// 7. Verify nft table RouteXLabSandbox is absent
+let nft_after = common.capture_cmd("nft list table inet " + common.NFT_SANDBOX_TABLE);
+if (nft_after.code == 0) {
+	warn("RouteXLabSandbox nft table still present after stop\n");
+	exit(1);
+}
+
+// 8. Verify job statuses are saved as cancelled
+let j_main = common.read_json_file(common.JOBS_DIR + "/" + job_id + ".json");
+if (!j_main || j_main.status != "cancelled" || j_main.cancel_requested !== true) {
+	warn("Active DPI Lab job not marked cancelled: " + sprintf("%J", j_main) + "\n");
+	exit(1);
+}
+let j_reused = common.read_json_file(common.JOBS_DIR + "/lab_reused_0001.json");
+if (!j_reused || j_reused.status != "cancelled") {
+	warn("Reused-PID DPI Lab job not marked cancelled: " + sprintf("%J", j_reused) + "\n");
+	exit(1);
+}
+
+// 9. Verify unrelated process was NOT killed
+if (!common.is_pid_alive(unrelated_pid)) {
+	warn("Unrelated process pid " + unrelated_pid + " was killed during RouteX stop!\n");
+	exit(1);
+}
+
+// 10. Verify idempotent stop when no active DPI Lab jobs exist
+let stop_idle = common.capture_cmd("ucode -L " + common.shell_quote(lib_dir) + " " + common.shell_quote(initd_uc) + " stop-service " + common.current_pid());
+if (stop_idle.code != 0) {
+	warn("Idle initd.uc stop-service failed (code=" + stop_idle.code + "): " + stop_idle.out + "\n");
+	exit(1);
+}
+
+print("[PASS] RouteX stop cleans up DPI Lab worker, child nfqws2, sandbox, PID files, nft table, zombies, and protects unrelated PIDs\n");
+EOF
+DPI_STOP_RC=0
+PATH="$TMP_SUB/dpi_stop_bin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_BIN="$TMP_SUB/dpi_stop_bin/routex-stub" \
+ROUTEX_RUNTIME_STATE_DIR="$TMP_SUB/dpi_stop_rt" \
+ROUTEX_DPI_LAB_RUN_DIR="$TMP_SUB/dpi_stop_run" \
+ROUTEX_DPI_LAB_DATA_DIR="$TMP_SUB/dpi_stop_data" \
+ZAPRET2_NFQWS2_BIN="$TMP_SUB/dpi_stop_bin/nfqws2" \
+ROUTEX_TEST_NFT_STATE="$NFT_TABLE_STATE" \
+ROUTEX_TEST_UNRELATED_PID="$UNRELATED_PID" \
+ROUTEX_TEST_ZOMBIE_PID_FILE="$ZOMBIE_PID_FILE" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_dpi_stop.uc" || DPI_STOP_RC=$?
+kill "$UNRELATED_PID" "$ZOMBIE_PARENT_PID" 2>/dev/null || true
+wait "$UNRELATED_PID" "$ZOMBIE_PARENT_PID" 2>/dev/null || true
+[ "$DPI_STOP_RC" -eq 0 ] || exit "$DPI_STOP_RC"
+
+echo "[*] Checking DPI Lab scheduler.uc heavy operation lock detection..."
+mkdir -p "$TMP_SUB/sched_rt/ui-state" "$TMP_SUB/sched_bin"
+
+# Helper process whose cmdline contains "routex" (simulates live RouteX operation)
+cat >"$TMP_SUB/sched_bin/routex" <<'EOF'
+#!/bin/sh
+trap 'exit 0' TERM INT
+while :; do
+	sleep 1
+done
+EOF
+chmod 0755 "$TMP_SUB/sched_bin/routex"
+
+"$TMP_SUB/sched_bin/routex" reload &
+LIVE_ROUTEX_PID=$!
+
+# Unrelated live process to simulate PID reuse
+sleep 60 &
+SCHED_UNRELATED_PID=$!
+
+# Exited process to simulate stale lock
+sh -c 'exit 0' &
+DEAD_PID=$!
+wait "$DEAD_PID" 2>/dev/null || true
+
+# Real zombie process
+SCHED_ZOMBIE_PID_FILE="$TMP_SUB/sched_zombie.pid"
+rm -f "$SCHED_ZOMBIE_PID_FILE"
+sh -c 'sh -c "exit 0" & echo "$!" > "$1"; sleep 60' _ "$SCHED_ZOMBIE_PID_FILE" &
+SCHED_ZOMBIE_PARENT_PID=$!
+
+cat >"$TMP_SUB/check_dpi_scheduler_locks.uc" <<'EOF'
+let fs = require("fs");
+let common = require("dpi_lab.common");
+let scheduler = require("dpi_lab.scheduler");
+
+let rt_dir = getenv("ROUTEX_RUNTIME_STATE_DIR");
+let op_lock = rt_dir + "/operation.lock";
+let op_owner = rt_dir + "/operation-owner.json";
+let root_svc_dir = rt_dir + "/service-actions.lock";
+let root_svc_pid = root_svc_dir + "/pid";
+let ui_svc_dir = rt_dir + "/ui-state/service-actions.lock";
+let ui_svc_pid = ui_svc_dir + "/pid";
+
+let live_routex_pid = int(getenv("ROUTEX_TEST_LIVE_ROUTEX_PID") || 0);
+let unrelated_pid = int(getenv("ROUTEX_TEST_UNRELATED_PID") || 0);
+let dead_pid = int(getenv("ROUTEX_TEST_DEAD_PID") || 0);
+let zombie_pid_file = getenv("ROUTEX_TEST_ZOMBIE_PID_FILE");
+
+let test_settings = {
+	scheduler_enabled: true,
+	interval_hours: 24,
+	start_hour: 3,
+	max_cpu_pct: 100,
+	min_free_ram_mb: 1
+};
+let due_state = { last_run_ts: 0 };
+
+function reset_locks() {
+	fs.unlink(op_lock);
+	fs.unlink(op_owner);
+	fs.unlink(root_svc_pid);
+	fs.rmdir(root_svc_dir);
+	fs.unlink(ui_svc_pid);
+	fs.rmdir(ui_svc_dir);
+}
+
+// Wait for zombie process to enter Z state
+let zombie_pid = 0;
+for (let i = 0; i < 40; i++) {
+	let zraw = fs.readfile(zombie_pid_file);
+	if (zraw) {
+		zombie_pid = int(common.trim_str(zraw));
+		if (zombie_pid > 1 && common.is_pid_zombie(zombie_pid))
+			break;
+	}
+	sleep(50);
+}
+if (zombie_pid <= 1 || !common.is_pid_zombie(zombie_pid)) {
+	warn("Failed to create zombie process for scheduler lock test\n");
+	exit(1);
+}
+if (!common.is_routex_process_pid(live_routex_pid)) {
+	warn("Expected live_routex_pid " + live_routex_pid + " to be recognized as RouteX process\n");
+	exit(1);
+}
+if (common.is_routex_process_pid(unrelated_pid)) {
+	warn("Unrelated pid " + unrelated_pid + " was falsely recognized as RouteX process\n");
+	exit(1);
+}
+
+// 1. Active operation-owner.json with live PID + matching ticks blocks DPI Lab
+reset_locks();
+let live_ticks = common.get_pid_starttime(live_routex_pid);
+fs.writefile(op_lock, "");
+common.write_json_atomic(op_owner, { pid: "" + live_routex_pid, ticks: live_ticks });
+if (!scheduler.is_routex_heavy_op_running()) {
+	warn("Case 1 failed: active operation-owner.json did not block DPI Lab\n");
+	exit(1);
+}
+let s1 = scheduler.should_run_now(test_settings, due_state);
+if (s1.due !== false || s1.reason != "routex_heavy_operation_active") {
+	warn("Case 1 failed: should_run_now did not block on active operation-owner.json: " + sprintf("%J", s1) + "\n");
+	exit(1);
+}
+
+// 2. Exited PID in operation-owner.json does NOT block DPI Lab
+reset_locks();
+common.write_json_atomic(op_owner, { pid: "" + dead_pid, ticks: "12345" });
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 2 failed: exited PID blocked DPI Lab\n");
+	exit(1);
+}
+let s2 = scheduler.should_run_now(test_settings, due_state);
+if (s2.due !== true) {
+	warn("Case 2 failed: should_run_now blocked on exited PID: " + sprintf("%J", s2) + "\n");
+	exit(1);
+}
+
+// 3. Zombie PID is NOT considered active (in operation-owner.json and service-actions.lock/pid)
+reset_locks();
+let zombie_ticks = common.get_pid_starttime(zombie_pid);
+common.write_json_atomic(op_owner, { pid: "" + zombie_pid, ticks: zombie_ticks || "1" });
+fs.mkdir(root_svc_dir);
+fs.writefile(root_svc_pid, zombie_pid + "\n");
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 3 failed: zombie PID was considered active\n");
+	exit(1);
+}
+
+// 4. Stale service-actions.lock/pid (exited PID) does NOT block launch
+reset_locks();
+fs.mkdir(root_svc_dir);
+fs.writefile(root_svc_pid, dead_pid + "\n");
+fs.mkdir(ui_svc_dir);
+fs.writefile(ui_svc_pid, dead_pid + "\n");
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 4 failed: stale service-actions.lock/pid blocked launch\n");
+	exit(1);
+}
+
+// 5. Live service-actions.lock/pid blocks launch (both runtime root and ui-state locations)
+reset_locks();
+fs.mkdir(root_svc_dir);
+fs.writefile(root_svc_pid, live_routex_pid + "\n");
+if (!scheduler.is_routex_heavy_op_running()) {
+	warn("Case 5a failed: live runtime service-actions.lock/pid did not block launch\n");
+	exit(1);
+}
+reset_locks();
+fs.mkdir(ui_svc_dir);
+fs.writefile(ui_svc_pid, live_routex_pid + "\n");
+if (!scheduler.is_routex_heavy_op_running()) {
+	warn("Case 5b failed: live ui-state service-actions.lock/pid did not block launch\n");
+	exit(1);
+}
+let s5 = scheduler.should_run_now(test_settings, due_state);
+if (s5.due !== false || s5.reason != "routex_heavy_operation_active") {
+	warn("Case 5b failed: should_run_now did not block on live service-actions.lock/pid: " + sprintf("%J", s5) + "\n");
+	exit(1);
+}
+
+// 6. Corrupted / empty JSON and garbage PID files do NOT crash or block
+for (let bad in [ "", "{corrupted_json", "[]", '{"pid":"not-a-pid"}', '{"pid":0}' ]) {
+	reset_locks();
+	fs.writefile(op_owner, bad);
+	fs.mkdir(root_svc_dir);
+	fs.writefile(root_svc_pid, "garbage\n");
+	if (scheduler.is_routex_heavy_op_running()) {
+		warn("Case 6 failed: corrupted lock content blocked DPI Lab: " + bad + "\n");
+		exit(1);
+	}
+}
+
+// 7. Empty operation.lock by itself is NOT considered an active operation
+reset_locks();
+fs.writefile(op_lock, "");
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 7 failed: empty operation.lock blocked DPI Lab\n");
+	exit(1);
+}
+
+// 8. PID reuse does NOT lead to false blocking (and never kills unrelated process)
+reset_locks();
+let unrelated_ticks = common.get_pid_starttime(unrelated_pid);
+let wrong_ticks = unrelated_ticks == "999999999" ? "111111111" : "999999999";
+// 8a: operation-owner.json with mismatched starttime ticks
+common.write_json_atomic(op_owner, { pid: "" + unrelated_pid, ticks: wrong_ticks });
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 8a failed: PID reuse with mismatched ticks falsely blocked DPI Lab\n");
+	exit(1);
+}
+// 8b: operation-owner.json without ticks pointing to unrelated process
+common.write_json_atomic(op_owner, { pid: "" + unrelated_pid });
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 8b failed: PID reuse without ticks falsely blocked DPI Lab\n");
+	exit(1);
+}
+// 8c: service-actions.lock/pid pointing to unrelated process
+reset_locks();
+fs.mkdir(root_svc_dir);
+fs.writefile(root_svc_pid, unrelated_pid + "\n");
+if (scheduler.is_routex_heavy_op_running()) {
+	warn("Case 8c failed: PID reuse in service-actions.lock/pid falsely blocked DPI Lab\n");
+	exit(1);
+}
+if (!common.is_pid_alive(unrelated_pid)) {
+	warn("Case 8 failed: unrelated process was killed during lock check!\n");
+	exit(1);
+}
+
+reset_locks();
+print("[PASS] DPI Lab scheduler.uc heavy operation lock checks (operation-owner.json, service-actions.lock/pid, stale, zombie, corrupt, empty, PID reuse) verified\n");
+EOF
+SCHED_LOCK_RC=0
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_RUNTIME_STATE_DIR="$TMP_SUB/sched_rt" \
+ROUTEX_TEST_LIVE_ROUTEX_PID="$LIVE_ROUTEX_PID" \
+ROUTEX_TEST_UNRELATED_PID="$SCHED_UNRELATED_PID" \
+ROUTEX_TEST_DEAD_PID="$DEAD_PID" \
+ROUTEX_TEST_ZOMBIE_PID_FILE="$SCHED_ZOMBIE_PID_FILE" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_dpi_scheduler_locks.uc" || SCHED_LOCK_RC=$?
+kill "$LIVE_ROUTEX_PID" "$SCHED_UNRELATED_PID" "$SCHED_ZOMBIE_PARENT_PID" 2>/dev/null || true
+wait "$LIVE_ROUTEX_PID" "$SCHED_UNRELATED_PID" "$SCHED_ZOMBIE_PARENT_PID" 2>/dev/null || true
+[ "$SCHED_LOCK_RC" -eq 0 ] || exit "$SCHED_LOCK_RC"
+
+echo "[*] Checking config/history.uc, core/uci.uc, config/migration.uc, and config/validator.uc on missing/empty/corrupt/no-settings configs..."
+mkdir -p "$TMP_SUB/cfg_etc" "$TMP_SUB/cfg_saved" "$TMP_SUB/cfg_hist" "$TMP_SUB/cfg_tx" "$TMP_SUB/cfg_rt" "$TMP_SUB/cfg_bin"
+
+cat >"$TMP_SUB/cfg_bin/sing-box" <<'EOF'
+#!/bin/sh
+if [ "$1" = "version" ]; then
+	printf 'sing-box version 1.12.0\n'
+	exit 0
+fi
+if [ -n "${ROUTEX_TEST_FAIL_SINGBOX_CHECK:-}" ] && [ "$ROUTEX_TEST_FAIL_SINGBOX_CHECK" = "1" ]; then
+	exit 1
+fi
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/cfg_bin/sing-box"
+
+cat >"$TMP_SUB/cfg_bin/routex-init" <<'EOF'
+#!/bin/sh
+if [ "$1" = "enabled" ]; then
+	exit 1
+fi
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/cfg_bin/routex-init"
+
+cat >"$TMP_SUB/cfg_bin/df" <<'EOF'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'tmpfs 2097152 1024 2096128 1%% /tmp\n'
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/cfg_bin/df"
+
+cat >"$TMP_SUB/check_config_recovery.uc" <<'EOF'
+let fs = require("fs");
+let history = require("config.history");
+
+let lib_dir = getenv("ROUTEX_LIB");
+let cfg_dir = getenv("ROUTEX_UCI_CONFIG_DIR");
+let cfg_file = getenv("ROUTEX_CONFIG_FILE");
+let valid_src = getenv("ROUTEX_TEST_VALID_CONFIG");
+let valid_text = fs.readfile(valid_src);
+if (!valid_text || length(valid_text) == 0) {
+	warn("Could not read default valid config from " + valid_src + "\n");
+	exit(1);
+}
+if (index(valid_text, "service_listen_address") < 0)
+	valid_text = replace(valid_text, "config settings 'settings'\n", "config settings 'settings'\n\toption service_listen_address '127.0.0.1'\n");
+
+function shell_quote(v) {
+	return "'" + replace("" + (v == null ? "" : v), /'/g, "'\\''") + "'";
+}
+
+function capture(cmd) {
+	let p = fs.popen(cmd + " 2>&1", "r");
+	if (!p) return { code: -1, out: "" };
+	let out = p.read("all") || "";
+	let rc = p.close();
+	return { code: rc == null ? -1 : (rc > 255 ? (rc >> 8) : rc), out };
+}
+
+// Create a valid snapshot in history first
+let created = history.create_snapshot_from_text(valid_text, "test_seed");
+if (!created.success || !created.entry || !created.entry.id) {
+	warn("Failed to seed valid history snapshot: " + sprintf("%J", created) + "\n");
+	exit(1);
+}
+let snap_id = created.entry.id;
+
+function run_validator() {
+	return capture("ucode -L " + shell_quote(lib_dir) + " " + shell_quote(lib_dir + "/config/validator.uc") + " validate-runtime");
+}
+
+function run_migration() {
+	return capture("ucode -L " + shell_quote(lib_dir) + " " + shell_quote(lib_dir + "/config/migration.uc") + " migrate");
+}
+
+function check_uci_load(expect_ok) {
+	let res = capture("ucode -L " + shell_quote(lib_dir) + " -e 'let u=require(\"core.uci\"); let ok=u.load(\"routex\"); print(sprintf(\"%J\", {ok, err: u.last_error(\"routex\"), settings: u.get_all(\"routex\", \"settings\")}));'");
+	let parsed = null;
+	try { parsed = json(res.out); } catch (e) {}
+	if (!parsed || parsed.ok !== expect_ok) {
+		warn("Unexpected uci.load result (expect_ok=" + expect_ok + "): " + res.out + "\n");
+		exit(1);
+	}
+	return parsed;
+}
+
+// --- Scenario 1: Missing /etc/config/routex ---
+fs.unlink(cfg_file);
+let u1 = check_uci_load(false);
+if (index(lc(u1.err), "not found") < 0) {
+	warn("Scenario 1: expected 'not found' error from core.uci, got: " + sprintf("%J", u1) + "\n");
+	exit(1);
+}
+let v1 = run_validator();
+if (v1.code == 0 || index(lc(v1.out), "dns") >= 0 || index(lc(v1.out), "uci") < 0) {
+	warn("Scenario 1: validator should report UCI load error, not DNS error: code=" + v1.code + " out=" + v1.out + "\n");
+	exit(1);
+}
+let m1 = run_migration();
+if (m1.code == 0 || fs.lstat(cfg_file) != null) {
+	warn("Scenario 1: migration must fail and not create missing config: code=" + m1.code + " out=" + m1.out + "\n");
+	exit(1);
+}
+// Failed restore on missing target must keep target absent
+let fail_missing = capture("ROUTEX_TEST_FAIL_SINGBOX_CHECK=1 ucode -L " + shell_quote(lib_dir) + " -e 'let h=require(\"config.history\"); print(sprintf(\"%J\", h.restore_snapshot(" + sprintf("%J", snap_id) + ")));'");
+let fm_json = null;
+try { fm_json = json(fail_missing.out); } catch (e) {}
+if (!fm_json || fm_json.success !== false || fs.lstat(cfg_file) != null) {
+	warn("Scenario 1: failed restore must leave missing config absent: " + fail_missing.out + "\n");
+	exit(1);
+}
+// Successful restore on missing target
+let r1 = history.restore_snapshot(snap_id);
+if (!r1.success || r1.backup_id != null || fs.lstat(cfg_file) == null) {
+	warn("Scenario 1: restore_snapshot failed on missing config: " + sprintf("%J", r1) + "\n");
+	exit(1);
+}
+let u1_after = check_uci_load(true);
+if (type(u1_after.settings) != "object" || u1_after.settings[".name"] != "settings") {
+	warn("Scenario 1: restored config did not load valid settings: " + sprintf("%J", u1_after) + "\n");
+	exit(1);
+}
+
+// --- Scenario 2: Empty 0-byte /etc/config/routex ---
+fs.writefile(cfg_file, "");
+let v2 = run_validator();
+if (v2.code == 0 || index(lc(v2.out), "dns") >= 0 || index(lc(v2.out), "settings") < 0) {
+	warn("Scenario 2: validator must reject empty config with settings error (not DNS): code=" + v2.code + " out=" + v2.out + "\n");
+	exit(1);
+}
+let m2 = run_migration();
+if (m2.code == 0 || fs.readfile(cfg_file) != "") {
+	warn("Scenario 2: migration must fail and not modify empty config: code=" + m2.code + " out=" + m2.out + "\n");
+	exit(1);
+}
+let r2 = history.restore_snapshot(snap_id);
+if (!r2.success || r2.backup_id != null || length(fs.readfile(cfg_file) || "") == 0) {
+	warn("Scenario 2: restore_snapshot failed on empty config: " + sprintf("%J", r2) + "\n");
+	exit(1);
+}
+
+// --- Scenario 3: Corrupted UCI syntax in /etc/config/routex ---
+let corrupt_text = "config settings 'settings'\n\toption bad 'unterminated_quote\n";
+fs.writefile(cfg_file, corrupt_text);
+let u3 = check_uci_load(false);
+if (index(lc(u3.err), "parse") < 0) {
+	warn("Scenario 3: expected 'Parse error' from core.uci, got: " + sprintf("%J", u3) + "\n");
+	exit(1);
+}
+let v3 = run_validator();
+if (v3.code == 0 || index(lc(v3.out), "dns") >= 0 || index(lc(v3.out), "parse") < 0) {
+	warn("Scenario 3: validator must report UCI parse error, not DNS error: code=" + v3.code + " out=" + v3.out + "\n");
+	exit(1);
+}
+let m3 = run_migration();
+if (m3.code == 0 || fs.readfile(cfg_file) != corrupt_text) {
+	warn("Scenario 3: migration must fail and preserve corrupted config untouched: code=" + m3.code + " out=" + m3.out + "\n");
+	exit(1);
+}
+// Failed restore on existing config must preserve existing file intact
+let fail_existing = capture("ROUTEX_TEST_FAIL_SINGBOX_CHECK=1 ucode -L " + shell_quote(lib_dir) + " -e 'let h=require(\"config.history\"); print(sprintf(\"%J\", h.restore_snapshot(" + sprintf("%J", snap_id) + ")));'");
+let fe_json = null;
+try { fe_json = json(fail_existing.out); } catch (e) {}
+if (!fe_json || fe_json.success !== false || fs.readfile(cfg_file) != corrupt_text) {
+	warn("Scenario 3: failed restore must preserve existing config intact: " + fail_existing.out + "\n");
+	exit(1);
+}
+let r3 = history.restore_snapshot(snap_id);
+if (!r3.success || !r3.backup_id) {
+	warn("Scenario 3: restore_snapshot failed on corrupted config: " + sprintf("%J", r3) + "\n");
+	exit(1);
+}
+let u3_after = check_uci_load(true);
+if (type(u3_after.settings) != "object" || u3_after.settings[".name"] != "settings") {
+	warn("Scenario 3: restored config after corruption is invalid: " + sprintf("%J", u3_after) + "\n");
+	exit(1);
+}
+
+// --- Scenario 4: Valid UCI syntax without 'settings' section ---
+let no_settings_text = "config section 'main'\n\toption enabled '1'\n";
+fs.writefile(cfg_file, no_settings_text);
+let v4 = run_validator();
+if (v4.code == 0 || index(lc(v4.out), "dns") >= 0 || index(lc(v4.out), "settings") < 0) {
+	warn("Scenario 4: validator must report missing settings section, not DNS error: code=" + v4.code + " out=" + v4.out + "\n");
+	exit(1);
+}
+let m4 = run_migration();
+if (m4.code == 0 || fs.readfile(cfg_file) != no_settings_text) {
+	warn("Scenario 4: migration must fail and not write config_version without settings section: code=" + m4.code + " out=" + m4.out + "\n");
+	exit(1);
+}
+let r4 = history.restore_snapshot(snap_id);
+if (!r4.success || !r4.backup_id) {
+	warn("Scenario 4: restore_snapshot failed on config without settings section: " + sprintf("%J", r4) + "\n");
+	exit(1);
+}
+let u4_after = check_uci_load(true);
+if (type(u4_after.settings) != "object" || u4_after.settings[".name"] != "settings") {
+	warn("Scenario 4: restored config after missing settings is invalid: " + sprintf("%J", u4_after) + "\n");
+	exit(1);
+}
+
+print("[PASS] Config recovery, UCI load/syntax errors, migration guards, and history restore verified for missing/empty/corrupt/no-settings configs\n");
+EOF
+PATH="$TMP_SUB/cfg_bin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_SUB/cfg_etc" \
+ROUTEX_UCI_SAVEDIR="$TMP_SUB/cfg_saved" \
+ROUTEX_CONFIG_FILE="$TMP_SUB/cfg_etc/routex" \
+ROUTEX_HISTORY_DIR="$TMP_SUB/cfg_hist" \
+ROUTEX_TRANSACTION_DIR="$TMP_SUB/cfg_tx" \
+ROUTEX_RUNTIME_STATE_DIR="$TMP_SUB/cfg_rt" \
+ROUTEX_SERVICE_INIT="$TMP_SUB/cfg_bin/routex-init" \
+ROUTEX_TEST_VALID_CONFIG="$REPO_ROOT/routex/files/etc/config/routex" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_config_recovery.uc"
+
+echo "[*] Checking stale-lock race protection (flock, grace period, owner, zombie, PID reuse, corrupt locks) in adblock, components/action, and install.sh..."
+mkdir -p "$TMP_SUB/lock_adblock_run" "$TMP_SUB/lock_adblock_data" "$TMP_SUB/lock_comp_rt" "$TMP_SUB/lock_state" "$TMP_SUB/lock_inst"
+
+sleep 60 &
+LOCK_LIVE_PID=$!
+
+sh -c 'exit 0' &
+LOCK_DEAD_PID=$!
+wait "$LOCK_DEAD_PID" 2>/dev/null || true
+
+LOCK_ZOMBIE_PID_FILE="$TMP_SUB/lock_zombie.pid"
+rm -f "$LOCK_ZOMBIE_PID_FILE"
+sh -c 'sh -c "exit 0" & echo "$!" > "$1"; sleep 60' _ "$LOCK_ZOMBIE_PID_FILE" &
+LOCK_ZOMBIE_PARENT_PID=$!
+
+cat >"$TMP_SUB/check_lock_races.uc" <<'EOF'
+let fs = require("fs");
+let ab = require("adblock.common");
+
+let lib_dir = getenv("ROUTEX_LIB");
+let tmp_dir = getenv("ROUTEX_TEST_TMP");
+let live_pid = int(getenv("ROUTEX_TEST_LIVE_PID") || 0);
+let dead_pid = int(getenv("ROUTEX_TEST_DEAD_PID") || 0);
+let zombie_pid_file = getenv("ROUTEX_TEST_ZOMBIE_PID_FILE");
+
+// Wait for zombie process to enter Z state
+let zombie_pid = 0;
+for (let i = 0; i < 40; i++) {
+	let zraw = fs.readfile(zombie_pid_file);
+	if (zraw) {
+		zombie_pid = int(ab.trim_str(zraw));
+		let st_raw = fs.readfile("/proc/" + zombie_pid + "/status") || "";
+		if (zombie_pid > 1 && index(st_raw, "State:\tZ") >= 0)
+			break;
+	}
+	sleep(50);
+}
+if (zombie_pid <= 1 || ab.is_pid_alive(zombie_pid)) {
+	warn("Zombie PID check failed for adblock/common.uc (pid=" + zombie_pid + ")\n");
+	exit(1);
+}
+
+let live_ticks = ab.get_pid_starttime(live_pid);
+if (!live_ticks) {
+	warn("Could not read starttime for live_pid " + live_pid + "\n");
+	exit(1);
+}
+let wrong_ticks = live_ticks == "999999999" ? "111111111" : "999999999";
+
+// 1. Live owner with matching ticks blocks adblock lock and non-owner release does not remove it
+let lock_dir = tmp_dir + "/lock_adblock_run/jobs/test_live.lock.d";
+ab.ensure_dir(lock_dir);
+fs.writefile(lock_dir + "/pid", live_pid + "\n");
+fs.writefile(lock_dir + "/ticks", live_ticks + "\n");
+if (ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock was stolen from live owner!\n");
+	exit(1);
+}
+ab.release_dir_lock(lock_dir, false);
+if (fs.lstat(lock_dir) == null) {
+	warn("non-owner release_dir_lock removed live owner's lock!\n");
+	exit(1);
+}
+
+// 2. PID reuse (live PID with mismatched ticks) is treated as stale and reclaimed
+fs.writefile(lock_dir + "/ticks", wrong_ticks + "\n");
+if (!ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock did not reclaim PID-reused stale lock!\n");
+	exit(1);
+}
+if (!ab.is_pid_alive(live_pid)) {
+	warn("reclaiming PID-reused lock killed unrelated live process!\n");
+	exit(1);
+}
+ab.release_dir_lock(lock_dir, false);
+if (fs.lstat(lock_dir) != null) {
+	warn("adblock owner release_dir_lock failed to remove own lock!\n");
+	exit(1);
+}
+
+// 3. Stale lock (dead PID) and zombie PID are reclaimed
+ab.ensure_dir(lock_dir);
+fs.writefile(lock_dir + "/pid", dead_pid + "\n");
+if (!ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock did not reclaim dead-PID stale lock!\n");
+	exit(1);
+}
+ab.release_dir_lock(lock_dir, false);
+
+ab.ensure_dir(lock_dir);
+fs.writefile(lock_dir + "/pid", zombie_pid + "\n");
+if (!ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock did not reclaim zombie-PID lock!\n");
+	exit(1);
+}
+ab.release_dir_lock(lock_dir, false);
+
+// 4. Corrupted/empty lock file: respected during grace period, reclaimed once expired
+ab.ensure_dir(lock_dir);
+fs.writefile(lock_dir + "/pid", "corrupt_garbage\n");
+if (ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock stole freshly created empty/corrupted lock within grace period!\n");
+	exit(1);
+}
+system("touch -d '2020-01-01 00:00:00' " + ab.shell_quote(lock_dir));
+if (!ab.acquire_dir_lock(lock_dir)) {
+	warn("adblock lock failed to reclaim expired corrupted lock!\n");
+	exit(1);
+}
+ab.release_dir_lock(lock_dir, false);
+
+// 5. Parallel launch stress test (8 concurrent processes racing for the same lock)
+let race_lock = tmp_dir + "/lock_adblock_run/jobs/race.lock.d";
+let winners_file = tmp_dir + "/lock_race_winners.txt";
+fs.unlink(winners_file);
+let cmd = "";
+for (let i = 0; i < 8; i++) {
+	cmd += "(ucode -L " + ab.shell_quote(lib_dir) + " -e 'let ab=require(\"adblock.common\"); if(ab.acquire_dir_lock(" + sprintf("%J", race_lock) + ")){ sleep(300); let f=require(\"fs\").open(" + sprintf("%J", winners_file) + ",\"a\"); f.write(\"W\\n\"); f.close(); ab.release_dir_lock(" + sprintf("%J", race_lock) + ",false); }') & ";
+}
+cmd += "wait";
+system(cmd);
+let winners_raw = ab.trim_str(fs.readfile(winners_file) || "");
+let winners = winners_raw == "" ? [] : split(winners_raw, "\n");
+if (length(winners) != 1) {
+	warn("Parallel lock race expected exactly 1 winner, got " + length(winners) + "\n");
+	exit(1);
+}
+if (fs.lstat(race_lock) != null) {
+	warn("Parallel race lock directory not cleaned after winner exited!\n");
+	exit(1);
+}
+
+print("[PASS] adblock flock-guarded lock races, grace period, live owner, zombie, PID reuse, and corrupt lock checks verified\n");
+EOF
+
+LOCK_RACE_RC=0
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_ADBLOCK_RUN_DIR="$TMP_SUB/lock_adblock_run" \
+ROUTEX_ADBLOCK_DATA_DIR="$TMP_SUB/lock_adblock_data" \
+ROUTEX_TEST_TMP="$TMP_SUB" \
+ROUTEX_TEST_LIVE_PID="$LOCK_LIVE_PID" \
+ROUTEX_TEST_DEAD_PID="$LOCK_DEAD_PID" \
+ROUTEX_TEST_ZOMBIE_PID_FILE="$LOCK_ZOMBIE_PID_FILE" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_lock_races.uc" || LOCK_RACE_RC=$?
+
+# Also verify install.sh lock() helpers: live owner, PID reuse, zombie, stale, fresh grace, expired corrupt
+if [ "$LOCK_RACE_RC" -eq 0 ]; then
+	sh -eu -c '
+		INSTALL_SH="$1"
+		TMP_LOCK_DIR="$2"
+		LIVE_PID="$3"
+		DEAD_PID="$4"
+		ZOMBIE_PID_FILE="$5"
+		ZOMBIE_PID=$(cat "$ZOMBIE_PID_FILE")
+
+		# Extract helpers cleanly with awk
+		HELPERS="$TMP_LOCK_DIR/helpers.sh"
+		awk "
+			/^proc_pid_state\(\) \{/ { p=1 }
+			p { print }
+			p && /^release_guard_fd9\(\) \{/ { in_last=1 }
+			in_last && /^\}/ { p=0; in_last=0 }
+		" "$INSTALL_SH" >"$HELPERS"
+		. "$HELPERS"
+
+		LIVE_TICKS=$(proc_pid_starttime "$LIVE_PID")
+		[ -n "$LIVE_TICKS" ] || { echo "FAIL: proc_pid_starttime empty" >&2; exit 1; }
+		pid_is_live_incarnation "$LIVE_PID" "$LIVE_TICKS" || { echo "FAIL: live owner rejected" >&2; exit 1; }
+		if pid_is_live_incarnation "$LIVE_PID" "999999999"; then
+			if [ "$LIVE_TICKS" != "999999999" ]; then
+				echo "FAIL: PID reuse with mismatched ticks treated as live" >&2
+				exit 1
+			fi
+		fi
+		if pid_is_live_incarnation "$DEAD_PID" ""; then
+			echo "FAIL: dead PID treated as live" >&2
+			exit 1
+		fi
+		if pid_is_live_incarnation "$ZOMBIE_PID" ""; then
+			echo "FAIL: zombie PID treated as live" >&2
+			exit 1
+		fi
+		FRESH_DIR="$TMP_LOCK_DIR/fresh.lock"
+		mkdir -p "$FRESH_DIR"
+		lock_dir_within_grace "$FRESH_DIR" 5 || { echo "FAIL: fresh lock dir not within grace period" >&2; exit 1; }
+		touch -d "2020-01-01 00:00:00" "$FRESH_DIR"
+		if lock_dir_within_grace "$FRESH_DIR" 5; then
+			echo "FAIL: expired lock dir still within grace period" >&2
+			exit 1
+		fi
+		echo "[PASS] install.sh PID incarnation, zombie, PID reuse, and grace-period lock helpers verified"
+	' _ "$REPO_ROOT/install.sh" "$TMP_SUB/lock_inst" "$LOCK_LIVE_PID" "$LOCK_DEAD_PID" "$LOCK_ZOMBIE_PID_FILE" || LOCK_RACE_RC=$?
+fi
+
+kill "$LOCK_LIVE_PID" "$LOCK_ZOMBIE_PARENT_PID" 2>/dev/null || true
+wait "$LOCK_LIVE_PID" "$LOCK_ZOMBIE_PARENT_PID" 2>/dev/null || true
+[ "$LOCK_RACE_RC" -eq 0 ] || exit "$LOCK_RACE_RC"
+
+echo "[*] Checking Clash API /connections streaming filter (overflow), null handling, and timeouts..."
+mkdir -p "$TMP_SUB/clash_bin"
+CLASH_CURL_ARGS="$TMP_SUB/clash_curl.args"
+CLASH_CURL_BODY="$TMP_SUB/clash_curl.body"
+CLASH_CURL_MODE="$TMP_SUB/clash_curl.mode"
+
+cat >"$TMP_SUB/clash_bin/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >"${ROUTEX_TEST_CURL_ARGS}"
+MODE=$(cat "${ROUTEX_TEST_CURL_MODE}" 2>/dev/null || printf 'body')
+if [ "$MODE" = "timeout" ]; then
+	exit 28
+fi
+if [ "$MODE" = "delete_ok" ]; then
+	printf '\n204'
+	exit 0
+fi
+cat "${ROUTEX_TEST_CURL_BODY}"
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/clash_bin/curl"
+
+cat >"$TMP_SUB/check_clash_connections.uc" <<'EOF'
+let fs = require("fs");
+let conn = require("diagnostics.connections");
+
+let lib_dir = getenv("ROUTEX_LIB");
+let runtime_uc = lib_dir + "/diagnostics/runtime.uc";
+let args_file = getenv("ROUTEX_TEST_CURL_ARGS");
+let body_file = getenv("ROUTEX_TEST_CURL_BODY");
+let mode_file = getenv("ROUTEX_TEST_CURL_MODE");
+
+function sq(v) { return "'" + replace("" + v, /'/g, "'\\''") + "'"; }
+function run_clash(action, extra_args) {
+	let cmd = "ucode -L " + sq(lib_dir) + " " + sq(runtime_uc) + " clash-api " + sq(action);
+	for (let a in (extra_args || []))
+		cmd += " " + sq(a);
+	let p = fs.popen(cmd + " 2>&1", "r");
+	if (!p) return { code: -1, out: "" };
+	let out = p.read("all") || "";
+	let rc = p.close();
+	return { code: rc == null ? -1 : (rc > 255 ? (rc >> 8) : rc), out };
+}
+
+// 1. Direct unit check: filter_dashboard_payload handles connections: null
+let null_filtered = conn.filter_dashboard_payload({ downloadTotal: 1, uploadTotal: 2, connections: null, memory: 3 });
+if (type(null_filtered.connections) != "array" || length(null_filtered.connections) != 0) {
+	warn("filter_dashboard_payload did not normalize connections: null to []\n");
+	exit(1);
+}
+
+// 2. End-to-end connections: null for get_connections and get_connections_summary
+fs.writefile(mode_file, "body");
+fs.writefile(body_file, '{"downloadTotal":10,"uploadTotal":20,"connections":null,"memory":30}');
+let r_null = run_clash("get_connections");
+let j_null = null;
+try { j_null = json(r_null.out); } catch (e) {}
+if (r_null.code != 0 || !j_null || type(j_null.connections) != "array" || length(j_null.connections) != 0 || j_null.downloadTotal != 10) {
+	warn("get_connections failed on connections: null: code=" + r_null.code + " out=" + r_null.out + "\n");
+	exit(1);
+}
+let r_null_sum = run_clash("get_connections_summary");
+let j_null_sum = null;
+try { j_null_sum = json(r_null_sum.out); } catch (e) {}
+if (r_null_sum.code != 0 || !j_null_sum || j_null_sum.connections !== 0 || j_null_sum.uploadTotal != 20) {
+	warn("get_connections_summary failed on connections: null: code=" + r_null_sum.code + " out=" + r_null_sum.out + "\n");
+	exit(1);
+}
+
+// Verify --connect-timeout and --max-time are passed to curl for get_connections
+let get_args = fs.readfile(args_file) || "";
+if (index(get_args, "--connect-timeout") < 0 || index(get_args, "--max-time") < 0) {
+	warn("get_connections did not pass --connect-timeout and --max-time to curl: " + get_args + "\n");
+	exit(1);
+}
+
+// 3. Overflowed raw response (> 8KB limit) filled with direct/dns-in + 2 real connections
+let dns_items = [];
+for (let i = 0; i < 200; i++) {
+	push(dns_items, sprintf('{"id":"dns-%d","metadata":{"type":"direct/dns-in","host":"q%d.example.com","note":"brace { } \\"quoted\\""},"chains":["direct"]}', i, i));
+}
+let real1 = '{"id":"real-1","metadata":{"type":"tproxy/tproxy-in","host":"youtube.com"},"chains":["proxy"]}';
+let real2 = '{"id":"real-2","metadata":{"type":"mixed/mixed-in","host":"github.com"},"chains":["direct"]}';
+let big_dns_payload = '{"downloadTotal":111,"connections":[' + real1 + ',' + join(",", dns_items) + ',' + real2 + '],"uploadTotal":222,"memory":333}';
+if (length(big_dns_payload) <= 8192) {
+	warn("Test payload must exceed 8192 bytes, got " + length(big_dns_payload) + "\n");
+	exit(1);
+}
+fs.writefile(body_file, big_dns_payload);
+
+let r_over = run_clash("get_connections");
+let j_over = null;
+try { j_over = json(r_over.out); } catch (e) {}
+if (r_over.code != 0 || !j_over || type(j_over.connections) != "array" || length(j_over.connections) != 2 ||
+	j_over.connections[0].id != "real-1" || j_over.connections[1].id != "real-2" ||
+	j_over.downloadTotal != 111 || j_over.uploadTotal != 222 || j_over.memory != 333) {
+	warn("get_connections failed on >limit raw payload with direct/dns-in: code=" + r_over.code + " out=" + substr(r_over.out, 0, 300) + "\n");
+	exit(1);
+}
+let r_over_sum = run_clash("get_connections_summary");
+let j_over_sum = null;
+try { j_over_sum = json(r_over_sum.out); } catch (e) {}
+if (r_over_sum.code != 0 || !j_over_sum || j_over_sum.connections !== 2) {
+	warn("get_connections_summary failed on >limit raw payload: code=" + r_over_sum.code + " out=" + r_over_sum.out + "\n");
+	exit(1);
+}
+
+// 4. Overflowed FILTERED payload (> 8KB of real non-DNS connections) is rejected by get_connections
+let real_items = [];
+for (let i = 0; i < 150; i++) {
+	push(real_items, sprintf('{"id":"real-%d","metadata":{"type":"tproxy/tproxy-in","host":"svc%d.example.com"},"chains":["proxy"]}', i, i));
+}
+fs.writefile(body_file, '{"downloadTotal":1,"uploadTotal":2,"connections":[' + join(",", real_items) + '],"memory":3}');
+let r_too_big = run_clash("get_connections");
+if (r_too_big.code == 0 || index(r_too_big.out, "connections_response_too_large") < 0) {
+	warn("get_connections should fail with connections_response_too_large when filtered output exceeds cap: code=" + r_too_big.code + " out=" + substr(r_too_big.out, 0, 200) + "\n");
+	exit(1);
+}
+// Summary still succeeds because it counts without buffering objects
+let r_too_big_sum = run_clash("get_connections_summary");
+let j_too_big_sum = null;
+try { j_too_big_sum = json(r_too_big_sum.out); } catch (e) {}
+if (r_too_big_sum.code != 0 || !j_too_big_sum || j_too_big_sum.connections !== 150) {
+	warn("get_connections_summary should still succeed on large real connection count: code=" + r_too_big_sum.code + " out=" + r_too_big_sum.out + "\n");
+	exit(1);
+}
+
+// 5. Timeouts on get_connections, close_connection, and close_all_connections
+fs.writefile(mode_file, "delete_ok");
+let r_del_one = run_clash("close_connection", [ "abc-123" ]);
+let del_one_args = fs.readfile(args_file) || "";
+if (r_del_one.code != 0 || index(del_one_args, "--connect-timeout") < 0 || index(del_one_args, "--max-time") < 0) {
+	warn("close_connection did not succeed or missed curl timeouts: code=" + r_del_one.code + " args=" + del_one_args + "\n");
+	exit(1);
+}
+let r_del_all = run_clash("close_all_connections");
+let del_all_args = fs.readfile(args_file) || "";
+if (r_del_all.code != 0 || index(del_all_args, "--connect-timeout") < 0 || index(del_all_args, "--max-time") < 0) {
+	warn("close_all_connections did not succeed or missed curl timeouts: code=" + r_del_all.code + " args=" + del_all_args + "\n");
+	exit(1);
+}
+
+fs.writefile(mode_file, "timeout");
+let r_to_get = run_clash("get_connections");
+if (r_to_get.code == 0 || index(r_to_get.out, "connections_timeout") < 0) {
+	warn("get_connections did not report connections_timeout on curl exit 28: " + r_to_get.out + "\n");
+	exit(1);
+}
+let r_to_del1 = run_clash("close_connection", [ "abc-123" ]);
+if (r_to_del1.code == 0 || index(r_to_del1.out, "close_connection_timeout") < 0) {
+	warn("close_connection did not report close_connection_timeout on curl exit 28: " + r_to_del1.out + "\n");
+	exit(1);
+}
+let r_to_del_all = run_clash("close_all_connections");
+if (r_to_del_all.code == 0 || index(r_to_del_all.out, "close_all_connections_timeout") < 0) {
+	warn("close_all_connections did not report close_all_connections_timeout on curl exit 28: " + r_to_del_all.out + "\n");
+	exit(1);
+}
+
+print("[PASS] Clash API /connections pre-limit direct/dns-in filtering, null normalization, and get/delete timeouts verified\n");
+EOF
+PATH="$TMP_SUB/clash_bin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_CLASH_CONNECT_TIMEOUT="2" \
+ROUTEX_CLASH_MAX_TIME="5" \
+ROUTEX_CLASH_CONNECTIONS_MAX_BYTES="8192" \
+ROUTEX_CLASH_CONNECTIONS_RAW_MAX_BYTES="1048576" \
+ROUTEX_TEST_CURL_ARGS="$CLASH_CURL_ARGS" \
+ROUTEX_TEST_CURL_BODY="$CLASH_CURL_BODY" \
+ROUTEX_TEST_CURL_MODE="$CLASH_CURL_MODE" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_clash_connections.uc"
+
+echo "[*] Checking backend job worker PID liveness and zombie handling (service_check, doctor, updates)..."
+mkdir -p "$TMP_SUB/job_sc" "$TMP_SUB/job_doc" "$TMP_SUB/job_comp" "$TMP_SUB/job_sub"
+
+sleep 60 &
+JOB_LIVE_PID=$!
+
+sh -c 'exit 0' &
+JOB_DEAD_PID=$!
+wait "$JOB_DEAD_PID" 2>/dev/null || true
+
+JOB_ZOMBIE_PID_FILE="$TMP_SUB/job_zombie.pid"
+rm -f "$JOB_ZOMBIE_PID_FILE"
+sh -c 'sh -c "exit 0" & echo "$!" > "$1"; sleep 60' _ "$JOB_ZOMBIE_PID_FILE" &
+JOB_ZOMBIE_PARENT_PID=$!
+
+cat >"$TMP_SUB/check_job_liveness.uc" <<'EOF'
+let fs = require("fs");
+
+let lib_dir = getenv("ROUTEX_LIB");
+let sc_dir = getenv("ROUTEX_SERVICE_CHECK_RUN_DIR");
+let doc_dir = getenv("ROUTEX_RUNTIME_STATE_DIR");
+let comp_dir = getenv("UPDATES_JOB_DIR");
+let sub_dir = getenv("ROUTEX_SUBSCRIPTION_UPDATE_JOB_DIR");
+let live_pid = int(getenv("ROUTEX_TEST_LIVE_PID") || 0);
+let dead_pid = int(getenv("ROUTEX_TEST_DEAD_PID") || 0);
+let zombie_pid_file = getenv("ROUTEX_TEST_ZOMBIE_PID_FILE");
+
+function sq(v) { return "'" + replace("" + v, /'/g, "'\\''") + "'"; }
+function run_uc(script, args) {
+	let cmd = "ucode -L " + sq(lib_dir) + " " + sq(lib_dir + "/" + script);
+	for (let a in args) cmd += " " + sq(a);
+	let p = fs.popen(cmd + " 2>&1", "r");
+	if (!p) return { code: -1, out: "" };
+	let out = p.read("all") || "";
+	let rc = p.close();
+	return { code: rc == null ? -1 : (rc > 255 ? (rc >> 8) : rc), out };
+}
+
+// Wait for zombie process to enter Z state
+let zombie_pid = 0;
+for (let i = 0; i < 40; i++) {
+	let zraw = fs.readfile(zombie_pid_file);
+	if (zraw) {
+		zombie_pid = int(trim(zraw));
+		let st_raw = fs.readfile("/proc/" + zombie_pid + "/status") || "";
+		if (zombie_pid > 1 && index(st_raw, "State:\tZ") >= 0)
+			break;
+	}
+	sleep(50);
+}
+if (zombie_pid <= 1) {
+	warn("Failed to create zombie process for job liveness test\n");
+	exit(1);
+}
+
+// 1. service_check.uc job_status marks dead & zombie workers as error
+for (let tc in [ { id: "chk_dead_1", pid: dead_pid }, { id: "chk_zombie_1", pid: zombie_pid } ]) {
+	fs.writefile(sc_dir + "/" + tc.id + ".json", sprintf("%J\n", {
+		job_id: tc.id,
+		kind: "service_check",
+		status: "running",
+		started_at: time() - 30
+	}));
+	fs.writefile(sc_dir + "/" + tc.id + ".pid", tc.pid + "\n");
+	let r = run_uc("service_check/service_check.uc", [ "action", sprintf('{"action":"job_status","job_id":"%s"}', tc.id) ]);
+	let j = null;
+	try { j = json(r.out); } catch (e) {}
+	if (r.code != 0 || !j || !j.success || !j.state || j.state.status != "error") {
+		warn("service_check job_status did not mark " + tc.id + " as error: " + r.out + "\n");
+		exit(1);
+	}
+}
+
+// 2. doctor.uc job_status marks dead, zombie, and PID-reused workers as done with worker_exited
+for (let tc in [
+	{ id: "job-dead-1", pid: dead_pid, st: "" },
+	{ id: "job-zombie-1", pid: zombie_pid, st: "" },
+	{ id: "job-reused-1", pid: live_pid, st: "999999999" }
+]) {
+	fs.writefile(doc_dir + "/doctor-job.json", sprintf("%J\n", {
+		job_id: tc.id,
+		kind: "diagnose",
+		state: "running",
+		started_at: time() - 30,
+		worker_pid: tc.pid,
+		worker_starttime: tc.st,
+		result: null
+	}));
+	fs.writefile(doc_dir + "/doctor-job.pid", tc.pid + "\n");
+	let r = run_uc("doctor/doctor.uc", [ "action", sprintf('{"action":"job_status","job_id":"%s"}', tc.id) ]);
+	let j = null;
+	try { j = json(r.out); } catch (e) {}
+	if (r.code != 0 || !j || !j.success || !j.job || j.job.state != "done" || !j.job.result || j.job.result.error != "worker_exited") {
+		warn("doctor job_status did not detect exited/zombie/reused worker for " + tc.id + ": " + r.out + "\n");
+		exit(1);
+	}
+}
+
+// 3. components/updates.uc treats zombie worker PID as exited (stale) for both component & subscription jobs
+fs.writefile(comp_dir + "/comp-zombie-1.json", sprintf("%J\n", {
+	success: true,
+	running: true,
+	kind: "component",
+	component: "sing_box",
+	action: "check_update",
+	job_id: "comp-zombie-1",
+	pid: "" + zombie_pid,
+	started_at: time() - 60,
+	updated_at: time() - 60
+}));
+let rc_comp = run_uc("components/updates.uc", [ "component-action-status", "comp-zombie-1" ]);
+let jc_comp = null;
+try { jc_comp = json(rc_comp.out); } catch (e) {}
+if (rc_comp.code != 0 || !jc_comp || jc_comp.running !== false) {
+	warn("updates.uc component-action-status did not mark zombie worker as stopped: " + rc_comp.out + "\n");
+	exit(1);
+}
+
+fs.writefile(sub_dir + "/sub-zombie-1.json", sprintf("%J\n", {
+	success: true,
+	running: true,
+	kind: "subscription",
+	section: "main",
+	job_id: "sub-zombie-1",
+	pid: "" + zombie_pid,
+	started_at: time() - 60,
+	updated_at: time() - 60
+}));
+let rc_sub = run_uc("components/updates.uc", [ "subscription-update-status", "sub-zombie-1" ]);
+let jc_sub = null;
+try { jc_sub = json(rc_sub.out); } catch (e) {}
+if (rc_sub.code != 0 || !jc_sub || jc_sub.running !== false) {
+	warn("updates.uc subscription-update-status did not mark zombie worker as stopped: " + rc_sub.out + "\n");
+	exit(1);
+}
+
+print("[PASS] Backend job worker PID liveness and zombie detection (service_check, doctor, updates) verified\n");
+EOF
+JOB_LIVE_RC=0
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_SERVICE_CHECK_RUN_DIR="$TMP_SUB/job_sc" \
+ROUTEX_RUNTIME_STATE_DIR="$TMP_SUB/job_doc" \
+UPDATES_JOB_DIR="$TMP_SUB/job_comp" \
+ROUTEX_SUBSCRIPTION_UPDATE_JOB_DIR="$TMP_SUB/job_sub" \
+ROUTEX_TEST_LIVE_PID="$JOB_LIVE_PID" \
+ROUTEX_TEST_DEAD_PID="$JOB_DEAD_PID" \
+ROUTEX_TEST_ZOMBIE_PID_FILE="$JOB_ZOMBIE_PID_FILE" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_job_liveness.uc" || JOB_LIVE_RC=$?
+kill "$JOB_LIVE_PID" "$JOB_ZOMBIE_PARENT_PID" 2>/dev/null || true
+wait "$JOB_LIVE_PID" "$JOB_ZOMBIE_PARENT_PID" 2>/dev/null || true
+[ "$JOB_LIVE_RC" -eq 0 ] || exit "$JOB_LIVE_RC"
+
+echo "[*] Checking exit-code propagation (handle_wan_up, run_checked_pipe, atomic full-length writes)..."
+# 1. Verify init.d/routex handle_wan_up() propagates non-zero exit code from initd_ucode
+sh -eu -c '
+	INIT_SCRIPT="$1"
+	FUNC_BODY=$(awk "/^handle_wan_up\(\) \{/,/^\}/" "$INIT_SCRIPT")
+	eval "$FUNC_BODY"
+	initd_ucode() { return 42; }
+	rc=0
+	handle_wan_up || rc=$?
+	[ "$rc" -eq 42 ] || { echo "FAIL: handle_wan_up masked exit code (expected 42, got $rc)" >&2; exit 1; }
+	initd_ucode() { return 0; }
+	rc=0
+	handle_wan_up || rc=$?
+	[ "$rc" -eq 0 ] || { echo "FAIL: handle_wan_up failed on 0 status (got $rc)" >&2; exit 1; }
+' _ "$REPO_ROOT/routex/files/etc/init.d/routex"
+
+# 2. Verify adblock/common.uc run_checked_pipe() propagates stage failures & atomic writes check full length
+cat >"$TMP_SUB/check_exit_codes.uc" <<'EOF'
+let fs = require("fs");
+let ab = require("adblock.common");
+let dpi = require("dpi_lab.common");
+let doc = require("doctor.lib.common");
+
+let tmp_dir = getenv("ROUTEX_TEST_TMP");
+
+// run_checked_pipe: all succeed -> 0
+let out_ok = tmp_dir + "/pipe_ok.out";
+let rc_ok = ab.run_checked_pipe([ "printf 'hello\\n'", "tr 'a-z' 'A-Z' > " + ab.shell_quote(out_ok) ]);
+if (rc_ok != 0 || trim(fs.readfile(out_ok) || "") != "HELLO") {
+	warn("run_checked_pipe failed on valid 2-stage pipe: rc=" + rc_ok + "\n");
+	exit(1);
+}
+
+// run_checked_pipe: stage 1 fails -> must NOT be masked by stage 2
+let rc_s1 = ab.run_checked_pipe([ "exit 7", "cat >/dev/null" ]);
+if (rc_s1 != 7) {
+	warn("run_checked_pipe masked stage 1 exit code (expected 7, got " + rc_s1 + ")\n");
+	exit(1);
+}
+
+// run_checked_pipe: middle stage fails -> must NOT be masked by stage 3
+let rc_s2 = ab.run_checked_pipe([ "printf 'x\\n'", "(cat >/dev/null; exit 5)", "cat >/dev/null" ]);
+if (rc_s2 != 5) {
+	warn("run_checked_pipe masked stage 2 exit code (expected 5, got " + rc_s2 + ")\n");
+	exit(1);
+}
+
+// Atomic writers succeed on valid path and return false on unwritable path
+let p1 = tmp_dir + "/atomic_ab.txt";
+if (!ab.write_text_atomic(p1, "ok\n") || fs.readfile(p1) != "ok\n") {
+	warn("adblock write_text_atomic failed on valid path\n");
+	exit(1);
+}
+if (ab.write_text_atomic("/dev/null/cannot_write", "ok\n")) {
+	warn("adblock write_text_atomic returned true on unwritable path\n");
+	exit(1);
+}
+let p2 = tmp_dir + "/atomic_dpi.json";
+if (!dpi.write_json_atomic(p2, { ok: true }) || dpi.read_json_file(p2)?.ok !== true) {
+	warn("dpi_lab write_json_atomic failed on valid path\n");
+	exit(1);
+}
+let p3 = tmp_dir + "/atomic_doc.json";
+if (!doc.write_json_file(p3, { ok: true }) || doc.read_json_file(p3)?.ok !== true) {
+	warn("doctor write_json_file failed on valid path\n");
+	exit(1);
+}
+
+print("[PASS] Exit-code propagation (handle_wan_up, run_checked_pipe) and full-length atomic writes verified\n");
+EOF
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_TEST_TMP="$TMP_SUB" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_exit_codes.uc"
+
+echo "[*] Checking routex/Makefile prerm ARGV[0] shell-injection protection..."
+PRERM_SCRIPT="$TMP_SUB/prerm.uc"
+awk '
+	/^define Package\/routex\/prerm$/ { inside=1; next }
+	inside && /^endef$/ { inside=0; exit }
+	inside { print }
+' "$REPO_ROOT/routex/Makefile" >"$PRERM_SCRIPT"
+[ -s "$PRERM_SCRIPT" ] || { echo "FAIL: could not extract Package/routex/prerm from routex/Makefile" >&2; exit 1; }
+ucode -c -o /dev/null "$PRERM_SCRIPT"
+
+# Standard arguments ("", "remove", "upgrade") must succeed with exit 0
+for ok_arg in "" "remove" "upgrade"; do
+	rc=0
+	if [ -n "$ok_arg" ]; then
+		ucode "$PRERM_SCRIPT" "$ok_arg" || rc=$?
+	else
+		ucode "$PRERM_SCRIPT" || rc=$?
+	fi
+	[ "$rc" -eq 0 ] || { echo "FAIL: prerm rejected standard arg '$ok_arg' (rc=$rc)" >&2; exit 1; }
+done
+
+# Malicious arguments must be rejected (exit 1) and never execute shell commands
+PWN_FILE="$TMP_SUB/prerm_pwned"
+rm -f "$PWN_FILE"
+for bad_arg in \
+	"; touch $PWN_FILE" \
+	"| touch $PWN_FILE" \
+	"\$(touch $PWN_FILE)" \
+	"\`touch $PWN_FILE\`" \
+	"remove; touch $PWN_FILE"; do
+	rc=0
+	ucode "$PRERM_SCRIPT" "$bad_arg" || rc=$?
+	[ "$rc" -ne 0 ] || { echo "FAIL: prerm accepted malicious arg '$bad_arg' (rc=0)" >&2; exit 1; }
+	[ ! -e "$PWN_FILE" ] || { echo "FAIL: shell injection executed for arg '$bad_arg'!" >&2; exit 1; }
+done
+echo "[PASS] routex/Makefile prerm allowlist, shell quoting, and shell-injection protection verified"
+
+echo "[*] Checking doctor/fixes/engine.uc rt_table and fakeip_mark validation and shell-injection protection..."
+mkdir -p "$TMP_SUB/doc_fix_bin" "$TMP_SUB/doc_fix_etc"
+DOC_FIX_IP_LOG="$TMP_SUB/doc_fix_ip.log"
+DOC_FIX_RT_TABLES="$TMP_SUB/doc_fix_etc/rt_tables"
+DOC_FIX_PWN="$TMP_SUB/doc_fix_pwned"
+rm -f "$DOC_FIX_IP_LOG" "$DOC_FIX_PWN"
+printf '200 routex\n' >"$DOC_FIX_RT_TABLES"
+
+cat >"$TMP_SUB/doc_fix_bin/ip" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${ROUTEX_TEST_IP_LOG}"
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/doc_fix_bin/ip"
+
+# 1. Valid rt_table and fakeip_mark succeed via run_args without shell injection
+DOC_OK_OUT=$(PATH="$TMP_SUB/doc_fix_bin:$PATH" \
+	ROUTEX_LIB="$LIB_DIR" \
+	ROUTEX_RT_TABLES="$DOC_FIX_RT_TABLES" \
+	ROUTEX_TEST_IP_LOG="$DOC_FIX_IP_LOG" \
+	RT_TABLE_NAME="routex" \
+	NFT_FAKEIP_MARK="0x04000000" \
+	ucode -L "$LIB_DIR" -e 'let e=require("doctor.fixes.engine"); print(sprintf("%J", e.fix_net_reapply_routes({})));')
+case "$DOC_OK_OUT" in
+*'"ok": true'*) ;;
+*) echo "FAIL: fix_net_reapply_routes failed on valid params: $DOC_OK_OUT" >&2; exit 1 ;;
+esac
+grep -q -- "-4 rule add fwmark 0x04000000 table routex priority 105" "$DOC_FIX_IP_LOG" || {
+	echo "FAIL: expected ip rule add call not recorded: $(cat "$DOC_FIX_IP_LOG")" >&2; exit 1;
+}
+grep -q -- "-4 route replace local 0.0.0.0/0 dev lo table routex" "$DOC_FIX_IP_LOG" || {
+	echo "FAIL: expected ip route replace call not recorded: $(cat "$DOC_FIX_IP_LOG")" >&2; exit 1;
+}
+
+# 2. Malicious rt_table and fakeip_mark are rejected before touching rt_tables or running ip
+for bad_rt in "routex; touch $DOC_FIX_PWN" "routex | id" "\$(touch $DOC_FIX_PWN)" "\`touch $DOC_FIX_PWN\`" "routex' || touch $DOC_FIX_PWN #"; do
+	rm -f "$DOC_FIX_IP_LOG" "$DOC_FIX_PWN"
+	OUT=$(PATH="$TMP_SUB/doc_fix_bin:$PATH" \
+		ROUTEX_LIB="$LIB_DIR" \
+		ROUTEX_RT_TABLES="$DOC_FIX_RT_TABLES" \
+		ROUTEX_TEST_IP_LOG="$DOC_FIX_IP_LOG" \
+		RT_TABLE_NAME="$bad_rt" \
+		NFT_FAKEIP_MARK="0x04000000" \
+		ucode -L "$LIB_DIR" -e 'let e=require("doctor.fixes.engine"); print(sprintf("%J", e.fix_net_reapply_routes({})));')
+	case "$OUT" in
+	*'"ok": false'*'"error": "invalid_rt_table"'*) ;;
+	*) echo "FAIL: malicious rt_table '$bad_rt' was not rejected: $OUT" >&2; exit 1 ;;
+	esac
+	[ ! -e "$DOC_FIX_PWN" ] || { echo "FAIL: shell injection executed for rt_table '$bad_rt'!" >&2; exit 1; }
+	[ ! -e "$DOC_FIX_IP_LOG" ] || { echo "FAIL: ip command ran for invalid rt_table '$bad_rt'!" >&2; exit 1; }
+done
+
+for bad_mark in "0x04000000; touch $DOC_FIX_PWN" "0x04000000 | id" "\$(touch $DOC_FIX_PWN)" "\`touch $DOC_FIX_PWN\`"; do
+	rm -f "$DOC_FIX_IP_LOG" "$DOC_FIX_PWN"
+	OUT=$(PATH="$TMP_SUB/doc_fix_bin:$PATH" \
+		ROUTEX_LIB="$LIB_DIR" \
+		ROUTEX_RT_TABLES="$DOC_FIX_RT_TABLES" \
+		ROUTEX_TEST_IP_LOG="$DOC_FIX_IP_LOG" \
+		RT_TABLE_NAME="routex" \
+		NFT_FAKEIP_MARK="$bad_mark" \
+		ucode -L "$LIB_DIR" -e 'let e=require("doctor.fixes.engine"); print(sprintf("%J", e.fix_net_reapply_routes({})));')
+	case "$OUT" in
+	*'"ok": false'*'"error": "invalid_fakeip_mark"'*) ;;
+	*) echo "FAIL: malicious fakeip_mark '$bad_mark' was not rejected: $OUT" >&2; exit 1 ;;
+	esac
+	[ ! -e "$DOC_FIX_PWN" ] || { echo "FAIL: shell injection executed for fakeip_mark '$bad_mark'!" >&2; exit 1; }
+	[ ! -e "$DOC_FIX_IP_LOG" ] || { echo "FAIL: ip command ran for invalid fakeip_mark '$bad_mark'!" >&2; exit 1; }
+done
+echo "[PASS] doctor/fixes/engine.uc rt_table and fakeip_mark validation and shell-injection protection verified"
+
+echo "[*] Checking service_check_backend.uc safe command parameter validation and quoting..."
+mkdir -p "$TMP_SUB/sc_be_bin"
+SC_BE_PWN="$TMP_SUB/sc_be_pwned"
+SC_BE_CURL_LOG="$TMP_SUB/sc_be_curl.log"
+rm -f "$SC_BE_PWN" "$SC_BE_CURL_LOG"
+
+cat >"$TMP_SUB/sc_be_bin/tachyon-core" <<'EOF'
+#!/bin/sh
+printf 'tachyon-core version 0.7.6\n'
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/sc_be_bin/tachyon-core"
+
+cat >"$TMP_SUB/sc_be_bin/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${ROUTEX_TEST_SC_CURL_LOG}"
+printf '{"connections":[]}\n'
+exit 0
+EOF
+chmod 0755 "$TMP_SUB/sc_be_bin/curl"
+
+cat >"$TMP_SUB/check_sc_backend.uc" <<'EOF'
+let fs = require("fs");
+let be = require("service_check.service_check_backend");
+
+let tmp = getenv("ROUTEX_TEST_TMP");
+let pwn = getenv("ROUTEX_TEST_SC_PWN");
+let curl_log = getenv("ROUTEX_TEST_SC_CURL_LOG");
+
+// 1. Valid tachyon-core binary returns version cleanly
+let v_ok = be.get_core_version({ id: "tachyon", installed: true, bin: "tachyon-core" });
+if (v_ok != "0.7.6") {
+	warn("get_core_version failed for valid tachyon-core: " + sprintf("%J", v_ok) + "\n");
+	exit(1);
+}
+
+// 2. Malicious core.bin values are rejected and never execute shell commands
+for (let bad_bin in [
+	"tachyon-core; touch " + pwn,
+	"tachyon-core | touch " + pwn,
+	"$(touch " + pwn + ")",
+	"`touch " + pwn + "`",
+	"/tmp/evil-bin"
+]) {
+	let v_bad = be.get_core_version({ id: "tachyon", installed: true, bin: bad_bin });
+	if (v_bad != null || fs.stat(pwn) != null) {
+		warn("get_core_version did not reject malicious bin: " + bad_bin + "\n");
+		exit(1);
+	}
+}
+
+// 3. Valid Clash API config passes --connect-timeout and --max-time via capture_args
+let cfg_ok = tmp + "/sc_clash_ok.json";
+fs.writefile(cfg_ok, sprintf("%J\n", {
+	experimental: { clash_api: { external_controller: "127.0.0.1:9090", secret: "s3cr3t" } }
+}));
+let info_ok = be.get_clash_api_info({ installed: true, running: true, supports_clash_api: true }, cfg_ok);
+let clog = fs.readfile(curl_log) || "";
+if (info_ok.status != "ok" || index(clog, "--connect-timeout 2") < 0 || index(clog, "--max-time 3") < 0) {
+	warn("get_clash_api_info failed on valid config: " + sprintf("%J", info_ok) + " log=" + clog + "\n");
+	exit(1);
+}
+
+// 4. Malicious external_controller is rejected without invoking curl
+fs.unlink(curl_log);
+for (let bad_addr in [
+	"127.0.0.1:9090; touch " + pwn,
+	"127.0.0.1:9090/../../etc/passwd",
+	"127.0.0.1:9090\nEvil-Header: 1"
+]) {
+	let cfg_bad = tmp + "/sc_clash_bad.json";
+	fs.writefile(cfg_bad, sprintf("%J\n", {
+		experimental: { clash_api: { external_controller: bad_addr } }
+	}));
+	let info_bad = be.get_clash_api_info({ installed: true, running: true, supports_clash_api: true }, cfg_bad);
+	if (info_bad.status != "error" || fs.stat(pwn) != null || fs.stat(curl_log) != null) {
+		warn("get_clash_api_info did not reject malicious controller: " + bad_addr + " res=" + sprintf("%J", info_bad) + "\n");
+		exit(1);
+	}
+}
+
+print("[PASS] service_check_backend.uc core.bin allowlist, controller validation, and safe capture_args verified\n");
+EOF
+PATH="$TMP_SUB/sc_be_bin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_TEST_TMP="$TMP_SUB" \
+ROUTEX_TEST_SC_PWN="$SC_BE_PWN" \
+ROUTEX_TEST_SC_CURL_LOG="$SC_BE_CURL_LOG" \
+	ucode -L "$LIB_DIR" "$TMP_SUB/check_sc_backend.uc"
+
+echo "[*] Checking subscription/probe.uc URL, workdir, PID-file, and core_bin safety..."
+mkdir -p "$TMP_SUB/probe_state" "$TMP_SUB/probe_victim"
+printf 'keep-me\n' >"$TMP_SUB/probe_victim/keep.txt"
+PROBE_PWN="$TMP_SUB/probe_pwned"
+rm -f "$PROBE_PWN"
+
+sleep 60 &
+PROBE_UNRELATED_PID=$!
+
+# 1. Path traversal job_id in state JSON must not delete victim dir
+cat >"$TMP_SUB/probe_state/bad_trav.json" <<EOF
+{"job_id":"../$(basename "$TMP_SUB")/probe_victim","sub_id":"sub_1","running":true,"worker_pid":999999,"started_at":1}
+EOF
+ROUTEX_LIB="$LIB_DIR" ROUTEX_SUBSCRIPTION_PROBE_DIR="$TMP_SUB/probe_state" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/subscription/probe.uc" status "sub_1" >/dev/null 2>&1
+[ -f "$TMP_SUB/probe_victim/keep.txt" ] || { echo "FAIL: probe.uc deleted victim dir via job_id traversal!" >&2; exit 1; }
+
+# 2. PID reuse in worker_pid & core.pid must NOT kill unrelated process on cancel
+PROBE_REUSE_JID="probe-reuse-0001"
+PROBE_REUSE_WDIR="/tmp/routex-probe-$PROBE_REUSE_JID"
+rm -rf "$PROBE_REUSE_WDIR"
+mkdir -p "$PROBE_REUSE_WDIR"
+printf '%s\n' "$PROBE_UNRELATED_PID" >"$PROBE_REUSE_WDIR/core.pid"
+cat >"$TMP_SUB/probe_state/$PROBE_REUSE_JID.json" <<EOF
+{"job_id":"$PROBE_REUSE_JID","sub_id":"sub_reuse","running":true,"worker_pid":$PROBE_UNRELATED_PID,"started_at":1,"order":[],"results":{}}
+EOF
+ROUTEX_LIB="$LIB_DIR" ROUTEX_SUBSCRIPTION_PROBE_DIR="$TMP_SUB/probe_state" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/subscription/probe.uc" cancel "$PROBE_REUSE_JID" >/dev/null 2>&1
+kill -0 "$PROBE_UNRELATED_PID" 2>/dev/null || { echo "FAIL: probe.uc cancel killed unrelated reused PID $PROBE_UNRELATED_PID!" >&2; exit 1; }
+[ ! -e "$PROBE_REUSE_WDIR" ] || { echo "FAIL: probe.uc cancel did not remove work_dir $PROBE_REUSE_WDIR" >&2; exit 1; }
+
+# 3. Malicious core_bin in snapshot.json must be rejected without shell execution
+PROBE_BADBIN_JID="probe-badbin-0001"
+PROBE_BADBIN_WDIR="/tmp/routex-probe-$PROBE_BADBIN_JID"
+rm -rf "$PROBE_BADBIN_WDIR"
+mkdir -p "$PROBE_BADBIN_WDIR"
+cat >"$PROBE_BADBIN_WDIR/snapshot.json" <<EOF
+{"job_id":"$PROBE_BADBIN_JID","sub_id":"sub_bad","core_bin":"sing-box; touch $PROBE_PWN","probe_url":"file:///etc/passwd","concurrency":1,"node_timeout_ms":1000,"job_timeout_s":5,"target_indices":[0],"outbounds":[]}
+EOF
+cat >"$TMP_SUB/probe_state/$PROBE_BADBIN_JID.json" <<EOF
+{"job_id":"$PROBE_BADBIN_JID","sub_id":"sub_bad","running":true,"started_at":1,"order":[],"results":{}}
+EOF
+ROUTEX_LIB="$LIB_DIR" ROUTEX_SUBSCRIPTION_PROBE_DIR="$TMP_SUB/probe_state" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/subscription/probe.uc" worker "$PROBE_BADBIN_JID" >/dev/null 2>&1
+[ ! -e "$PROBE_PWN" ] || { echo "FAIL: probe.uc executed malicious core_bin!" >&2; exit 1; }
+[ ! -e "$PROBE_BADBIN_WDIR" ] || { echo "FAIL: probe.uc left work_dir after rejecting invalid core_bin!" >&2; exit 1; }
+grep -q '"Invalid core binary"' "$TMP_SUB/probe_state/$PROBE_BADBIN_JID.json" || {
+	echo "FAIL: probe.uc did not record Invalid core binary error" >&2; exit 1;
+}
+
+kill "$PROBE_UNRELATED_PID" 2>/dev/null || true
+wait "$PROBE_UNRELATED_PID" 2>/dev/null || true
+echo "[PASS] subscription/probe.uc workdir traversal, PID reuse protection, and core_bin/URL safety verified"
+
+echo "[*] Checking components/action.uc rollback_failed_config & non-looping recovery under real ucode..."
+ucode -c "$LIB_DIR/components/action.uc"
+TMP_RB_ACT=$(mktemp -d /tmp/routex-action-rb.XXXXXX)
+trap 'rm -rf "$TMP_RB_ACT"' EXIT
+mkdir -p "$TMP_RB_ACT/state/rollback" "$TMP_RB_ACT/etc/config" "$TMP_RB_ACT/bin"
+
+cat >"$TMP_RB_ACT/etc/config/routex" <<'EOF'
+config section 'OverSecureVPN'
+	option connection_type 'subscription'
+	option download_via_section 'OverSecureVPN'
+EOF
+cp "$TMP_RB_ACT/etc/config/routex" "$TMP_RB_ACT/state/rollback/routex.config.backup"
+
+cat >"$TMP_RB_ACT/init_routex" <<EOF
+#!/bin/sh
+if [ "\$1" = "restart" ]; then
+	if grep -q "option download_via_section 'OverSecureVPN'" "$TMP_RB_ACT/etc/config/routex" 2>/dev/null; then
+		echo "ubus: service routex Not found" >&2
+		echo "udhcpc: no lease, failing" >&2
+		echo "Validation error: section 'OverSecureVPN' cannot download subscription via its own rule" >&2
+		exit 1
+	fi
+	exit 0
+fi
+exit 0
+EOF
+chmod 0755 "$TMP_RB_ACT/init_routex"
+
+cat >"$TMP_RB_ACT/test_action_rb.uc" <<EOF
+import * as fs from "fs";
+
+function extract_fn(src, name) {
+	let idx = index(src, "function " + name + "(");
+	if (idx < 0) die("Missing function: " + name);
+	let depth = 0, started = false, end = idx;
+	for (let i = idx; i < length(src); i++) {
+		let ch = substr(src, i, 1);
+		if (ch == "{") { depth++; started = true; }
+		else if (ch == "}") {
+			depth--;
+			if (started && depth == 0) { end = i + 1; break; }
+		}
+	}
+	return substr(src, idx, end - idx);
+}
+
+let src = fs.readfile("$LIB_DIR/components/action.uc");
+let harness =
+	"import * as fs from 'fs';\n" +
+	"let UPDATE_STATE_DIR = '$TMP_RB_ACT/state';\n" +
+	"let CONFIG_FILE = '$TMP_RB_ACT/etc/config/routex';\n" +
+	"let SERVICE_INIT = '$TMP_RB_ACT/init_routex';\n" +
+	"let routex_was_running = true;\n" +
+	"let reinstall_calls = 0;\n" +
+	"let logs = [];\n" +
+	"function as_string(v) { return v == null ? '' : '' + v; }\n" +
+	"function shell_quote(v) { return \"'\" + replace(as_string(v), /'/g, \"'\\\\''\") + \"'\"; }\n" +
+	"function command_from_args(args) { let o = []; for (let a in args) push(o, shell_quote(a)); return join(' ', o); }\n" +
+	"function command_status(cmd) { let s = int(system(cmd)); return s > 255 ? int(s / 256) : s; }\n" +
+	"function command_success(cmd) { return command_status('(' + cmd + ') >/dev/null 2>&1') == 0; }\n" +
+	"function command_success_from_args(args) { return command_success(command_from_args(args)); }\n" +
+	"function file_exists(p) { return fs.stat(p) != null; }\n" +
+	"function ensure_dir(p) { command_success_from_args(['mkdir', '-p', p]); }\n" +
+	"function write_file(p, v) { return fs.writefile(p, as_string(v)) != null; }\n" +
+	"function read_file(p) { let d = fs.readfile(p); return d == null ? '' : as_string(d); }\n" +
+	"function remove_file(p) { try { fs.unlink(p); } catch (e) {} }\n" +
+	"function updates_log(m, l) { push(logs, (l || 'info') + ': ' + m); }\n" +
+	"function is_apk() { return false; }\n" +
+	"function pkg_install_files_command(f) { return 'true'; }\n" +
+	"function run_logged_install(d, c) { reinstall_calls++; return true; }\n" +
+	"function installed_package_version(n) { return '3.2.6'; }\n" +
+	"function wait_routex_running_after_sing_box_change() { return true; }\n" +
+	"function clear_version_caches() {}\n" +
+	"function release_routex_state_lock() {}\n" +
+	extract_fn(src, "capture_command_from_args") + "\n" +
+	extract_fn(src, "write_routex_update_state") + "\n" +
+	extract_fn(src, "clear_routex_update_state") + "\n" +
+	extract_fn(src, "is_routex_service_noise_line") + "\n" +
+	extract_fn(src, "classify_routex_service_failure") + "\n" +
+	extract_fn(src, "save_routex_rollback_diagnostics") + "\n" +
+	extract_fn(src, "rollback_routex_self_update") + "\n" +
+	extract_fn(src, "rollback_failure_summary") + "\n" +
+	"let noise_only = classify_routex_service_failure(\"ubus: service routex Not found\\nCommand failed: Not found\\nudhcpc: no lease, failing\\n\", 'service_start');\n" +
+	"if (match(noise_only.root_cause, /^ubus|^udhcpc|Not found/i)) die('Noise classified as primary root cause: ' + noise_only.root_cause);\n" +
+	"let r1 = rollback_routex_self_update('3.2.6', ['$TMP_RB_ACT/state/rollback/routex_3.2.6.ipk'], '$TMP_RB_ACT/state/rollback/routex.config.backup', true, 'Update failed', false, '3.2.7');\n" +
+	"if (r1.ok) die('Expected rollback to fail on OverSecureVPN validation error');\n" +
+	"if (r1.phase != 'rollback_failed_config') die('Expected rollback_failed_config, got: ' + r1.phase);\n" +
+	"if (!r1.packages_restored || !r1.config_restored || r1.service_started || r1.health_check) die('Unexpected stage flags: ' + sprintf('%J', r1));\n" +
+	"if (reinstall_calls != 0) die('Should not reinstall already-installed 3.2.6 packages, got ' + reinstall_calls);\n" +
+	"if (index(r1.root_cause, 'OverSecureVPN') < 0) die('Expected OverSecureVPN in root_cause, got: ' + r1.root_cause);\n" +
+	"if (!file_exists('$TMP_RB_ACT/state/rollback-diagnostics.log')) die('Missing rollback-diagnostics.log');\n" +
+	"let st = json(read_file('$TMP_RB_ACT/state/state.json'));\n" +
+	"if (st.phase != 'rollback_failed_config' || !st.packages_restored || st.service_started) die('Invalid persisted state.json: ' + sprintf('%J', st));\n" +
+	"let summary = rollback_failure_summary('3.2.6', r1, 'fallback');\n" +
+	"if (index(summary, 'OverSecureVPN') < 0 || index(summary, '--recover-rollback') < 0 || index(summary, 'No factory reset') < 0) die('Incomplete summary: ' + summary);\n" +
+	"write_file(CONFIG_FILE, \"config section 'OverSecureVPN'\\n\\toption download_via_section ''\\n\");\n" +
+	"let r2 = rollback_routex_self_update('3.2.6', ['$TMP_RB_ACT/state/rollback/routex_3.2.6.ipk'], '$TMP_RB_ACT/state/rollback/routex.config.backup', true, 'Retry recovery', true, '3.2.7');\n" +
+	"if (!r2.ok || !r2.packages_restored || !r2.config_restored || !r2.service_started || !r2.health_check) die('Expected retry recovery to succeed: ' + sprintf('%J', r2));\n" +
+	"if (reinstall_calls != 0) die('Retry recovery reinstalled packages!');\n" +
+	"if (index(read_file(CONFIG_FILE), \"option download_via_section ''\") < 0) die('Retry recovery overwrote fixed user config!');\n" +
+	"clear_routex_update_state();\n" +
+	"if (file_exists('$TMP_RB_ACT/state/state.json') || file_exists('$TMP_RB_ACT/state/rollback-diagnostics.log')) die('clear_routex_update_state did not clean state');\n" +
+	"print('OK\\n');\n";
+
+fs.writefile("$TMP_RB_ACT/run_rb_test.uc", harness);
+EOF
+ucode "$TMP_RB_ACT/test_action_rb.uc"
+RB_RES=$(ucode "$TMP_RB_ACT/run_rb_test.uc")
+[ "$RB_RES" = "OK" ] || { echo "FAIL: action.uc rollback test returned: $RB_RES" >&2; exit 1; }
+rm -rf "$TMP_RB_ACT"
+echo "[PASS] components/action.uc rollback_failed_config, noise filtering, diagnostics, and non-looping recovery verified"

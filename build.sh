@@ -412,6 +412,29 @@ download_sdk_archive() {
   printf '%s\n' "$archive_path"
 }
 
+ACTIVE_SDK_TEMP_DIR=""
+ACTIVE_VERIFY_IPK_DIR=""
+ACTIVE_VERIFY_APK_FILE=""
+
+cleanup_build_temps() {
+  if [[ -n "${ACTIVE_SDK_TEMP_DIR:-}" && -e "$ACTIVE_SDK_TEMP_DIR" ]]; then
+    safe_rm_rf_under "$ACTIVE_SDK_TEMP_DIR" "$SDK_DIR" || true
+    ACTIVE_SDK_TEMP_DIR=""
+  fi
+  if [[ -n "${ACTIVE_VERIFY_IPK_DIR:-}" && -e "$ACTIVE_VERIFY_IPK_DIR" ]]; then
+    safe_rm_rf_under "$ACTIVE_VERIFY_IPK_DIR" "${TMPDIR:-/tmp}" || true
+    ACTIVE_VERIFY_IPK_DIR=""
+  fi
+  if [[ -n "${ACTIVE_VERIFY_APK_FILE:-}" && -f "$ACTIVE_VERIFY_APK_FILE" ]]; then
+    rm -f -- "$ACTIVE_VERIFY_APK_FILE" || true
+    ACTIVE_VERIFY_APK_FILE=""
+  fi
+}
+
+trap cleanup_build_temps EXIT
+trap 'cleanup_build_temps; exit 130' INT
+trap 'cleanup_build_temps; exit 143' TERM
+
 extract_sdk() {
   local kind="$1" archive_path="$2" sdk_url="$3" expected_sha256="${4:-}"
   case "$kind" in
@@ -447,14 +470,14 @@ extract_sdk() {
 
   safe_rm_rf_under "$destination" "$SDK_DIR"
   temp_dir="$(mktemp -d "$SDK_DIR/.${kind}.XXXXXX")"
-  trap 'safe_rm_rf_under "$temp_dir" "$SDK_DIR" || true' EXIT
+  ACTIVE_SDK_TEMP_DIR="$temp_dir"
   tar --zstd -xf "$archive_path" -C "$temp_dir"
   extracted_root="$(find "$temp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   mv "$extracted_root" "$destination"
   rm -f "$destination/.routex-sdk-url"
   printf '%s\n' "$expected_marker" > "$marker_file"
   rmdir "$temp_dir" 2>/dev/null || true
-  trap - EXIT
+  ACTIVE_SDK_TEMP_DIR=""
   printf '%s\n' "$destination"
 }
 
@@ -567,6 +590,7 @@ build_backend_root() {
   install -m 0755 "$ROOT_DIR/routex/files/usr/bin/routex-read" "$output_root/usr/bin/routex-read"
   cp -a "$ROOT_DIR/routex/files/usr/lib/routex/." "$output_root/usr/lib/routex/"
   install -m 0644 "$ROOT_DIR/routex/files/usr/share/routex/gaming-presets.json" "$output_root/usr/share/routex/gaming-presets.json"
+  install -m 0644 "$ROOT_DIR/routex/files/usr/share/routex/service-check-profiles.json" "$output_root/usr/share/routex/service-check-profiles.json"
 
   local pubkey_src=""
   pubkey_src="$(resolve_release_pubkey "$BUILD_DIR/derived-signing.pub")"
@@ -965,23 +989,33 @@ build_apk_package() {
 
 verify_ipk_metadata() {
   local package_file="$1" expected_package="$2" expected_version="$3"
-  local tmp_dir
+  local tmp_dir rc=0
   tmp_dir="$(mktemp -d)"
-  tar -xzf "$package_file" -C "$tmp_dir"
-  tar -xzf "$tmp_dir/control.tar.gz" -C "$tmp_dir"
-  grep -q "^Package: ${expected_package}$" "$tmp_dir/control"
-  grep -q "^Version: ${expected_version}$" "$tmp_dir/control"
-  safe_rm_rf_under "$tmp_dir" "${TMPDIR:-/tmp}"
+  ACTIVE_VERIFY_IPK_DIR="$tmp_dir"
+  if ! tar -xzf "$package_file" -C "$tmp_dir" \
+    || ! tar -xzf "$tmp_dir/control.tar.gz" -C "$tmp_dir" \
+    || ! grep -q "^Package: ${expected_package}$" "$tmp_dir/control" \
+    || ! grep -q "^Version: ${expected_version}$" "$tmp_dir/control"; then
+    rc=1
+  fi
+  safe_rm_rf_under "$tmp_dir" "${TMPDIR:-/tmp}" || true
+  ACTIVE_VERIFY_IPK_DIR=""
+  return "$rc"
 }
 
 verify_apk_metadata() {
   local apk_bin="$1" package_file="$2" expected_package="$3" expected_version="$4"
-  local dump_file
+  local dump_file rc=0
   dump_file="$(mktemp)"
-  "$apk_bin" adbdump "$package_file" > "$dump_file"
-  grep -q "^  name: ${expected_package}$" "$dump_file"
-  grep -q "^  version: ${expected_version}$" "$dump_file"
-  rm -f "$dump_file"
+  ACTIVE_VERIFY_APK_FILE="$dump_file"
+  if ! "$apk_bin" adbdump "$package_file" > "$dump_file" \
+    || ! grep -q "^  name: ${expected_package}$" "$dump_file" \
+    || ! grep -q "^  version: ${expected_version}$" "$dump_file"; then
+    rc=1
+  fi
+  rm -f -- "$dump_file" || true
+  ACTIVE_VERIFY_APK_FILE=""
+  return "$rc"
 }
 
 resolve_host_usign() {

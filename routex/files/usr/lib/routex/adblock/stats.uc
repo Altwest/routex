@@ -152,20 +152,15 @@ function stats_guard(cfg) {
 function acquire_lock() {
 	common.ensure_dirs();
 	for (let i = 0; i < 10; i++) {
-		if (fs.mkdir(LOCK_DIR))
+		if (common.acquire_dir_lock(LOCK_DIR))
 			return true;
-		let st = fs.stat(LOCK_DIR);
-		if (st && (time() - st.mtime) > 120) {
-			fs.rmdir(LOCK_DIR);
-			continue;
-		}
 		common.run_cmd("sleep 1");
 	}
 	return false;
 }
 
 function release_lock() {
-	fs.rmdir(LOCK_DIR);
+	common.release_dir_lock(LOCK_DIR, false);
 }
 
 function load_device_lookup() {

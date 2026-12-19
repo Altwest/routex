@@ -110,10 +110,11 @@ function download_source(id, log_fn) {
 		// Clean and normalize domains: pure-C sed+tr for HaGeZi (~6x faster than BusyBox awk)
 		let clean_rc = 0;
 		if (is_hagezi) {
-			let sed_cmd = "tr -d '\\r' < " + common.shell_quote(tmp_dl) +
-				" | sed -n 's/^local=\\/\\([A-Za-z0-9._-][A-Za-z0-9._-]*\\)\\/$/\\1/p;s/^address=\\/\\([A-Za-z0-9._-][A-Za-z0-9._-]*\\)\\/$/\\1/p'" +
-				" | tr 'A-Z' 'a-z' > " + common.shell_quote(tmp_clean);
-			clean_rc = common.run_cmd(sed_cmd);
+			clean_rc = common.run_checked_pipe([
+				"tr -d '\\r' < " + common.shell_quote(tmp_dl),
+				"sed -n 's/^local=\\/\\([A-Za-z0-9._-][A-Za-z0-9._-]*\\)\\/$/\\1/p;s/^address=\\/\\([A-Za-z0-9._-][A-Za-z0-9._-]*\\)\\/$/\\1/p'",
+				"tr 'A-Z' 'a-z' > " + common.shell_quote(tmp_clean)
+			]);
 		} else {
 			let awk_script = '{ sub(/\\r$/, ""); sub(/[ \\t]*#.*$/, ""); gsub(/^[ \\t]+|[ \\t]+$/, ""); if (/^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/) print tolower($0) }';
 			clean_rc = common.run_cmd("awk " + common.shell_quote(awk_script) + " " + common.shell_quote(tmp_dl) + " > " + common.shell_quote(tmp_clean));
@@ -258,12 +259,11 @@ function build_dnsmasq_conf(cfg, out_path, log_fn) {
 			push(pat_parts, "^(" + join("|", esc_blk) + ")$");
 		}
 
-		let filter_stage = length(pat_parts) > 0
-			? (" | { grep -v -E " + common.shell_quote(join("|", pat_parts)) + " || [ $? -eq 1 ]; }")
-			: "";
-		let fast_cmd = stream_cmd + filter_stage +
-			" | sed '/^$/d;s|^|local=/|;s|$|/|' >> " + common.shell_quote(out_path) + " 2>/dev/null";
-		let fast_rc = common.run_cmd(fast_cmd);
+		let fast_stages = [ stream_cmd ];
+		if (length(pat_parts) > 0)
+			push(fast_stages, "{ grep -v -E " + common.shell_quote(join("|", pat_parts)) + " || [ $? -eq 1 ]; }");
+		push(fast_stages, "sed '/^$/d;s|^|local=/|;s|$|/|' >> " + common.shell_quote(out_path) + " 2>/dev/null");
+		let fast_rc = common.run_checked_pipe(fast_stages);
 		if (fast_rc == 0) {
 			let blocked_cnt = int(common.trim_str(common.capture_cmd("wc -l < " + common.shell_quote(out_path)).out));
 			if (length(effective_allow) > 0) {
@@ -328,13 +328,13 @@ function build_dnsmasq_conf(cfg, out_path, log_fn) {
 	for (let attempt = 0; attempt < 2; attempt++) {
 		fs.unlink(out_path);
 		fs.unlink(count_tmp);
-		let cmd = stream_cmd + " | awk -v af=" + common.shell_quote(allow_tmp) +
+		let awk_stage = "awk -v af=" + common.shell_quote(allow_tmp) +
 			" -v bf=" + common.shell_quote(block_tmp) +
 			" -v dedup=" + dedup +
 			" -v cf=" + common.shell_quote(count_tmp) +
 			" " + common.shell_quote(awk_prog) +
 			" > " + common.shell_quote(out_path) + " 2>/dev/null";
-		last_rc = common.run_cmd(cmd);
+		last_rc = common.run_checked_pipe([ stream_cmd, awk_stage ]);
 		if (last_rc == 0) {
 			built_ok = true;
 			break;

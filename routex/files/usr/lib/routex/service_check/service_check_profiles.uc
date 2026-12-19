@@ -152,9 +152,17 @@ function save_profiles(data) {
 		return { ok: false, errors: check.errors };
 	fs.mkdir("/etc/routex");
 	let clean = { version: 1, profiles: data.profiles };
-	let tmp = USER_PATH + ".tmp";
-	fs.writefile(tmp, sprintf("%.2J\n", clean));
-	fs.rename(tmp, USER_PATH);
+	let tmp = USER_PATH + ".tmp." + int(clock()[1]);
+	let payload = sprintf("%.2J\n", clean);
+	let written = fs.writefile(tmp, payload);
+	if (written == null || written != length(payload)) {
+		fs.unlink(tmp);
+		return { ok: false, errors: [ "Failed to write profiles file" ] };
+	}
+	if (!fs.rename(tmp, USER_PATH)) {
+		fs.unlink(tmp);
+		return { ok: false, errors: [ "Failed to replace profiles file" ] };
+	}
 	return { ok: true, count: length(data.profiles) };
 }
 

@@ -4,28 +4,45 @@
 'require fs';
 'require ui';
 
-function callRead(payload) {
-	return fs.exec_direct('/usr/bin/routex-read', ['service_check_action', JSON.stringify(payload)]).then(function(out) {
-		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from backend' }; }
+var RPC_READ_TIMEOUT_MS = 15000;
+var RPC_WRITE_TIMEOUT_MS = 30000;
+var POLL_MAX_WAIT_MS = 180000;
+var POLL_MAX_ERRORS = 5;
+
+function execDirectWithTimeout(bin, args, timeoutMs, errLabel) {
+	var timer = null;
+	var rpcPromise = Promise.resolve().then(function() {
+		return fs.exec_direct(bin, args);
+	}).then(function(out) {
+		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from ' + errLabel }; }
+	}).catch(function(err) {
+		return { success: false, error: (err && err.message) ? err.message : ('RPC error from ' + errLabel) };
 	});
+	var timeoutPromise = new Promise(function(resolve) {
+		timer = setTimeout(function() {
+			resolve({ success: false, error: 'timeout', message: _('Operation timed out') });
+		}, timeoutMs);
+	});
+	return Promise.race([rpcPromise, timeoutPromise]).then(function(res) {
+		if (timer !== null) { clearTimeout(timer); timer = null; }
+		return res;
+	});
+}
+
+function callRead(payload) {
+	return execDirectWithTimeout('/usr/bin/routex-read', ['service_check_action', JSON.stringify(payload)], RPC_READ_TIMEOUT_MS, 'backend');
 }
 
 function callWrite(payload) {
-	return fs.exec_direct('/usr/bin/routex-config', ['service_check_action', JSON.stringify(payload)]).then(function(out) {
-		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from backend' }; }
-	});
+	return execDirectWithTimeout('/usr/bin/routex-config', ['service_check_action', JSON.stringify(payload)], RPC_WRITE_TIMEOUT_MS, 'backend');
 }
 
 function callDoctorRead(payload) {
-	return fs.exec_direct('/usr/bin/routex-read', ['doctor_action', JSON.stringify(payload)]).then(function(out) {
-		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from Doctor' }; }
-	});
+	return execDirectWithTimeout('/usr/bin/routex-read', ['doctor_action', JSON.stringify(payload)], RPC_READ_TIMEOUT_MS, 'Doctor');
 }
 
 function callDoctorWrite(payload) {
-	return fs.exec_direct('/usr/bin/routex-config', ['doctor_action', JSON.stringify(payload)]).then(function(out) {
-		try { return JSON.parse(out || '{}'); } catch (e) { return { success: false, error: 'Invalid JSON from Doctor' }; }
-	});
+	return execDirectWithTimeout('/usr/bin/routex-config', ['doctor_action', JSON.stringify(payload)], RPC_WRITE_TIMEOUT_MS, 'Doctor');
 }
 
 function statusLabel(st) {
@@ -517,6 +534,8 @@ var ServiceCheckApp = {
 
 	stopPollJob: function(kind) {
 		this._pollTimers = this._pollTimers || {};
+		this._pollStartedAt = this._pollStartedAt || {};
+		this._pollErrors = this._pollErrors || {};
 		var kinds = kind ? [kind] : ['check', 'dns'];
 		for (var i = 0; i < kinds.length; i++) {
 			var k = kinds[i];
@@ -524,6 +543,8 @@ var ServiceCheckApp = {
 				clearTimeout(this._pollTimers[k]);
 				this._pollTimers[k] = null;
 			}
+			this._pollStartedAt[k] = 0;
+			this._pollErrors[k] = 0;
 		}
 		if (this.root) {
 			var active = !!(this._pollTimers.check || this._pollTimers.dns);
@@ -561,6 +582,8 @@ var ServiceCheckApp = {
 		var self = this;
 		self.ensureLifecycleBound();
 		self._pollTimers = self._pollTimers || {};
+		self._pollStartedAt = self._pollStartedAt || {};
+		self._pollErrors = self._pollErrors || {};
 		var jobId = kind === 'dns' ? this.state.dnsJobId : this.state.checkJobId;
 		if (!jobId) {
 			self.stopPollJob(kind);
@@ -574,12 +597,27 @@ var ServiceCheckApp = {
 			self.stopPollJob(kind);
 			return;
 		}
+		if (!self._pollStartedAt[kind])
+			self._pollStartedAt[kind] = Date.now();
+		if (Date.now() - self._pollStartedAt[kind] >= POLL_MAX_WAIT_MS) {
+			self.stopPollJob(kind);
+			return;
+		}
 		if (self.root) self.root.setAttribute('data-rx-screen-polling', '1');
 		self._pollTimers[kind] = setTimeout(function() {
 			self._pollTimers[kind] = null;
 			if (!self.isScreenVisible()) { self.stopPollJob(kind); return; }
 			callRead({ action: 'job_status', job_id: jobId }).then(function(r) {
-				if (!r.success || !r.state) { self.stopPollJob(kind); return; }
+				if (!r || !r.success || !r.state) {
+					self._pollErrors[kind] = (self._pollErrors[kind] || 0) + 1;
+					if (self._pollErrors[kind] >= POLL_MAX_ERRORS || (r && r.error === 'Job not found')) {
+						self.stopPollJob(kind);
+						return;
+					}
+					self.pollJob(kind);
+					return;
+				}
+				self._pollErrors[kind] = 0;
 				if (kind === 'dns') self.state.dnsState = r.state;
 				else self.state.checkState = r.state;
 				self.redraw();
@@ -589,14 +627,21 @@ var ServiceCheckApp = {
 					self.stopPollJob(kind);
 					if (kind === 'check') {
 						callRead({ action: 'history_list' }).then(function(h) {
-							if (h.success) {
+							if (h && h.success) {
 								self.state.history = h.history || [];
 								self.state.historyDiff = h.diff || null;
 								self.redraw();
 							}
-						});
+						}).catch(function() {});
 					}
 				}
+			}).catch(function() {
+				self._pollErrors[kind] = (self._pollErrors[kind] || 0) + 1;
+				if (self._pollErrors[kind] >= POLL_MAX_ERRORS) {
+					self.stopPollJob(kind);
+					return;
+				}
+				self.pollJob(kind);
 			});
 		}, 1500);
 	},

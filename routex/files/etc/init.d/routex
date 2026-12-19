@@ -83,10 +83,13 @@ retry_start_on_wan_up() {
 }
 
 handle_wan_up() {
+    local status
     initd_ucode handle-wan-up "$$"
-    if [ -x /usr/bin/routex ]; then
+    status="$?"
+    if [ "$status" = "0" ] && [ -x /usr/bin/routex ]; then
         (sleep 3; /usr/bin/routex adblock_watchdog) >/dev/null 2>&1 &
     fi
+    return "$status"
 }
 
 service_triggers() {

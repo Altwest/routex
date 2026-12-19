@@ -74,7 +74,22 @@ function normalize_status(status) {
 
 function safe_id(value) {
 	value = as_string(value);
-	return value != "" && match(value, /^[A-Za-z0-9_.-]+$/) != null && index(value, "..") < 0;
+	return value != "" && length(value) <= 96 && match(value, /^[A-Za-z0-9_.-]+$/) != null && index(value, "..") < 0;
+}
+
+function valid_probe_url(value) {
+	value = trim(as_string(value));
+	if (value == "" || length(value) > 512)
+		return false;
+	if (match(value, /[\s\r\n]/) != null)
+		return false;
+	return match(value, /^https?:\/\/[A-Za-z0-9._:\[\]-]+(\/[^ \t\r\n]*)?$/) != null;
+}
+
+function valid_core_bin(value) {
+	value = trim(as_string(value));
+	return value == "/usr/bin/sing-box" || value == "/usr/bin/tachyon-core" ||
+		value == "sing-box" || value == "tachyon-core";
 }
 
 function ensure_dir(path, mode) {
@@ -125,10 +140,11 @@ function write_stdout_json(value) {
 
 function remove_tree(dir) {
 	dir = as_string(dir);
-	if (dir == "" || substr(dir, 0, length(PROBE_WORK_PREFIX)) != PROBE_WORK_PREFIX)
+	if (dir == "" || substr(dir, 0, length(PROBE_WORK_PREFIX)) != PROBE_WORK_PREFIX ||
+		index(dir, "..") >= 0 || index(dir, "//") >= 0)
 		return;
 	let info = fs.lstat(dir);
-	if (!info)
+	if (!info || info.type == "link")
 		return;
 	if (info.type == "directory") {
 		for (let entry in fs.lsdir(dir) || []) {
@@ -148,21 +164,96 @@ function remove_tree(dir) {
 }
 
 function current_pid() {
+	let raw = fs.readfile("/proc/self/stat");
+	if (raw) {
+		let m = match(raw, /^(\d+)/);
+		if (m) return int(m[1]);
+	}
 	return int(fs.readlink("/proc/self") || 0);
 }
 
-function pid_alive(pid) {
+function pid_state(pid) {
 	pid = int(pid || 0);
 	if (pid <= 1)
+		return null;
+	let raw = fs.readfile("/proc/" + pid + "/status");
+	if (!raw)
+		return null;
+	for (let line in split(raw, /\r?\n/)) {
+		let m = match(line, /^State:\s+([A-Za-z])/);
+		if (m) return m[1];
+	}
+	return null;
+}
+
+function pid_alive(pid) {
+	let st = pid_state(pid);
+	return st != null && st != "Z" && st != "X";
+}
+
+function pid_starttime(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1)
+		return "";
+	let raw = fs.readfile("/proc/" + pid + "/stat");
+	if (!raw)
+		return "";
+	let rp = rindex(raw, ")");
+	if (rp < 0)
+		return "";
+	let fields = split(substr(raw, rp + 2), " ");
+	return (length(fields) > 19 && match(fields[19], /^[0-9]+$/)) ? fields[19] : "";
+}
+
+function read_pid_cmdline(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1)
+		return null;
+	let raw = fs.readfile("/proc/" + pid + "/cmdline");
+	if (raw == null || length(raw) == 0)
+		return null;
+	let parts = split(raw, "\x00");
+	while (length(parts) > 0 && parts[length(parts) - 1] == "")
+		pop(parts);
+	return length(parts) > 0 ? parts : null;
+}
+
+function is_probe_process_pid(pid, job_id, expected_starttime) {
+	if (!pid_alive(pid))
 		return false;
-	return fs.stat("/proc/" + pid) != null;
+	let exp_st = trim(as_string(expected_starttime || ""));
+	if (exp_st != "" && match(exp_st, /^[0-9]+$/) != null) {
+		let actual_st = pid_starttime(pid);
+		if (actual_st == "" || actual_st != exp_st)
+			return false;
+	}
+	let argv = read_pid_cmdline(pid);
+	if (!argv)
+		return false;
+	let jid = as_string(job_id || "");
+	let wdir = jid != "" ? (PROBE_WORK_PREFIX + jid) : PROBE_WORK_PREFIX;
+	for (let arg in argv) {
+		if (index(arg, wdir) >= 0)
+			return true;
+		if (jid != "" && arg == jid)
+			return true;
+	}
+	return false;
 }
 
 function kill_pid(pid, sig) {
 	pid = int(pid || 0);
 	if (pid <= 1)
 		return;
-	system("kill -" + as_string(sig || "TERM") + " " + pid + " 2>/dev/null");
+	let safe_sig = as_string(sig) == "KILL" ? "KILL" : "TERM";
+	system("kill -" + safe_sig + " " + pid + " 2>/dev/null");
+}
+
+function kill_probe_pid_safe(pid, job_id, sig, expected_starttime) {
+	if (!is_probe_process_pid(pid, job_id, expected_starttime))
+		return false;
+	kill_pid(pid, sig);
+	return true;
 }
 
 function fnv1a_32_update(h, str) {
@@ -237,7 +328,7 @@ function detect_core_binary() {
 
 function get_probe_url() {
 	let value = trim(as_string(uci_core.get(CONFIG_NAME + ".settings.latency_test_url") || DEFAULT_LATENCY_TEST_URL));
-	return value != "" ? value : DEFAULT_LATENCY_TEST_URL;
+	return valid_probe_url(value) ? value : DEFAULT_LATENCY_TEST_URL;
 }
 
 function read_catalog_cached_outbounds(sub_id, sub_section) {
@@ -309,10 +400,14 @@ function cleanup_stale_jobs() {
 			continue;
 		}
 		let jid = as_string(st.job_id || substr(entry, 0, length(entry) - 5));
+		if (!safe_id(jid)) {
+			fs.unlink(path);
+			continue;
+		}
 		if (st.running === true) {
 			let wpid = int(st.worker_pid || 0);
 			let started = int(st.started_at || 0);
-			if (wpid > 1 && pid_alive(wpid)) {
+			if (wpid > 1 && is_probe_process_pid(wpid, jid, st.worker_starttime)) {
 				active = st;
 				continue;
 			}
@@ -559,6 +654,9 @@ function check_core_config(core_bin, cfg_path) {
 }
 
 function wait_port_ready(port, core_pid, timeout_ms) {
+	port = int(port || 0);
+	if (port < 1024 || port > 65535)
+		return false;
 	let deadline = now_ms() + timeout_ms;
 	while (now_ms() < deadline) {
 		if (!pid_alive(core_pid))
@@ -571,7 +669,10 @@ function wait_port_ready(port, core_pid, timeout_ms) {
 	return false;
 }
 
-function kill_all_job_procs(work_dir, active_slots) {
+function kill_all_job_procs(work_dir, active_slots, job_id) {
+	let jid = as_string(job_id || "");
+	if (jid == "" && substr(as_string(work_dir), 0, length(PROBE_WORK_PREFIX)) == PROBE_WORK_PREFIX)
+		jid = substr(as_string(work_dir), length(PROBE_WORK_PREFIX));
 	let pids = [];
 	if (type(active_slots) == "array") {
 		for (let slot in active_slots) {
@@ -590,14 +691,16 @@ function kill_all_job_procs(work_dir, active_slots) {
 		}
 	}
 
-	for (let p in pids)
-		kill_pid(p, "TERM");
-
-	sleep(150);
-
+	let verified = [];
 	for (let p in pids) {
-		if (pid_alive(p))
-			kill_pid(p, "KILL");
+		if (kill_probe_pid_safe(p, jid, "TERM", ""))
+			push(verified, p);
+	}
+
+	if (length(verified) > 0) {
+		sleep(150);
+		for (let p in verified)
+			kill_probe_pid_safe(p, jid, "KILL", "");
 	}
 }
 
@@ -718,7 +821,7 @@ function start_probe_job(req_arg) {
 
 	let job_id = "probe-" + now_seconds() + "-" + random_hex(4);
 	let work_dir = job_work_dir(job_id);
-	if (!ensure_dir(work_dir, 0700)) {
+	if (fs.lstat(work_dir) != null || !fs.mkdir(work_dir, 0700)) {
 		write_stdout_json({ success: false, error: "workdir_failed" });
 		return;
 	}
@@ -843,7 +946,19 @@ function run_probe_worker(job_id) {
 	}
 
 	state.worker_pid = current_pid();
+	state.worker_starttime = pid_starttime(state.worker_pid);
 	write_json_atomic(state_path, state, 0644);
+
+	if (!valid_core_bin(snap.core_bin)) {
+		state.running = false;
+		state.status = "error";
+		state.error = "Invalid core binary";
+		state.finished_at = now_seconds();
+		write_json_atomic(state_path, state, 0644);
+		remove_tree(work_dir);
+		return;
+	}
+	let probe_url = valid_probe_url(snap.probe_url) ? trim(as_string(snap.probe_url)) : DEFAULT_LATENCY_TEST_URL;
 
 	let active_slots = [];
 	let password = random_hex(12);
@@ -1053,7 +1168,8 @@ function run_probe_worker(job_id) {
 					"--socks5-hostname", proxy_arg,
 					"-o", "/dev/null",
 					"-w", "%{http_code}\t%{time_total}",
-					snap.probe_url
+					"--",
+					probe_url
 				]) + " >" + shell_quote(out_file) + " 2>" + shell_quote(err_file) + " & CPID=$!; echo $CPID >" + shell_quote(pid_file) + "; wait $CPID; echo $? >" + shell_quote(rc_file);
 
 				let sp = fs.popen("sh -c " + shell_quote("(" + inner + ") </dev/null >/dev/null 2>&1 & echo $!"), "r");
@@ -1257,12 +1373,17 @@ function cancel_probe_job(target) {
 		return;
 	}
 	let jid = as_string(st.job_id || "");
+	if (!safe_id(jid)) {
+		write_stdout_json({ success: false, error: "invalid_job_id" });
+		return;
+	}
 	let work_dir = job_work_dir(jid);
-	if (fs.stat(work_dir) != null) {
+	let winfo = fs.lstat(work_dir);
+	if (winfo && winfo.type == "directory") {
 		fs.writefile(work_dir + "/cancel", "1\n");
 		let cpid = int(trim(as_string(fs.readfile(work_dir + "/core.pid") || "0")));
 		if (cpid > 1)
-			kill_pid(cpid, "TERM");
+			kill_probe_pid_safe(cpid, jid, "TERM", "");
 	}
 
 	// Wait briefly for worker to clean up gracefully
@@ -1276,15 +1397,13 @@ function cancel_probe_job(target) {
 		sleep(100);
 	}
 
-	// Force-terminate if still running
+	// Force-terminate only verified probe worker / children (never kill reused PIDs)
 	let wpid = int(st.worker_pid || 0);
-	if (wpid > 1 && pid_alive(wpid)) {
-		kill_pid(wpid, "TERM");
+	if (wpid > 1 && kill_probe_pid_safe(wpid, jid, "TERM", st.worker_starttime)) {
 		sleep(150);
-		if (pid_alive(wpid))
-			kill_pid(wpid, "KILL");
+		kill_probe_pid_safe(wpid, jid, "KILL", st.worker_starttime);
 	}
-	kill_all_job_procs(work_dir, []);
+	kill_all_job_procs(work_dir, [], jid);
 	remove_tree(work_dir);
 
 	let cur = read_json(job_state_path(jid));
