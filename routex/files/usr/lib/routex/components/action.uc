@@ -1373,8 +1373,10 @@ function normalize_sing_box_version(value) {
 	return trim(helper_output("updates-normalize-sing-box-version", [ value ]));
 }
 
+let THIRD_PARTY_PINS_FILE = getenv("ROUTEX_THIRD_PARTY_PINS_FILE") || "/etc/routex/third-party-pins";
+
 function pinned_third_party_digest(asset_url) {
-	let pin_file = "/etc/routex/third-party-pins";
+	let pin_file = THIRD_PARTY_PINS_FILE;
 	if (!file_nonempty(pin_file))
 		return "";
 	let name = path_basename(asset_url);
@@ -1385,6 +1387,169 @@ function pinned_third_party_digest(asset_url) {
 			return lc(m[1]);
 	}
 	return "";
+}
+
+function save_third_party_pin(asset_url, sha256) {
+	let digest = lc(trim(as_string(sha256 || "")));
+	let name = path_basename(asset_url);
+	if (!match(digest, /^[0-9a-f]{64}$/) || name == "" || match(name, /[\r\n\t ]/))
+		return false;
+
+	let pin_file = THIRD_PARTY_PINS_FILE;
+	let parent = replace(pin_file, /\/[^\/]+$/, "");
+	if (parent != "" && parent != pin_file)
+		ensure_dir(parent);
+
+	let lines = [];
+	let updated = false;
+	if (file_nonempty(pin_file)) {
+		for (let raw_line in split(read_file(pin_file), "\n")) {
+			let line = trim(raw_line);
+			if (line == "")
+				continue;
+			let m = match(line, /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/);
+			if (m && (trim(m[2]) == name || trim(m[2]) == asset_url)) {
+				if (!updated) {
+					push(lines, digest + "  " + name);
+					updated = true;
+				}
+			} else {
+				push(lines, line);
+			}
+		}
+	}
+	if (!updated)
+		push(lines, digest + "  " + name);
+
+	let tmp_pin = pin_file + ".tmp." + owner_pid();
+	let content = join("\n", lines) + "\n";
+	if (!write_file(tmp_pin, content)) {
+		remove_file(tmp_pin);
+		return false;
+	}
+	command_success_from_args([ "chmod", "0644", tmp_pin ]);
+	if (!fs.rename(tmp_pin, pin_file)) {
+		if (!command_success_from_args([ "mv", "-f", tmp_pin, pin_file ])) {
+			remove_file(tmp_pin);
+			return false;
+		}
+	}
+	updates_log("Saved verified SHA256 pin for " + name + " in " + pin_file);
+	return true;
+}
+
+function text_sha256_via_tmp(text) {
+	let base_dir = (tmp_dir != "" && file_exists(tmp_dir)) ? tmp_dir : "/tmp";
+	let tmp_file = base_dir + "/routex-sha256-check." + owner_pid();
+	if (!write_file(tmp_file, as_string(text))) {
+		remove_file(tmp_file);
+		return "";
+	}
+	let actual = lc(trim(split(command_output_from_args([ "sha256sum", tmp_file ]), /\s+/)[0] || ""));
+	remove_file(tmp_file);
+	return match(actual, /^[0-9a-f]{64}$/) ? actual : "";
+}
+
+function validate_tachyon_core_asset_identity(asset_url, expected_tag, expected_arch, expected_ext) {
+	let url = as_string(asset_url || "");
+	let m = match(url, /^https:\/\/github\.com\/Dushnilin\/tachyon-core\/releases\/download\/(v?[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)$/);
+	if (!m)
+		return { ok: false, error: "Untrusted Tachyon Core asset URL: " + url };
+
+	let url_tag = m[1];
+	let asset_name = m[2];
+	if (expected_tag != "" && url_tag != expected_tag)
+		return { ok: false, error: "Tachyon Core release tag mismatch (" + url_tag + " != " + expected_tag + ")" };
+
+	let nm = match(asset_name, /^tachyon-core-([a-z0-9_]+)-(v?[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*)\.(apk|ipk|tar\.gz)$/);
+	if (!nm)
+		return { ok: false, error: "Unexpected Tachyon Core asset filename format: " + asset_name };
+
+	let name_arch = nm[1];
+	let name_tag = nm[2];
+	let name_ext = nm[3];
+	if (name_tag != url_tag)
+		return { ok: false, error: "Tachyon Core filename version mismatch (" + name_tag + " != " + url_tag + ")" };
+
+	if (expected_arch != "") {
+		let base_arch = replace(as_string(expected_arch), "-musl", "");
+		if (name_arch != base_arch)
+			return { ok: false, error: "Tachyon Core architecture mismatch (" + name_arch + " != " + base_arch + ")" };
+	}
+
+	if (expected_ext != "" && name_ext != expected_ext && name_ext != "tar.gz")
+		return { ok: false, error: "Tachyon Core package format mismatch (" + name_ext + " != " + expected_ext + ")" };
+
+	return {
+		ok: true,
+		tag: url_tag,
+		arch: name_arch,
+		ext: name_ext,
+		asset_name: asset_name,
+		error: ""
+	};
+}
+
+function resolve_tachyon_core_trusted_digest(release_json, asset_url, expected_tag, expected_arch, expected_ext) {
+	let id = validate_tachyon_core_asset_identity(asset_url, expected_tag, expected_arch, expected_ext);
+	if (!id.ok) {
+		updates_log(id.error, "error");
+		return { digest: "", source: "", error: id.error };
+	}
+
+	let pin = pinned_third_party_digest(asset_url);
+	if (pin != "") {
+		updates_log("Using verified local SHA256 pin for " + id.asset_name);
+		return { digest: pin, source: "pin", error: "" };
+	}
+
+	let api_digest = "";
+	if (as_string(release_json || "") != "") {
+		let raw_api = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ])));
+		if (match(raw_api, /^[0-9a-f]{64}$/))
+			api_digest = raw_api;
+	}
+
+	let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
+	let manifest_digest = "";
+	let manifest_text = http_get(manifest_url);
+	if (as_string(manifest_text) != "") {
+		if (as_string(release_json || "") != "") {
+			let manifest_api_digest = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ manifest_url ])));
+			if (match(manifest_api_digest, /^[0-9a-f]{64}$/)) {
+				let actual_manifest_sha = text_sha256_via_tmp(manifest_text);
+				if (actual_manifest_sha != manifest_api_digest) {
+					let err = "Tachyon Core SHA256SUMS manifest digest mismatch (expected " + manifest_api_digest + ", got " + (actual_manifest_sha || "empty") + ")";
+					updates_log(err, "error");
+					return { digest: "", source: "", error: err };
+				}
+			}
+		}
+		let raw_manifest = lc(trim(helper_output_input(manifest_text, "checksum-manifest-digest", [ id.asset_name ])));
+		if (match(raw_manifest, /^[0-9a-f]{64}$/))
+			manifest_digest = raw_manifest;
+	}
+
+	if (api_digest != "" && manifest_digest != "" && api_digest != manifest_digest) {
+		let err = "Conflicting SHA256 digests between GitHub Release API and SHA256SUMS for " + id.asset_name;
+		updates_log(err, "error");
+		return { digest: "", source: "", error: err };
+	}
+
+	if (manifest_digest != "") {
+		let src = api_digest != "" ? "github_api+sha256sums" : "sha256sums";
+		updates_log("Resolved official Tachyon Core SHA256 digest for " + id.asset_name + " from " + src);
+		return { digest: manifest_digest, source: src, error: "" };
+	}
+
+	if (api_digest != "") {
+		updates_log("Resolved official Tachyon Core SHA256 digest for " + id.asset_name + " from github_api");
+		return { digest: api_digest, source: "github_api", error: "" };
+	}
+
+	let err = "Missing trusted SHA256 digest for Tachyon Core " + id.asset_name + " (not found in local pins, GitHub Release API, or release SHA256SUMS)";
+	updates_log(err, "error");
+	return { digest: "", source: "", error: err };
 }
 
 function trusted_third_party_digest(asset_url, untrusted_digest) {
@@ -1399,6 +1564,154 @@ function trusted_third_party_digest(asset_url, untrusted_digest) {
 	return "";
 }
 
+function validate_official_component_asset_identity(component, asset_url, expected_version, expected_arch, expected_ext) {
+	let comp = as_string(component || "");
+	let url = as_string(asset_url || "");
+	let exp_ver = as_string(expected_version || "");
+	let exp_arch = as_string(expected_arch || "");
+	let exp_ext = as_string(expected_ext || "");
+	let repo_re = null;
+	if (comp == "zapret")
+		repo_re = /^https:\/\/github\.com\/remittor\/zapret-openwrt\/releases\/download\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
+	else if (comp == "zapret2")
+		repo_re = /^https:\/\/github\.com\/1andrevich\/zapret2-openwrt\/releases\/download\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
+	else if (comp == "byedpi")
+		repo_re = /^https:\/\/github\.com\/DPITrickster\/ByeDPI-OpenWrt\/releases\/download\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/;
+	else
+		return { ok: false, error: "Unsupported official component: " + comp };
+
+	let m = match(url, repo_re);
+	if (!m)
+		return { ok: false, error: "Untrusted " + comp + " asset URL: " + url };
+
+	let url_tag = m[1];
+	let asset_name = m[2];
+	let norm_tag = replace(url_tag, /^v/, "");
+	let norm_exp_ver = replace(exp_ver, /^v/, "");
+
+	if (comp == "zapret") {
+		let ext_ok = exp_ext == "" ? "zip" : exp_ext;
+		if (ext_ok != "zip" || !match(asset_name, /\.zip$/))
+			return { ok: false, error: "Unexpected zapret package format: " + asset_name };
+		let zm = match(asset_name, /^zapret_(v?[0-9][A-Za-z0-9.-]*)_([a-z0-9_-]+)\.zip$/);
+		if (!zm)
+			return { ok: false, error: "Unexpected zapret asset filename format: " + asset_name };
+		let name_ver = replace(zm[1], /^v/, "");
+		let name_arch = zm[2];
+		if (name_ver != norm_tag)
+			return { ok: false, error: "zapret filename version mismatch (" + zm[1] + " != " + url_tag + ")" };
+		if (norm_exp_ver != "" && name_ver != norm_exp_ver)
+			return { ok: false, error: "zapret release version mismatch (" + zm[1] + " != " + exp_ver + ")" };
+		if (exp_arch != "" && name_arch != exp_arch)
+			return { ok: false, error: "zapret architecture mismatch (" + name_arch + " != " + exp_arch + ")" };
+		return { ok: true, tag: url_tag, version: name_ver, arch: name_arch, ext: "zip", asset_name, error: "" };
+	}
+
+	if (comp == "zapret2") {
+		let z2m = match(asset_name, /^zapret2_([a-z0-9_-]+)\.(apk|ipk)$/);
+		if (!z2m)
+			return { ok: false, error: "Unexpected zapret2 asset filename format: " + asset_name };
+		let name_arch = z2m[1];
+		let name_ext = z2m[2];
+		if (exp_ext != "" && name_ext != exp_ext)
+			return { ok: false, error: "zapret2 package format mismatch (" + name_ext + " != " + exp_ext + ")" };
+		if (exp_arch != "" && name_arch != exp_arch)
+			return { ok: false, error: "zapret2 architecture mismatch (" + name_arch + " != " + exp_arch + ")" };
+		if (norm_exp_ver != "" && norm_tag != norm_exp_ver)
+			return { ok: false, error: "zapret2 release version mismatch (" + url_tag + " != " + exp_ver + ")" };
+		return { ok: true, tag: url_tag, version: norm_tag, arch: name_arch, ext: name_ext, asset_name, error: "" };
+	}
+
+	// byedpi
+	let bm = match(asset_name, /^byedpi_([0-9][A-Za-z0-9.-]*)_([a-z0-9_-]+)\.(apk|ipk)$/);
+	if (!bm)
+		return { ok: false, error: "Unexpected byedpi asset filename format: " + asset_name };
+	let name_ver = replace(bm[1], /^v/, "");
+	let name_arch = bm[2];
+	let name_ext = bm[3];
+	if (exp_ext != "" && name_ext != exp_ext)
+		return { ok: false, error: "byedpi package format mismatch (" + name_ext + " != " + exp_ext + ")" };
+	if (exp_arch != "" && name_arch != exp_arch)
+		return { ok: false, error: "byedpi architecture mismatch (" + name_arch + " != " + exp_arch + ")" };
+	let tag_base_ver = replace(norm_tag, /-.*$/, "");
+	if (name_ver != norm_tag && name_ver != tag_base_ver)
+		return { ok: false, error: "byedpi filename version mismatch (" + bm[1] + " != " + url_tag + ")" };
+	if (norm_exp_ver != "" && name_ver != norm_exp_ver)
+		return { ok: false, error: "byedpi release version mismatch (" + bm[1] + " != " + exp_ver + ")" };
+	return { ok: true, tag: url_tag, version: name_ver, arch: name_arch, ext: name_ext, asset_name, error: "" };
+}
+
+function resolve_official_component_trusted_digest(component, release_json, asset_url, expected_version, expected_arch, expected_ext) {
+	let id = validate_official_component_asset_identity(component, asset_url, expected_version, expected_arch, expected_ext);
+	if (!id.ok) {
+		updates_log(id.error, "error");
+		return { digest: "", source: "", error: id.error };
+	}
+
+	let pin = pinned_third_party_digest(asset_url);
+	if (pin != "") {
+		updates_log("Using verified local SHA256 pin for " + id.asset_name);
+		return { digest: pin, source: "pin", error: "" };
+	}
+
+	let api_digest = "";
+	if (as_string(release_json || "") != "") {
+		let raw_api = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ])));
+		if (match(raw_api, /^[0-9a-f]{64}$/))
+			api_digest = raw_api;
+	}
+
+	let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
+	let manifest_api_digest = "";
+	if (as_string(release_json || "") != "") {
+		let raw_m_api = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ manifest_url ])));
+		if (match(raw_m_api, /^[0-9a-f]{64}$/))
+			manifest_api_digest = raw_m_api;
+	}
+
+	let manifest_digest = "";
+	let manifest_api_verified = false;
+	if (manifest_api_digest != "") {
+		let manifest_text = http_get(manifest_url);
+		if (as_string(manifest_text) == "") {
+			let err = "Failed to download " + component + " SHA256SUMS manifest for " + id.asset_name;
+			updates_log(err, "error");
+			return { digest: "", source: "", error: err };
+		}
+		let actual_manifest_sha = text_sha256_via_tmp(manifest_text);
+		if (actual_manifest_sha != manifest_api_digest) {
+			let err = component + " SHA256SUMS manifest digest mismatch (expected " + manifest_api_digest + ", got " + (actual_manifest_sha || "empty") + ")";
+			updates_log(err, "error");
+			return { digest: "", source: "", error: err };
+		}
+		manifest_api_verified = true;
+		let raw_manifest = lc(trim(helper_output_input(manifest_text, "checksum-manifest-digest", [ id.asset_name ])));
+		if (match(raw_manifest, /^[0-9a-f]{64}$/))
+			manifest_digest = raw_manifest;
+	}
+
+	if (api_digest != "" && manifest_digest != "" && api_digest != manifest_digest) {
+		let err = "Conflicting SHA256 digests between GitHub Release API and SHA256SUMS for " + id.asset_name;
+		updates_log(err, "error");
+		return { digest: "", source: "", error: err };
+	}
+
+	if (api_digest != "") {
+		let src = manifest_digest != "" ? "github_api+sha256sums" : "github_api";
+		updates_log("Resolved official " + component + " SHA256 digest for " + id.asset_name + " from " + src);
+		return { digest: api_digest, source: src, error: "" };
+	}
+
+	if (manifest_digest != "" && manifest_api_verified) {
+		updates_log("Resolved official " + component + " SHA256 digest for " + id.asset_name + " from sha256sums");
+		return { digest: manifest_digest, source: "sha256sums", error: "" };
+	}
+
+	let err = "Missing trusted SHA256 digest for " + component + " " + id.asset_name + " (not found in local pins, GitHub Release API, or verified release SHA256SUMS)";
+	updates_log(err, "error");
+	return { digest: "", source: "", error: err };
+}
+
 function resolve_zapret_release(arch) {
 	let release_json = fetch_github_release_json("remittor", "zapret-openwrt");
 	if (release_json == "")
@@ -1410,14 +1723,16 @@ function resolve_zapret_release(arch) {
 	let version = extract_zapret_bundle_version(fields[1]);
 	if (version == "")
 		version = trim(helper_output("string-remove-suffix", [ fields[1], ".zip" ]));
-	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ])));
+	let digest_info = resolve_official_component_trusted_digest("zapret", release_json, fields[2], version, fields[0], "zip");
 	return {
 		arch: fields[0],
 		bundle_name: fields[1],
 		bundle_url: fields[2],
 		release_url: fields[3],
 		version,
-		asset_sha256
+		asset_sha256: digest_info.digest,
+		asset_digest_source: digest_info.source,
+		asset_digest_error: digest_info.error
 	};
 }
 
@@ -1434,14 +1749,16 @@ function resolve_zapret2_release(arch) {
 	let version = normalize_zapret_version(fields[4]);
 	if (version == "")
 		return null;
-	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(release_json, "release-asset-digest-by-url", [ fields[2] ])));
+	let digest_info = resolve_official_component_trusted_digest("zapret2", release_json, fields[2], fields[4], fields[0], asset_ext);
 	return {
 		arch: fields[0],
 		package_name: fields[1],
 		package_url: fields[2],
 		release_url: fields[3],
 		version,
-		asset_sha256
+		asset_sha256: digest_info.digest,
+		asset_digest_source: digest_info.source,
+		asset_digest_error: digest_info.error
 	};
 }
 
@@ -1451,6 +1768,8 @@ function download_and_extract_zip_package(release, component) {
 		return null;
 	if (!verify_downloaded_asset_sha256(bundle_file, release.asset_sha256, release.bundle_name))
 		return null;
+	if (match(as_string(release.bundle_url || ""), /^https:\/\/github\.com\//))
+		save_third_party_pin(release.bundle_url, release.asset_sha256);
 
 	let inner_package_path = is_apk() ?
 		select_inner_package_path(bundle_file, component, "", "apk") :
@@ -1493,14 +1812,17 @@ function resolve_byedpi_release(arch) {
 	let fields = split(resolved, "\t");
 	if (length(fields) < 4)
 		return null;
-	let asset_sha256 = trusted_third_party_digest(fields[2], trim(helper_output_input(releases_json, "release-asset-digest-by-url", [ fields[2] ])));
+	let version = extract_arch_package_version(fields[1], fields[0]);
+	let digest_info = resolve_official_component_trusted_digest("byedpi", releases_json, fields[2], version, fields[0], asset_ext);
 	return {
 		arch: fields[0],
 		package_name: fields[1],
 		package_url: fields[2],
 		release_url: fields[3],
-		version: extract_arch_package_version(fields[1], fields[0]),
-		asset_sha256
+		version,
+		asset_sha256: digest_info.digest,
+		asset_digest_source: digest_info.source,
+		asset_digest_error: digest_info.error
 	};
 }
 
@@ -1510,6 +1832,8 @@ function download_release_package(release) {
 		return null;
 	if (!verify_downloaded_asset_sha256(package_file, release.asset_sha256, release.package_name))
 		return null;
+	if (match(as_string(release.package_url || ""), /^https:\/\/github\.com\//))
+		save_third_party_pin(release.package_url, release.asset_sha256);
 	let version = as_string(release.version || "");
 	if (version == "")
 		version = extract_arch_package_version(release.package_name, release.arch);
@@ -1557,9 +1881,12 @@ function install_zapret_like(component, action, runtime_module, resolve_fn, down
 		check_success_compared(component, current_version, release.version, normalize_zapret_version(current_version), normalize_zapret_version(release.version), release.release_url || "");
 	}
 
+	if (as_string(release.asset_sha256 || "") == "")
+		action_fail(component, action, release.asset_digest_error || ("Missing trusted SHA256 digest for " + label + " package"), current_version, release.version, "", release.release_url || "");
+
 	let pkg = download_fn(release, component, action);
 	if (pkg == null)
-		action_fail(component, action, "Failed to download " + label + " package", current_version, release.version, "", release.release_url || "");
+		action_fail(component, action, "Failed to download or verify " + label + " package", current_version, release.version, "", release.release_url || "");
 
 	if (!run_logged_install("Installing " + label + " package " + pkg.name, pkg_install_files_command([ pkg.file ])))
 		action_fail(component, action, package_failure_message("Failed to install " + label + " package"), current_version, pkg.version, "", release.release_url || "");
@@ -1603,9 +1930,12 @@ function install_byedpi(action) {
 		check_success("byedpi", current_version, release.version, release.release_url || "");
 	}
 
+	if (as_string(release.asset_sha256 || "") == "")
+		action_fail("byedpi", action, release.asset_digest_error || "Missing trusted SHA256 digest for ByeDPI package", current_version, release.version);
+
 	let pkg = download_release_package(release);
 	if (pkg == null)
-		action_fail("byedpi", action, "Failed to download ByeDPI package");
+		action_fail("byedpi", action, "Failed to download or verify ByeDPI package", current_version, release.version);
 	if (!run_logged_install("Installing ByeDPI package " + pkg.name, pkg_install_files_command([ pkg.file ])))
 		action_fail("byedpi", action, package_failure_message("Failed to install ByeDPI package"), current_version, pkg.version);
 
@@ -1749,7 +2079,123 @@ function restore_sing_box_service_from_marker(marker) {
 	return true;
 }
 
+function validate_sing_box_extended_asset_identity(asset_url, expected_tag, expected_arch, expected_ext, compressed) {
+	let url = as_string(asset_url || "");
+	let m = match(url, /^https:\/\/github\.com\/shtorm-7\/sing-box-extended\/releases\/download\/(v?[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)$/);
+	if (!m)
+		return { ok: false, error: "Untrusted sing-box-extended asset URL: " + url };
+
+	let url_tag = m[1];
+	let asset_name = m[2];
+	let norm_tag = replace(url_tag, /^v/, "");
+	if (expected_tag != "" && url_tag != expected_tag && norm_tag != replace(as_string(expected_tag), /^v/, ""))
+		return { ok: false, error: "sing-box-extended release tag mismatch (" + url_tag + " != " + expected_tag + ")" };
+
+	if (compressed) {
+		let cm = match(asset_name, /^sing-box-([0-9][A-Za-z0-9.-]*)-linux-([a-z0-9_-]+)-compressed\.tar\.gz$/);
+		if (!cm)
+			return { ok: false, error: "Unexpected sing-box-extended compressed filename format: " + asset_name };
+		let name_ver = cm[1];
+		let name_arch = cm[2];
+		if (name_ver != norm_tag)
+			return { ok: false, error: "sing-box-extended compressed version mismatch (" + name_ver + " != " + norm_tag + ")" };
+		if (expected_arch != "" && name_arch != expected_arch)
+			return { ok: false, error: "sing-box-extended compressed architecture mismatch (" + name_arch + " != " + expected_arch + ")" };
+		return { ok: true, tag: url_tag, version: name_ver, arch: name_arch, ext: "tar.gz", asset_name, error: "" };
+	}
+
+	let pm = match(asset_name, /^sing-box-extended_([0-9][A-Za-z0-9.-]*)_openwrt_([a-z0-9_-]+)\.(apk|ipk)$/);
+	if (!pm)
+		return { ok: false, error: "Unexpected sing-box-extended package filename format: " + asset_name };
+	let name_ver = pm[1];
+	let name_arch = pm[2];
+	let name_ext = pm[3];
+	if (name_ver != norm_tag)
+		return { ok: false, error: "sing-box-extended package version mismatch (" + name_ver + " != " + norm_tag + ")" };
+	if (expected_arch != "" && name_arch != expected_arch)
+		return { ok: false, error: "sing-box-extended package architecture mismatch (" + name_arch + " != " + expected_arch + ")" };
+	if (expected_ext != "" && name_ext != expected_ext)
+		return { ok: false, error: "sing-box-extended package format mismatch (" + name_ext + " != " + expected_ext + ")" };
+	return { ok: true, tag: url_tag, version: name_ver, arch: name_arch, ext: name_ext, asset_name, error: "" };
+}
+
+function resolve_sing_box_extended_trusted_digest(release_json, asset_url, expected_tag, expected_arch, expected_ext, compressed) {
+	let id = validate_sing_box_extended_asset_identity(asset_url, expected_tag, expected_arch, expected_ext, compressed);
+	if (!id.ok) {
+		updates_log(id.error, "error");
+		return { digest: "", source: "", error: id.error };
+	}
+
+	let pin = pinned_third_party_digest(asset_url);
+	if (pin != "") {
+		updates_log("Using verified local SHA256 pin for " + id.asset_name);
+		return { digest: pin, source: "pin", error: "" };
+	}
+
+	let api_digest = "";
+	if (as_string(release_json || "") != "") {
+		let raw_api = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ])));
+		if (match(raw_api, /^[0-9a-f]{64}$/))
+			api_digest = raw_api;
+	}
+
+	let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
+	let manifest_api_digest = "";
+	if (as_string(release_json || "") != "") {
+		let raw_m_api = lc(trim(helper_output_input(release_json, "release-asset-digest-by-url", [ manifest_url ])));
+		if (match(raw_m_api, /^[0-9a-f]{64}$/))
+			manifest_api_digest = raw_m_api;
+	}
+
+	let manifest_digest = "";
+	let manifest_api_verified = false;
+	if (manifest_api_digest != "") {
+		let manifest_text = http_get(manifest_url);
+		if (as_string(manifest_text) == "") {
+			let err = "Failed to download sing-box-extended SHA256SUMS manifest for " + id.asset_name;
+			updates_log(err, "error");
+			return { digest: "", source: "", error: err };
+		}
+		let actual_manifest_sha = text_sha256_via_tmp(manifest_text);
+		if (actual_manifest_sha != manifest_api_digest) {
+			let err = "sing-box-extended SHA256SUMS manifest digest mismatch (expected " + manifest_api_digest + ", got " + (actual_manifest_sha || "empty") + ")";
+			updates_log(err, "error");
+			return { digest: "", source: "", error: err };
+		}
+		manifest_api_verified = true;
+		let raw_manifest = lc(trim(helper_output_input(manifest_text, "checksum-manifest-digest", [ id.asset_name ])));
+		if (match(raw_manifest, /^[0-9a-f]{64}$/))
+			manifest_digest = raw_manifest;
+	}
+
+	if (api_digest != "" && manifest_digest != "" && api_digest != manifest_digest) {
+		let err = "Conflicting SHA256 digests between GitHub Release API and SHA256SUMS for " + id.asset_name;
+		updates_log(err, "error");
+		return { digest: "", source: "", error: err };
+	}
+
+	if (api_digest != "") {
+		let src = manifest_digest != "" ? "github_api+sha256sums" : "github_api";
+		updates_log("Resolved official sing-box-extended SHA256 digest for " + id.asset_name + " from " + src);
+		return { digest: api_digest, source: src, error: "" };
+	}
+
+	if (manifest_digest != "" && manifest_api_verified) {
+		updates_log("Resolved official sing-box-extended SHA256 digest for " + id.asset_name + " from sha256sums");
+		return { digest: manifest_digest, source: "sha256sums", error: "" };
+	}
+
+	let err = "Missing trusted SHA256 digest for sing-box-extended " + id.asset_name + " (not found in local pins, GitHub Release API, or verified release SHA256SUMS)";
+	updates_log(err, "error");
+	return { digest: "", source: "", error: err };
+}
+
 function core_release_asset_digest(release_json, asset_url) {
+	if (match(as_string(asset_url || ""), /^https:\/\/github\.com\/shtorm-7\/sing-box-extended\/releases\/download\//)) {
+		let is_comp = match(as_string(asset_url), /-compressed\.tar\.gz$/) != null;
+		let info = resolve_sing_box_extended_trusted_digest(release_json, asset_url, "", "", "", is_comp);
+		return info.digest;
+	}
 	let untrusted = trim(helper_output_input(release_json, "release-asset-digest-by-url", [ asset_url ]));
 	if (untrusted == "" && match(asset_url, /^https:\/\/github\.com\/(Dushnilin\/tachyon-core|shtorm-7\/sing-box-extended)\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)) {
 		let manifest_url = replace(asset_url, /\/[^\/]+$/, "/SHA256SUMS");
@@ -1777,10 +2223,14 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		return null;
 
 	let asset_url = "";
+	let expected_arch = "";
+	let expected_ext = "";
 	if (compressed) {
 		let arch_suffix = resolve_sing_box_extended_arch_suffix();
 		if (arch_suffix == "")
 			return null;
+		expected_arch = arch_suffix;
+		expected_ext = "tar.gz";
 		asset_url = trim(helper_output_input(release_json, "sing-box-extended-asset-url", [ arch_suffix, "0", "1" ]));
 	}
 	else {
@@ -1788,6 +2238,8 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		if (distrib_arch == "")
 			return null;
 		let asset_ext = is_apk() ? "apk" : "ipk";
+		expected_arch = distrib_arch;
+		expected_ext = asset_ext;
 		asset_url = trim(helper_output_input(release_json, "sing-box-extended-package-asset-url", [ distrib_arch, asset_ext ]));
 	}
 
@@ -1799,7 +2251,7 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		"release-asset-size-by-url",
 		[ asset_url ]
 	)) || "0");
-	let asset_sha256 = core_release_asset_digest(release_json, asset_url);
+	let digest_info = resolve_sing_box_extended_trusted_digest(release_json, asset_url, tag, expected_arch, expected_ext, compressed);
 
 	return {
 		tag,
@@ -1807,7 +2259,9 @@ function set_sing_box_extended_release_from_json(release_json, compressed) {
 		asset_url,
 		asset_name: path_basename(asset_url),
 		asset_size,
-		asset_sha256
+		asset_sha256: digest_info.digest,
+		asset_digest_source: digest_info.source,
+		asset_digest_error: digest_info.error
 	};
 }
 
@@ -3069,10 +3523,14 @@ function install_sing_box_extended_package(action) {
 		action_fail("sing_box", action, "Not enough available RAM/tmpfs to safely download sing-box-extended package", current_version, latest_version);
 
 	let package_file = selected_core ? selected_core.archive : tmp_dir + "/" + release.asset_name;
+	if (!selected_core && as_string(release.asset_sha256 || release.sha256 || "") == "")
+		action_fail("sing_box", action, release.asset_digest_error || ("Missing trusted SHA256 digest for sing-box-extended package " + release.asset_name), current_version, latest_version);
 	if (!selected_core && !download_with_retry(release.asset_url, package_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download sing-box-extended package", current_version, latest_version);
 	if (!selected_core && !verify_downloaded_asset_sha256(package_file, release.asset_sha256 || release.sha256, release.asset_name))
 		action_fail("sing_box", action, "SHA256 verification failed for sing-box-extended package", current_version, latest_version);
+	if (!selected_core)
+		save_third_party_pin(release.asset_url, release.asset_sha256 || release.sha256);
 
 	// apk add / opkg install may skip unpacking an identical installed package.
 	// Finish pin changes without removing a valid, already-current payload.
@@ -3269,10 +3727,14 @@ function install_sing_box_extended(action, compressed) {
 	}
 
 	let archive_file = selected_core ? selected_core.archive : tmp_dir + "/" + release.asset_name;
+	if (!selected_core && as_string(release.asset_sha256 || release.sha256 || "") == "")
+		action_fail("sing_box", action, release.asset_digest_error || ("Missing trusted SHA256 digest for " + label + " " + release.asset_name), current_version, latest_version);
 	if (!selected_core && !download_with_retry(release.asset_url, archive_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download " + label, current_version, latest_version);
 	if (!selected_core && !verify_downloaded_asset_sha256(archive_file, release.asset_sha256 || release.sha256, release.asset_name))
 		action_fail("sing_box", action, "SHA256 verification failed for " + label, current_version, latest_version);
+	if (!selected_core)
+		save_third_party_pin(release.asset_url, release.asset_sha256 || release.sha256);
 
 	let binary_path = select_archive_member_path(archive_file, "sing-box");
 	if (binary_path == "") {
@@ -4348,7 +4810,7 @@ function resolve_tachyon_core_release() {
 				if (asset_url != "") {
 					let asset_name = path_basename(asset_url);
 					let asset_size = int(trim(helper_output_input(release_json, "release-asset-size-by-url", [ asset_url ])) || "0", 10) || 0;
-					let asset_sha256 = core_release_asset_digest(release_json, asset_url);
+					let digest_info = resolve_tachyon_core_trusted_digest(release_json, asset_url, tag, arch_suffix, pkg_ext);
 					let release_url = trim(helper_output_input(release_json, "json-file-field", [ "-", "html_url", "" ]));
 					if (release_url == "")
 						release_url = "https://github.com/Dushnilin/tachyon-core/releases/tag/" + tag;
@@ -4359,7 +4821,9 @@ function resolve_tachyon_core_release() {
 						asset_name,
 						asset_url,
 						asset_size,
-						asset_sha256
+						asset_sha256: digest_info.digest,
+						asset_digest_source: digest_info.source,
+						asset_digest_error: digest_info.error
 					};
 				}
 			}
@@ -4373,6 +4837,8 @@ function resolve_tachyon_core_release() {
 	let base_arch = replace(arch_suffix, "-musl", "");
 	let asset_name = "tachyon-core-" + base_arch + "-" + fallback_tag + "." + pkg_ext;
 	let asset_url = "https://github.com/Dushnilin/tachyon-core/releases/download/" + fallback_tag + "/" + asset_name;
+	let fallback_release_json = fetch_github_release_tag_json("Dushnilin", "tachyon-core", fallback_tag);
+	let fallback_digest = resolve_tachyon_core_trusted_digest(fallback_release_json, asset_url, fallback_tag, arch_suffix, pkg_ext);
 	return {
 		tag: fallback_tag,
 		version: replace(fallback_tag, /^v/, ""),
@@ -4380,7 +4846,9 @@ function resolve_tachyon_core_release() {
 		asset_name,
 		asset_url,
 		asset_size: 8388608,
-		asset_sha256: core_release_asset_digest(fetch_github_release_tag_json("Dushnilin", "tachyon-core", fallback_tag), asset_url)
+		asset_sha256: fallback_digest.digest,
+		asset_digest_source: fallback_digest.source,
+		asset_digest_error: fallback_digest.error
 	};
 }
 
@@ -4431,11 +4899,15 @@ function install_tachyon_core(action) {
 	if (!ensure_tmp_download_capacity(release.asset_size || 16777216, release.asset_name))
 		action_fail("sing_box", action, "Not enough available RAM/tmpfs to download Tachyon Core", current_version, latest_version);
 
+	if (as_string(release.asset_sha256 || "") == "")
+		action_fail("sing_box", action, release.asset_digest_error || ("Missing trusted SHA256 digest for Tachyon Core " + release.asset_name), current_version, latest_version);
+
 	let package_file = tmp_dir + "/" + release.asset_name;
 	if (!download_with_retry(release.asset_url, package_file, release.asset_name))
 		action_fail("sing_box", action, "Failed to download Tachyon Core package", current_version, latest_version);
 	if (!verify_downloaded_asset_sha256(package_file, release.asset_sha256, release.asset_name))
 		action_fail("sing_box", action, "SHA256 verification failed for Tachyon Core package", current_version, latest_version);
+	save_third_party_pin(release.asset_url, release.asset_sha256);
 
 	let is_tarball = match(release.asset_name, /\.tar\.gz$/) != null;
 	if (!is_tarball && !run_logged("Updating package lists before Tachyon Core installation", pkg_list_update_command()))

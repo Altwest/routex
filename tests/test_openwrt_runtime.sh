@@ -2458,3 +2458,458 @@ RB_RES=$(ucode "$TMP_RB_ACT/run_rb_test.uc")
 [ "$RB_RES" = "OK" ] || { echo "FAIL: action.uc rollback test returned: $RB_RES" >&2; exit 1; }
 rm -rf "$TMP_RB_ACT"
 echo "[PASS] components/action.uc rollback_failed_config, noise filtering, diagnostics, and non-looping recovery verified"
+
+echo "[*] Checking components/action.uc Tachyon Core trusted digest verification & pin saving under real ucode..."
+ucode -c "$LIB_DIR/components/action.uc"
+TMP_TC=$(mktemp -d /tmp/routex-tachyon-digest.XXXXXX)
+trap 'rm -rf "$TMP_TC"' EXIT
+mkdir -p "$TMP_TC/etc/routex" "$TMP_TC/tmp"
+
+printf 'official-tachyon-core-aarch64-v0.7.7-apk-payload\n' >"$TMP_TC/good.apk"
+printf 'tampered-tachyon-core-aarch64-v0.7.7-apk-payload\n' >"$TMP_TC/tampered.apk"
+GOOD_APK_SHA=$(sha256sum "$TMP_TC/good.apk" | awk '{print $1}')
+WRONG_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+printf '%s  tachyon-core-aarch64-v0.7.7.apk\n' "$GOOD_APK_SHA" >"$TMP_TC/SHA256SUMS.good"
+GOOD_MANIFEST_SHA=$(sha256sum "$TMP_TC/SHA256SUMS.good" | awk '{print $1}')
+printf '%s  tachyon-core-aarch64-v0.7.7.apk\n' "$WRONG_SHA" >"$TMP_TC/SHA256SUMS.conflict"
+CONFLICT_MANIFEST_SHA=$(sha256sum "$TMP_TC/SHA256SUMS.conflict" | awk '{print $1}')
+
+cat >"$TMP_TC/test_tc_digest.uc" <<EOF
+import * as fs from "fs";
+
+function extract_fn(src, name) {
+	let idx = index(src, "function " + name + "(");
+	if (idx < 0) die("Missing function: " + name);
+	let depth = 0, started = false, end = idx;
+	for (let i = idx; i < length(src); i++) {
+		let ch = substr(src, i, 1);
+		if (ch == "{") { depth++; started = true; }
+		else if (ch == "}") {
+			depth--;
+			if (started && depth == 0) { end = i + 1; break; }
+		}
+	}
+	return substr(src, idx, end - idx);
+}
+
+let src = fs.readfile("$LIB_DIR/components/action.uc");
+let harness =
+	"import * as fs from 'fs';\n" +
+	"let THIRD_PARTY_PINS_FILE = '$TMP_TC/etc/routex/third-party-pins';\n" +
+	"let tmp_dir = '$TMP_TC/tmp';\n" +
+	"let mock_manifest = '';\n" +
+	"let logs = [];\n" +
+	"function as_string(v) { return v == null ? '' : '' + v; }\n" +
+	"function owner_pid() { return '4242'; }\n" +
+	"function path_basename(p) { let parts = split(as_string(p), '/'); return length(parts) > 0 ? parts[length(parts) - 1] : ''; }\n" +
+	"function shell_quote(v) { return \"'\" + replace(as_string(v), /'/g, \"'\\\\''\") + \"'\"; }\n" +
+	"function command_from_args(args) { let o = []; for (let a in args) push(o, shell_quote(a)); return join(' ', o); }\n" +
+	"function command_status(cmd) { let s = int(system(cmd)); return s > 255 ? int(s / 256) : s; }\n" +
+	"function command_success(cmd) { return command_status('(' + cmd + ') >/dev/null 2>&1') == 0; }\n" +
+	"function command_success_from_args(args) { return command_success(command_from_args(args)); }\n" +
+	"function command_output(cmd) { let p = fs.popen(cmd, 'r'); if (!p) return ''; let d = p.read('all'); let st = p.close(); return (st == 0 && d != null) ? as_string(d) : ''; }\n" +
+	"function command_output_from_args(args) { return command_output(command_from_args(args)); }\n" +
+	"function file_exists(p) { return fs.stat(p) != null; }\n" +
+	"function file_nonempty(p) { let s = fs.stat(p); return s != null && s.size > 0; }\n" +
+	"function ensure_dir(p) { return command_success_from_args(['mkdir', '-p', p]); }\n" +
+	"function write_file(p, v) { return fs.writefile(p, as_string(v)) != null; }\n" +
+	"function read_file(p) { let d = fs.readfile(p); return d == null ? '' : as_string(d); }\n" +
+	"function remove_file(p) { try { fs.unlink(p); } catch (e) {} }\n" +
+	"function updates_log(m, l) { push(logs, (l || 'info') + ': ' + m); }\n" +
+	"function http_get(url) { return mock_manifest; }\n" +
+	"function helper_output_input(input, op, args) {\n" +
+	"  let f = tmp_dir + '/helper-in.tmp';\n" +
+	"  write_file(f, input);\n" +
+	"  let cmd = 'ucode -L ' + shell_quote('$LIB_DIR') + ' ' + shell_quote('$LIB_DIR/components/updater.uc') + ' ' + shell_quote(op);\n" +
+	"  for (let a in (args || [])) cmd += ' ' + shell_quote(a);\n" +
+	"  let out = command_output(cmd + ' < ' + shell_quote(f));\n" +
+	"  remove_file(f);\n" +
+	"  return out;\n" +
+	"}\n" +
+	extract_fn(src, "verify_downloaded_asset_sha256") + "\n" +
+	extract_fn(src, "pinned_third_party_digest") + "\n" +
+	extract_fn(src, "save_third_party_pin") + "\n" +
+	extract_fn(src, "text_sha256_via_tmp") + "\n" +
+	extract_fn(src, "validate_tachyon_core_asset_identity") + "\n" +
+	extract_fn(src, "resolve_tachyon_core_trusted_digest") + "\n" +
+	"let apk_url = 'https://github.com/Dushnilin/tachyon-core/releases/download/v0.7.7/tachyon-core-aarch64-v0.7.7.apk';\n" +
+	"let sums_url = 'https://github.com/Dushnilin/tachyon-core/releases/download/v0.7.7/SHA256SUMS';\n" +
+	"let good_sha = '$GOOD_APK_SHA';\n" +
+	"let rel_good = sprintf('%J', { tag_name: 'v0.7.7', assets: [\n" +
+	"  { name: 'tachyon-core-aarch64-v0.7.7.apk', browser_download_url: apk_url, digest: 'sha256:' + good_sha },\n" +
+	"  { name: 'SHA256SUMS', browser_download_url: sums_url, digest: 'sha256:$GOOD_MANIFEST_SHA' }\n" +
+	"] });\n" +
+	// 1. Missing digest (no pin, no API digest, empty manifest) -> clear error, no pin saved
+	"mock_manifest = '';\n" +
+	"let rel_nodigest = sprintf('%J', { tag_name: 'v0.7.7', assets: [{ name: 'tachyon-core-aarch64-v0.7.7.apk', browser_download_url: apk_url }] });\n" +
+	"let r_miss = resolve_tachyon_core_trusted_digest(rel_nodigest, apk_url, 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_miss.digest != '' || index(r_miss.error, 'Missing trusted SHA256 digest') < 0) die('Missing digest should fail clearly: ' + sprintf('%J', r_miss));\n" +
+	"if (file_exists(THIRD_PARTY_PINS_FILE)) die('Pin file must not be created on missing digest');\n" +
+	// 2. Architecture / version / untrusted URL mismatch -> rejected
+	"let r_arch = resolve_tachyon_core_trusted_digest(rel_good, apk_url, 'v0.7.7', 'x86_64-musl', 'apk');\n" +
+	"if (r_arch.digest != '' || index(r_arch.error, 'architecture mismatch') < 0) die('Arch mismatch should fail: ' + sprintf('%J', r_arch));\n" +
+	"let r_tag = resolve_tachyon_core_trusted_digest(rel_good, apk_url, 'v0.7.8', 'aarch64-musl', 'apk');\n" +
+	"if (r_tag.digest != '' || index(r_tag.error, 'tag mismatch') < 0) die('Tag mismatch should fail: ' + sprintf('%J', r_tag));\n" +
+	"let r_evil = resolve_tachyon_core_trusted_digest(rel_good, 'https://evil.example/tachyon-core-aarch64-v0.7.7.apk', 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_evil.digest != '' || index(r_evil.error, 'Untrusted') < 0) die('Untrusted URL should fail: ' + sprintf('%J', r_evil));\n" +
+	// 3. Conflicting digest between GitHub API and SHA256SUMS -> rejected
+	"mock_manifest = read_file('$TMP_TC/SHA256SUMS.conflict');\n" +
+	"let rel_conflict = sprintf('%J', { tag_name: 'v0.7.7', assets: [\n" +
+	"  { name: 'tachyon-core-aarch64-v0.7.7.apk', browser_download_url: apk_url, digest: 'sha256:' + good_sha },\n" +
+	"  { name: 'SHA256SUMS', browser_download_url: sums_url, digest: 'sha256:$CONFLICT_MANIFEST_SHA' }\n" +
+	"] });\n" +
+	"let r_conf = resolve_tachyon_core_trusted_digest(rel_conflict, apk_url, 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_conf.digest != '' || index(r_conf.error, 'Conflicting SHA256 digests') < 0) die('Conflicting digest should fail: ' + sprintf('%J', r_conf));\n" +
+	// 4. Tampered SHA256SUMS (manifest digest mismatch vs API) -> rejected
+	"mock_manifest = read_file('$TMP_TC/SHA256SUMS.conflict');\n" +
+	"let r_tm = resolve_tachyon_core_trusted_digest(rel_good, apk_url, 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_tm.digest != '' || index(r_tm.error, 'SHA256SUMS manifest digest mismatch') < 0) die('Tampered SHA256SUMS should fail: ' + sprintf('%J', r_tm));\n" +
+	// 5. Tampered APK payload -> verify_downloaded_asset_sha256 rejects & deletes file, no pin saved
+	"mock_manifest = read_file('$TMP_TC/SHA256SUMS.good');\n" +
+	"let r_ok = resolve_tachyon_core_trusted_digest(rel_good, apk_url, 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_ok.digest != good_sha || r_ok.source != 'github_api+sha256sums') die('Expected verified digest from github_api+sha256sums: ' + sprintf('%J', r_ok));\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_TC/tampered.apk', '$TMP_TC/tmp/pkg_tampered.apk']);\n" +
+	"if (verify_downloaded_asset_sha256('$TMP_TC/tmp/pkg_tampered.apk', r_ok.digest, 'tachyon-core-aarch64-v0.7.7.apk')) die('Tampered APK must be rejected');\n" +
+	"if (file_exists('$TMP_TC/tmp/pkg_tampered.apk')) die('Tampered APK must be removed');\n" +
+	"if (file_exists(THIRD_PARTY_PINS_FILE)) die('Pin must not be saved when APK verification fails');\n" +
+	// 6. Successful verification of official APK without pre-existing third-party-pins -> saves pin and reuses it
+	"command_success_from_args(['cp', '-f', '$TMP_TC/good.apk', '$TMP_TC/tmp/pkg_good.apk']);\n" +
+	"if (!verify_downloaded_asset_sha256('$TMP_TC/tmp/pkg_good.apk', r_ok.digest, 'tachyon-core-aarch64-v0.7.7.apk')) die('Valid APK must pass SHA256 check');\n" +
+	"if (!save_third_party_pin(apk_url, r_ok.digest)) die('Failed to save verified pin');\n" +
+	"if (pinned_third_party_digest(apk_url) != good_sha) die('Saved pin was not read back');\n" +
+	"let r_pin = resolve_tachyon_core_trusted_digest(rel_nodigest, apk_url, 'v0.7.7', 'aarch64-musl', 'apk');\n" +
+	"if (r_pin.digest != good_sha || r_pin.source != 'pin') die('Expected saved pin to be reused: ' + sprintf('%J', r_pin));\n" +
+	"print('OK\\n');\n";
+
+fs.writefile("$TMP_TC/run_tc_test.uc", harness);
+EOF
+ucode "$TMP_TC/test_tc_digest.uc"
+TC_RES=$(ucode "$TMP_TC/run_tc_test.uc")
+[ "$TC_RES" = "OK" ] || { echo "FAIL: Tachyon Core digest test returned: $TC_RES" >&2; exit 1; }
+rm -rf "$TMP_TC"
+echo "[PASS] components/action.uc Tachyon Core trusted digest verification, identity checks, tamper rejection, and pin saving verified"
+
+echo "[*] Checking components/action.uc Zapret, Zapret2, and ByeDPI trusted digest verification & pin saving under real ucode..."
+ucode -c "$LIB_DIR/components/action.uc"
+TMP_3P=$(mktemp -d /tmp/routex-3p-digest.XXXXXX)
+trap 'rm -rf "$TMP_3P"' EXIT
+mkdir -p "$TMP_3P/etc/routex" "$TMP_3P/tmp"
+
+printf 'official-zapret-zip-payload\n' >"$TMP_3P/zapret.zip"
+printf 'official-zapret2-apk-payload\n' >"$TMP_3P/zapret2.apk"
+printf 'official-byedpi-apk-payload\n' >"$TMP_3P/byedpi.apk"
+printf 'tampered-payload\n' >"$TMP_3P/tampered.bin"
+
+Z_SHA=$(sha256sum "$TMP_3P/zapret.zip" | awk '{print $1}')
+Z2_SHA=$(sha256sum "$TMP_3P/zapret2.apk" | awk '{print $1}')
+B_SHA=$(sha256sum "$TMP_3P/byedpi.apk" | awk '{print $1}')
+OTHER_PIN_SHA="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+WRONG_3P_SHA="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+printf '%s  zapret2_aarch64_cortex-a53.apk\n' "$Z2_SHA" >"$TMP_3P/SHA256SUMS.z2.good"
+Z2_SUMS_GOOD_SHA=$(sha256sum "$TMP_3P/SHA256SUMS.z2.good" | awk '{print $1}')
+printf '%s  zapret2_aarch64_cortex-a53.apk\n' "$WRONG_3P_SHA" >"$TMP_3P/SHA256SUMS.z2.conflict"
+Z2_SUMS_CONFLICT_SHA=$(sha256sum "$TMP_3P/SHA256SUMS.z2.conflict" | awk '{print $1}')
+
+# Pre-seed an existing pin for another component (Tachyon Core) to verify preservation
+printf '%s  tachyon-core-aarch64-v0.7.7.apk\n' "$OTHER_PIN_SHA" >"$TMP_3P/etc/routex/third-party-pins"
+
+cat >"$TMP_3P/test_3p_digest.uc" <<EOF
+import * as fs from "fs";
+
+function extract_fn(src, name) {
+	let idx = index(src, "function " + name + "(");
+	if (idx < 0) die("Missing function: " + name);
+	let depth = 0, started = false, end = idx;
+	for (let i = idx; i < length(src); i++) {
+		let ch = substr(src, i, 1);
+		if (ch == "{") { depth++; started = true; }
+		else if (ch == "}") {
+			depth--;
+			if (started && depth == 0) { end = i + 1; break; }
+		}
+	}
+	return substr(src, idx, end - idx);
+}
+
+let src = fs.readfile("$LIB_DIR/components/action.uc");
+let harness =
+	"import * as fs from 'fs';\n" +
+	"let THIRD_PARTY_PINS_FILE = '$TMP_3P/etc/routex/third-party-pins';\n" +
+	"let tmp_dir = '$TMP_3P/tmp';\n" +
+	"let mock_manifest = '';\n" +
+	"let mock_download_src = '';\n" +
+	"let logs = [];\n" +
+	"function as_string(v) { return v == null ? '' : '' + v; }\n" +
+	"function owner_pid() { return '4343'; }\n" +
+	"function is_apk() { return true; }\n" +
+	"function path_basename(p) { let parts = split(as_string(p), '/'); return length(parts) > 0 ? parts[length(parts) - 1] : ''; }\n" +
+	"function shell_quote(v) { return \"'\" + replace(as_string(v), /'/g, \"'\\\\''\") + \"'\"; }\n" +
+	"function command_from_args(args) { let o = []; for (let a in args) push(o, shell_quote(a)); return join(' ', o); }\n" +
+	"function command_status(cmd) { let s = int(system(cmd)); return s > 255 ? int(s / 256) : s; }\n" +
+	"function command_success(cmd) { return command_status('(' + cmd + ') >/dev/null 2>&1') == 0; }\n" +
+	"function command_success_from_args(args) { return command_success(command_from_args(args)); }\n" +
+	"function command_output(cmd) { let p = fs.popen(cmd, 'r'); if (!p) return ''; let d = p.read('all'); let st = p.close(); return (st == 0 && d != null) ? as_string(d) : ''; }\n" +
+	"function command_output_from_args(args) { return command_output(command_from_args(args)); }\n" +
+	"function file_exists(p) { return fs.stat(p) != null; }\n" +
+	"function file_nonempty(p) { let s = fs.stat(p); return s != null && s.size > 0; }\n" +
+	"function ensure_dir(p) { return command_success_from_args(['mkdir', '-p', p]); }\n" +
+	"function write_file(p, v) { return fs.writefile(p, as_string(v)) != null; }\n" +
+	"function read_file(p) { let d = fs.readfile(p); return d == null ? '' : as_string(d); }\n" +
+	"function remove_file(p) { try { fs.unlink(p); } catch (e) {} }\n" +
+	"function updates_log(m, l) { push(logs, (l || 'info') + ': ' + m); }\n" +
+	"function http_get(url) { return mock_manifest; }\n" +
+	"function download_with_retry(url, out, label) { return command_success_from_args(['cp', '-f', mock_download_src, out]); }\n" +
+	"function extract_arch_package_version(n, a) { return ''; }\n" +
+	"function helper_output_input(input, op, args) {\n" +
+	"  let f = tmp_dir + '/helper-in.tmp';\n" +
+	"  write_file(f, input);\n" +
+	"  let cmd = 'ucode -L ' + shell_quote('$LIB_DIR') + ' ' + shell_quote('$LIB_DIR/components/updater.uc') + ' ' + shell_quote(op);\n" +
+	"  for (let a in (args || [])) cmd += ' ' + shell_quote(a);\n" +
+	"  let out = command_output(cmd + ' < ' + shell_quote(f));\n" +
+	"  remove_file(f);\n" +
+	"  return out;\n" +
+	"}\n" +
+	extract_fn(src, "verify_downloaded_asset_sha256") + "\n" +
+	extract_fn(src, "pinned_third_party_digest") + "\n" +
+	extract_fn(src, "save_third_party_pin") + "\n" +
+	extract_fn(src, "text_sha256_via_tmp") + "\n" +
+	extract_fn(src, "validate_official_component_asset_identity") + "\n" +
+	extract_fn(src, "resolve_official_component_trusted_digest") + "\n" +
+	extract_fn(src, "download_release_package") + "\n" +
+	"let z_url = 'https://github.com/remittor/zapret-openwrt/releases/download/v72.20260307/zapret_v72.20260307_aarch64_cortex-a53.zip';\n" +
+	"let z2_url = 'https://github.com/1andrevich/zapret2-openwrt/releases/download/v1.0.9/zapret2_aarch64_cortex-a53.apk';\n" +
+	"let z2_sums_url = 'https://github.com/1andrevich/zapret2-openwrt/releases/download/v1.0.9/SHA256SUMS';\n" +
+	"let b_url = 'https://github.com/DPITrickster/ByeDPI-OpenWrt/releases/download/v0.17.3-generic/byedpi_0.17.3_aarch64_cortex-a53.apk';\n" +
+	"let z_rel = sprintf('%J', { tag_name: 'v72.20260307', assets: [{ name: 'zapret_v72.20260307_aarch64_cortex-a53.zip', browser_download_url: z_url, digest: 'sha256:$Z_SHA' }] });\n" +
+	"let z2_rel = sprintf('%J', { tag_name: 'v1.0.9', assets: [\n" +
+	"  { name: 'zapret2_aarch64_cortex-a53.apk', browser_download_url: z2_url, digest: 'sha256:$Z2_SHA' },\n" +
+	"  { name: 'SHA256SUMS', browser_download_url: z2_sums_url, digest: 'sha256:$Z2_SUMS_GOOD_SHA' }\n" +
+	"] });\n" +
+	"let b_rel = sprintf('%J', [{ tag_name: 'v0.17.3-generic', assets: [{ name: 'byedpi_0.17.3_aarch64_cortex-a53.apk', browser_download_url: b_url, digest: 'sha256:$B_SHA' }] }]);\n" +
+	// 1. Missing digest (including unsigned standalone SHA256SUMS without API digest) -> rejected
+	"mock_manifest = read_file('$TMP_3P/SHA256SUMS.z2.good');\n" +
+	"let z2_nodigest = sprintf('%J', { tag_name: 'v1.0.9', assets: [{ name: 'zapret2_aarch64_cortex-a53.apk', browser_download_url: z2_url }] });\n" +
+	"let rm_miss = resolve_official_component_trusted_digest('zapret2', z2_nodigest, z2_url, 'v1.0.9', 'aarch64_cortex-a53', 'apk');\n" +
+	"if (rm_miss.digest != '' || index(rm_miss.error, 'Missing trusted SHA256 digest') < 0) die('Missing digest should fail: ' + sprintf('%J', rm_miss));\n" +
+	// 2. Wrong URL / org / repo, wrong architecture, wrong version -> rejected for all 3 components
+	"if (resolve_official_component_trusted_digest('zapret', z_rel, 'https://github.com/evil/zapret-openwrt/releases/download/v72.20260307/zapret_v72.20260307_aarch64_cortex-a53.zip', 'v72.20260307', 'aarch64_cortex-a53', 'zip').digest != '') die('Untrusted zapret repo must fail');\n" +
+	"if (resolve_official_component_trusted_digest('zapret', z_rel, z_url, 'v72.20260307', 'x86_64', 'zip').digest != '') die('Wrong zapret arch must fail');\n" +
+	"if (resolve_official_component_trusted_digest('zapret', z_rel, z_url, 'v72.99999999', 'aarch64_cortex-a53', 'zip').digest != '') die('Wrong zapret version must fail');\n" +
+	"if (resolve_official_component_trusted_digest('zapret2', z2_rel, z2_url, 'v1.0.9', 'x86_64', 'apk').digest != '') die('Wrong zapret2 arch must fail');\n" +
+	"if (resolve_official_component_trusted_digest('zapret2', z2_rel, z2_url, 'v9.9.9', 'aarch64_cortex-a53', 'apk').digest != '') die('Wrong zapret2 version must fail');\n" +
+	"if (resolve_official_component_trusted_digest('byedpi', b_rel, b_url, '0.17.3', 'x86_64', 'apk').digest != '') die('Wrong byedpi arch must fail');\n" +
+	"if (resolve_official_component_trusted_digest('byedpi', b_rel, b_url, '0.99.0', 'aarch64_cortex-a53', 'apk').digest != '') die('Wrong byedpi version must fail');\n" +
+	// 3. Conflicting API digest vs SHA256SUMS -> rejected
+	"mock_manifest = read_file('$TMP_3P/SHA256SUMS.z2.conflict');\n" +
+	"let z2_conflict = sprintf('%J', { tag_name: 'v1.0.9', assets: [\n" +
+	"  { name: 'zapret2_aarch64_cortex-a53.apk', browser_download_url: z2_url, digest: 'sha256:$Z2_SHA' },\n" +
+	"  { name: 'SHA256SUMS', browser_download_url: z2_sums_url, digest: 'sha256:$Z2_SUMS_CONFLICT_SHA' }\n" +
+	"] });\n" +
+	"let rc_conf = resolve_official_component_trusted_digest('zapret2', z2_conflict, z2_url, 'v1.0.9', 'aarch64_cortex-a53', 'apk');\n" +
+	"if (rc_conf.digest != '' || index(rc_conf.error, 'Conflicting SHA256 digests') < 0) die('Conflict must fail: ' + sprintf('%J', rc_conf));\n" +
+	// 4. Tampered SHA256SUMS (manifest sha != API digest) -> rejected
+	"mock_manifest = read_file('$TMP_3P/SHA256SUMS.z2.conflict');\n" +
+	"let rc_tm = resolve_official_component_trusted_digest('zapret2', z2_rel, z2_url, 'v1.0.9', 'aarch64_cortex-a53', 'apk');\n" +
+	"if (rc_tm.digest != '' || index(rc_tm.error, 'SHA256SUMS manifest digest mismatch') < 0) die('Tampered SHA256SUMS must fail: ' + sprintf('%J', rc_tm));\n" +
+	// 5. Tampered APK/ZIP -> download_release_package rejects, deletes file, does NOT save pin, returns null (no install)
+	"mock_manifest = read_file('$TMP_3P/SHA256SUMS.z2.good');\n" +
+	"let z2_ok = resolve_official_component_trusted_digest('zapret2', z2_rel, z2_url, 'v1.0.9', 'aarch64_cortex-a53', 'apk');\n" +
+	"if (z2_ok.digest != '$Z2_SHA' || z2_ok.source != 'github_api+sha256sums') die('Expected zapret2 github_api+sha256sums: ' + sprintf('%J', z2_ok));\n" +
+	"mock_download_src = '$TMP_3P/tampered.bin';\n" +
+	"let dl_bad = download_release_package({ arch: 'aarch64_cortex-a53', package_name: 'zapret2_aarch64_cortex-a53.apk', package_url: z2_url, version: '1.0.9', asset_sha256: z2_ok.digest });\n" +
+	"if (dl_bad != null || file_exists(tmp_dir + '/zapret2_aarch64_cortex-a53.apk')) die('Tampered zapret2 APK must be rejected and deleted');\n" +
+	"if (pinned_third_party_digest(z2_url) != '') die('Pin must NOT be saved after tampered APK');\n" +
+	// 6. Successful resolution, verification, and pin saving for Zapret, Zapret2, and ByeDPI
+	"let z_ok = resolve_official_component_trusted_digest('zapret', z_rel, z_url, 'v72.20260307', 'aarch64_cortex-a53', 'zip');\n" +
+	"if (z_ok.digest != '$Z_SHA' || z_ok.source != 'github_api') die('Expected zapret github_api: ' + sprintf('%J', z_ok));\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_3P/zapret.zip', tmp_dir + '/zapret_v72.20260307_aarch64_cortex-a53.zip']);\n" +
+	"if (!verify_downloaded_asset_sha256(tmp_dir + '/zapret_v72.20260307_aarch64_cortex-a53.zip', z_ok.digest, 'zapret_v72.20260307_aarch64_cortex-a53.zip')) die('Valid zapret zip must pass');\n" +
+	"save_third_party_pin(z_url, z_ok.digest);\n" +
+	"mock_download_src = '$TMP_3P/zapret2.apk';\n" +
+	"let dl_z2 = download_release_package({ arch: 'aarch64_cortex-a53', package_name: 'zapret2_aarch64_cortex-a53.apk', package_url: z2_url, version: '1.0.9', asset_sha256: z2_ok.digest });\n" +
+	"if (dl_z2 == null || !file_exists(dl_z2.file)) die('Valid zapret2 APK must pass');\n" +
+	"let b_ok = resolve_official_component_trusted_digest('byedpi', b_rel, b_url, '0.17.3', 'aarch64_cortex-a53', 'apk');\n" +
+	"if (b_ok.digest != '$B_SHA' || b_ok.source != 'github_api') die('Expected byedpi github_api: ' + sprintf('%J', b_ok));\n" +
+	"mock_download_src = '$TMP_3P/byedpi.apk';\n" +
+	"let dl_b = download_release_package({ arch: 'aarch64_cortex-a53', package_name: 'byedpi_0.17.3_aarch64_cortex-a53.apk', package_url: b_url, version: '0.17.3', asset_sha256: b_ok.digest });\n" +
+	"if (dl_b == null || !file_exists(dl_b.file)) die('Valid byedpi APK must pass');\n" +
+	// 7. Saved pins are reused and existing Tachyon Core pin is preserved
+	"if (resolve_official_component_trusted_digest('zapret', '', z_url, 'v72.20260307', 'aarch64_cortex-a53', 'zip').source != 'pin') die('Zapret pin not reused');\n" +
+	"if (resolve_official_component_trusted_digest('zapret2', '', z2_url, 'v1.0.9', 'aarch64_cortex-a53', 'apk').source != 'pin') die('Zapret2 pin not reused');\n" +
+	"if (resolve_official_component_trusted_digest('byedpi', '', b_url, '0.17.3', 'aarch64_cortex-a53', 'apk').source != 'pin') die('ByeDPI pin not reused');\n" +
+	"if (pinned_third_party_digest('https://github.com/Dushnilin/tachyon-core/releases/download/v0.7.7/tachyon-core-aarch64-v0.7.7.apk') != '$OTHER_PIN_SHA') die('Existing Tachyon Core pin was lost!');\n" +
+	"print('OK\\n');\n";
+
+fs.writefile("$TMP_3P/run_3p_test.uc", harness);
+EOF
+ucode "$TMP_3P/test_3p_digest.uc"
+P3_RES=$(ucode "$TMP_3P/run_3p_test.uc")
+[ "$P3_RES" = "OK" ] || { echo "FAIL: Zapret/Zapret2/ByeDPI digest test returned: $P3_RES" >&2; exit 1; }
+rm -rf "$TMP_3P"
+echo "[PASS] components/action.uc Zapret, Zapret2, and ByeDPI trusted digest verification, identity checks, tamper rejection, and pin preservation verified"
+
+echo "[*] Checking all 4 sing-box builds (Stable, Tiny, Extended, Extended compressed) under real ucode..."
+ucode -c -o /dev/null "$LIB_DIR/components/action.uc"
+ucode -c -o /dev/null "$LIB_DIR/components/updates.uc"
+TMP_SB4=$(mktemp -d /tmp/routex-sb4.XXXXXX)
+trap 'rm -rf "$TMP_SB4"' EXIT
+mkdir -p "$TMP_SB4/etc/routex" "$TMP_SB4/tmp"
+
+printf 'official-sing-box-extended-apk-payload\n' >"$TMP_SB4/ext.apk"
+printf 'official-sing-box-extended-compressed-tgz-payload\n' >"$TMP_SB4/ext-comp.tar.gz"
+printf 'official-sing-box-stable-apk-payload\n' >"$TMP_SB4/stable.apk"
+printf 'official-sing-box-tiny-apk-payload\n' >"$TMP_SB4/tiny.apk"
+printf 'tampered-sing-box-payload\n' >"$TMP_SB4/tampered.bin"
+
+EXT_APK_SHA=$(sha256sum "$TMP_SB4/ext.apk" | awk '{print $1}')
+EXT_TGZ_SHA=$(sha256sum "$TMP_SB4/ext-comp.tar.gz" | awk '{print $1}')
+STABLE_SHA=$(sha256sum "$TMP_SB4/stable.apk" | awk '{print $1}')
+TINY_SHA=$(sha256sum "$TMP_SB4/tiny.apk" | awk '{print $1}')
+PRE_PIN_SHA="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+printf '%s  tachyon-core-aarch64-v0.7.7.apk\n' "$PRE_PIN_SHA" >"$TMP_SB4/etc/routex/third-party-pins"
+
+cat >"$TMP_SB4/test_sb4.uc" <<EOF
+import * as fs from "fs";
+
+function extract_fn(src, name) {
+	let idx = index(src, "function " + name + "(");
+	if (idx < 0) die("Missing function: " + name);
+	let depth = 0, started = false, end = idx;
+	for (let i = idx; i < length(src); i++) {
+		let ch = substr(src, i, 1);
+		if (ch == "{") { depth++; started = true; }
+		else if (ch == "}") {
+			depth--;
+			if (started && depth == 0) { end = i + 1; break; }
+		}
+	}
+	return substr(src, idx, end - idx);
+}
+
+let src = fs.readfile("$LIB_DIR/components/action.uc");
+let harness =
+	"import * as fs from 'fs';\n" +
+	"let core_pin = require('components.core_pin');\n" +
+	"let THIRD_PARTY_PINS_FILE = '$TMP_SB4/etc/routex/third-party-pins';\n" +
+	"let tmp_dir = '$TMP_SB4/tmp';\n" +
+	"let mock_manifest = '';\n" +
+	"let dispatched = [];\n" +
+	"let logs = [];\n" +
+	"function as_string(v) { return v == null ? '' : '' + v; }\n" +
+	"function owner_pid() { return '4444'; }\n" +
+	"function is_apk() { return true; }\n" +
+	"function path_basename(p) { let parts = split(as_string(p), '/'); return length(parts) > 0 ? parts[length(parts) - 1] : ''; }\n" +
+	"function shell_quote(v) { return \"'\" + replace(as_string(v), /'/g, \"'\\\\''\") + \"'\"; }\n" +
+	"function command_from_args(args) { let o = []; for (let a in args) push(o, shell_quote(a)); return join(' ', o); }\n" +
+	"function command_status(cmd) { let s = int(system(cmd)); return s > 255 ? int(s / 256) : s; }\n" +
+	"function command_success(cmd) { return command_status('(' + cmd + ') >/dev/null 2>&1') == 0; }\n" +
+	"function command_success_from_args(args) { return command_success(command_from_args(args)); }\n" +
+	"function command_output(cmd) { let p = fs.popen(cmd, 'r'); if (!p) return ''; let d = p.read('all'); let st = p.close(); return (st == 0 && d != null) ? as_string(d) : ''; }\n" +
+	"function command_output_from_args(args) { return command_output(command_from_args(args)); }\n" +
+	"function file_exists(p) { return fs.stat(p) != null; }\n" +
+	"function file_nonempty(p) { let s = fs.stat(p); return s != null && s.size > 0; }\n" +
+	"function ensure_dir(p) { return command_success_from_args(['mkdir', '-p', p]); }\n" +
+	"function write_file(p, v) { return fs.writefile(p, as_string(v)) != null; }\n" +
+	"function read_file(p) { let d = fs.readfile(p); return d == null ? '' : as_string(d); }\n" +
+	"function remove_file(p) { try { fs.unlink(p); } catch (e) {} }\n" +
+	"function updates_log(m, l) { push(logs, (l || 'info') + ': ' + m); }\n" +
+	"function http_get(url) { return mock_manifest; }\n" +
+	"function prepare_selected_core(a) {}\n" +
+	"function remove_active_core() {}\n" +
+	"function install_tachyon_core(a) { push(dispatched, 'tachyon:' + a); }\n" +
+	"function install_sing_box_extended(a, comp) { push(dispatched, (comp ? 'extended-compressed:' : 'extended:') + a); }\n" +
+	"function install_package_sing_box(a, tiny) { push(dispatched, (tiny ? 'tiny:' : 'stable:') + a); }\n" +
+	"function sing_box_runtime_output(op, args) { return 'stable'; }\n" +
+	"function read_openwrt_release_value(k) { return 'aarch64_cortex-a53'; }\n" +
+	"function resolve_sing_box_extended_arch_suffix() { return 'arm64'; }\n" +
+	"function helper_output_input(input, op, args) {\n" +
+	"  let f = tmp_dir + '/helper-in.tmp';\n" +
+	"  write_file(f, input);\n" +
+	"  let cmd = 'ucode -L ' + shell_quote('$LIB_DIR') + ' ' + shell_quote('$LIB_DIR/components/updater.uc') + ' ' + shell_quote(op);\n" +
+	"  for (let a in (args || [])) cmd += ' ' + shell_quote(a);\n" +
+	"  let out = command_output(cmd + ' < ' + shell_quote(f));\n" +
+	"  remove_file(f);\n" +
+	"  return out;\n" +
+	"}\n" +
+	extract_fn(src, "verify_downloaded_asset_sha256") + "\n" +
+	extract_fn(src, "pinned_third_party_digest") + "\n" +
+	extract_fn(src, "save_third_party_pin") + "\n" +
+	extract_fn(src, "text_sha256_via_tmp") + "\n" +
+	extract_fn(src, "validate_sing_box_extended_asset_identity") + "\n" +
+	extract_fn(src, "resolve_sing_box_extended_trusted_digest") + "\n" +
+	extract_fn(src, "sing_box_extended_tag_is_stable") + "\n" +
+	extract_fn(src, "set_sing_box_extended_release_from_json") + "\n" +
+	extract_fn(src, "dispatch_sing_box") + "\n" +
+	// 1. All 4 actions dispatch to exact variants without invalid_request
+	"for (let v in ['stable', 'tiny', 'extended', 'extended-compressed']) {\n" +
+	"  if (!core_pin.request_valid({ action: 'pin', expected_current_version: '1.12.22', expected_current_variant: v })) die('core_pin rejected variant: ' + v);\n" +
+	"}\n" +
+	"dispatch_sing_box('install_stable');\n" +
+	"dispatch_sing_box('install_tiny');\n" +
+	"dispatch_sing_box('install_extended');\n" +
+	"dispatch_sing_box('install_extended_compressed');\n" +
+	"if (join(',', dispatched) != 'stable:install_stable,tiny:install_tiny,extended:install_extended,extended-compressed:install_extended_compressed') die('Wrong dispatch: ' + join(',', dispatched));\n" +
+	// 2. Stable & Tiny SHA256 verification (valid, missing digest, wrong digest)
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/stable.apk', tmp_dir + '/sb_stable_ok.apk']);\n" +
+	"if (!verify_downloaded_asset_sha256(tmp_dir + '/sb_stable_ok.apk', '$STABLE_SHA', 'sing-box.apk')) die('Stable valid APK rejected');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/stable.apk', tmp_dir + '/sb_stable_nodig.apk']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/sb_stable_nodig.apk', '', 'sing-box.apk') || file_exists(tmp_dir + '/sb_stable_nodig.apk')) die('Stable missing digest must be rejected & deleted');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tampered.bin', tmp_dir + '/sb_stable_bad.apk']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/sb_stable_bad.apk', '$STABLE_SHA', 'sing-box.apk') || file_exists(tmp_dir + '/sb_stable_bad.apk')) die('Stable tampered APK must be rejected & deleted');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tiny.apk', tmp_dir + '/sb_tiny_ok.apk']);\n" +
+	"if (!verify_downloaded_asset_sha256(tmp_dir + '/sb_tiny_ok.apk', '$TINY_SHA', 'sing-box-tiny.apk')) die('Tiny valid APK rejected');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tiny.apk', tmp_dir + '/sb_tiny_nodig.apk']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/sb_tiny_nodig.apk', '', 'sing-box-tiny.apk') || file_exists(tmp_dir + '/sb_tiny_nodig.apk')) die('Tiny missing digest must be rejected & deleted');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tampered.bin', tmp_dir + '/sb_tiny_bad.apk']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/sb_tiny_bad.apk', '$TINY_SHA', 'sing-box-tiny.apk') || file_exists(tmp_dir + '/sb_tiny_bad.apk')) die('Tiny tampered APK must be rejected & deleted');\n" +
+	// 3. Extended & Extended compressed release candidate resolution, arch/version/SHA256 checks, tamper rejection, pin save & reuse
+	"let ext_apk_url = 'https://github.com/shtorm-7/sing-box-extended/releases/download/v1.14.10-extended-2.7.6/sing-box-extended_1.14.10-extended-2.7.6_openwrt_aarch64_cortex-a53.apk';\n" +
+	"let ext_tgz_url = 'https://github.com/shtorm-7/sing-box-extended/releases/download/v1.14.10-extended-2.7.6/sing-box-1.14.10-extended-2.7.6-linux-arm64-compressed.tar.gz';\n" +
+	"let ext_rel_json = sprintf('%J', { tag_name: 'v1.14.10-extended-2.7.6', html_url: 'https://github.com/shtorm-7/sing-box-extended/releases/tag/v1.14.10-extended-2.7.6', assets: [\n" +
+	"  { name: 'sing-box-extended_1.14.10-extended-2.7.6_openwrt_aarch64_cortex-a53.apk', browser_download_url: ext_apk_url, size: 12345, digest: 'sha256:$EXT_APK_SHA' },\n" +
+	"  { name: 'sing-box-1.14.10-extended-2.7.6-linux-arm64-compressed.tar.gz', browser_download_url: ext_tgz_url, size: 6789, digest: 'sha256:$EXT_TGZ_SHA' }\n" +
+	"] });\n" +
+	"let ext_nodig_json = sprintf('%J', { tag_name: 'v1.14.10-extended-2.7.6', html_url: 'https://github.com/shtorm-7/sing-box-extended/releases/tag/v1.14.10-extended-2.7.6', assets: [\n" +
+	"  { name: 'sing-box-extended_1.14.10-extended-2.7.6_openwrt_aarch64_cortex-a53.apk', browser_download_url: ext_apk_url, size: 12345 },\n" +
+	"  { name: 'sing-box-1.14.10-extended-2.7.6-linux-arm64-compressed.tar.gz', browser_download_url: ext_tgz_url, size: 6789 }\n" +
+	"] });\n" +
+	// Extended: missing digest -> rejected
+	"let r_ext_miss = set_sing_box_extended_release_from_json(ext_nodig_json, false);\n" +
+	"if (r_ext_miss == null || r_ext_miss.asset_sha256 != '' || index(r_ext_miss.asset_digest_error, 'Missing trusted SHA256 digest') < 0) die('Extended missing digest must fail: ' + sprintf('%J', r_ext_miss));\n" +
+	// Extended compressed: missing digest -> rejected
+	"let r_comp_miss = set_sing_box_extended_release_from_json(ext_nodig_json, true);\n" +
+	"if (r_comp_miss == null || r_comp_miss.asset_sha256 != '' || index(r_comp_miss.asset_digest_error, 'Missing trusted SHA256 digest') < 0) die('Extended compressed missing digest must fail: ' + sprintf('%J', r_comp_miss));\n" +
+	// Wrong arch rejected for both Extended and Extended compressed
+	"if (resolve_sing_box_extended_trusted_digest(ext_rel_json, ext_apk_url, 'v1.14.10-extended-2.7.6', 'x86_64', 'apk', false).digest != '') die('Extended wrong arch must fail');\n" +
+	"if (resolve_sing_box_extended_trusted_digest(ext_rel_json, ext_tgz_url, 'v1.14.10-extended-2.7.6', 'amd64', 'tar.gz', true).digest != '') die('Extended compressed wrong arch must fail');\n" +
+	// Extended valid resolution + tamper rejection + valid verify & pin save
+	"let r_ext = set_sing_box_extended_release_from_json(ext_rel_json, false);\n" +
+	"if (r_ext == null || r_ext.asset_sha256 != '$EXT_APK_SHA' || r_ext.asset_digest_source != 'github_api') die('Extended release resolution failed: ' + sprintf('%J', r_ext));\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tampered.bin', tmp_dir + '/ext_bad.apk']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/ext_bad.apk', r_ext.asset_sha256, r_ext.asset_name) || file_exists(tmp_dir + '/ext_bad.apk')) die('Extended tampered APK must be rejected & deleted');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/ext.apk', tmp_dir + '/ext_ok.apk']);\n" +
+	"if (!verify_downloaded_asset_sha256(tmp_dir + '/ext_ok.apk', r_ext.asset_sha256, r_ext.asset_name)) die('Extended valid APK rejected');\n" +
+	"if (!save_third_party_pin(r_ext.asset_url, r_ext.asset_sha256)) die('Failed to save Extended pin');\n" +
+	// Extended compressed valid resolution + tamper rejection + valid verify & pin save
+	"let r_comp = set_sing_box_extended_release_from_json(ext_rel_json, true);\n" +
+	"if (r_comp == null || r_comp.asset_sha256 != '$EXT_TGZ_SHA' || r_comp.asset_digest_source != 'github_api') die('Extended compressed release resolution failed: ' + sprintf('%J', r_comp));\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/tampered.bin', tmp_dir + '/comp_bad.tar.gz']);\n" +
+	"if (verify_downloaded_asset_sha256(tmp_dir + '/comp_bad.tar.gz', r_comp.asset_sha256, r_comp.asset_name) || file_exists(tmp_dir + '/comp_bad.tar.gz')) die('Extended compressed tampered archive must be rejected & deleted');\n" +
+	"command_success_from_args(['cp', '-f', '$TMP_SB4/ext-comp.tar.gz', tmp_dir + '/comp_ok.tar.gz']);\n" +
+	"if (!verify_downloaded_asset_sha256(tmp_dir + '/comp_ok.tar.gz', r_comp.asset_sha256, r_comp.asset_name)) die('Extended compressed valid archive rejected');\n" +
+	"if (!save_third_party_pin(r_comp.asset_url, r_comp.asset_sha256)) die('Failed to save Extended compressed pin');\n" +
+	// Existing Tachyon Core pin preserved, and new Extended pins reused
+	"if (pinned_third_party_digest('https://github.com/Dushnilin/tachyon-core/releases/download/v0.7.7/tachyon-core-aarch64-v0.7.7.apk') != '$PRE_PIN_SHA') die('Pre-existing Tachyon Core pin was lost');\n" +
+	"if (resolve_sing_box_extended_trusted_digest(ext_nodig_json, ext_apk_url, 'v1.14.10-extended-2.7.6', 'aarch64_cortex-a53', 'apk', false).source != 'pin') die('Extended pin not reused');\n" +
+	"if (resolve_sing_box_extended_trusted_digest(ext_nodig_json, ext_tgz_url, 'v1.14.10-extended-2.7.6', 'arm64', 'tar.gz', true).source != 'pin') die('Extended compressed pin not reused');\n" +
+	"print('OK\\n');\n";
+
+fs.writefile("$TMP_SB4/run_sb4_test.uc", harness);
+EOF
+ucode -L "$LIB_DIR" "$TMP_SB4/test_sb4.uc"
+SB4_RES=$(ucode -L "$LIB_DIR" "$TMP_SB4/run_sb4_test.uc")
+[ "$SB4_RES" = "OK" ] || { echo "FAIL: sing-box 4-builds test returned: $SB4_RES" >&2; exit 1; }
+rm -rf "$TMP_SB4"
+echo "[PASS] All 4 sing-box builds (Stable, Tiny, Extended, Extended compressed) dispatch, digest, tamper rejection, and pin saving verified"
