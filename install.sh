@@ -235,17 +235,9 @@ cleanup() {
 		WORK=""
 	fi
 	if [ "$LOCKED" = 1 ]; then
-		if acquire_guard_fd9 "${LOCK_DIR}.guard"; then
-			lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
-			if [ "$lock_pid" = "$$" ]; then
-				safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
-			fi
-			release_guard_fd9
-		else
-			lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
-			if [ "$lock_pid" = "$$" ]; then
-				safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
-			fi
+		lock_pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+		if [ "$lock_pid" = "$$" ]; then
+			safe_rm_rf_lock_dir "$LOCK_DIR" 2>/dev/null || true
 		fi
 		LOCKED=0
 	fi
@@ -948,22 +940,6 @@ lock_dir_within_grace() {
 	[ "$age" -ge 0 ] && [ "$age" -lt "$grace" ]
 }
 
-acquire_guard_fd9() {
-	local guard_file="$1"
-	[ -L "$guard_file" ] && return 1
-	command -v flock >/dev/null 2>&1 || return 0
-	exec 9>>"$guard_file" || return 1
-	flock -w 5 9 2>/dev/null || {
-		exec 9>&- || true
-		return 1
-	}
-	return 0
-}
-
-release_guard_fd9() {
-	exec 9>&- || true
-}
-
 lock() {
 	local pid ticks my_ticks
 	if [ -z "${ROUTEX_LOCK_DIR:-}" ]; then
@@ -974,29 +950,23 @@ lock() {
 			fail 1 "$(t 'Refusing unsafe lock directory %s' 'Отказ от небезопасного каталога блокировки %s' "$LOCK_DIR")"
 	fi
 	mkdir -p "${LOCK_DIR%/*}"
-	acquire_guard_fd9 "${LOCK_DIR}.guard" ||
-		fail 1 "$(t 'Failed to acquire lock guard for %s' 'Не удалось получить guard-блокировку для %s' "$LOCK_DIR")"
 	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 		pid=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
 		ticks=$(sed -n '1p' "$LOCK_DIR/ticks" 2>/dev/null || true)
 		if [ -n "$pid" ] && pid_is_live_incarnation "$pid" "$ticks"; then
-			release_guard_fd9
 			fail 1 "$(t 'Another installer is already running (PID %s)' 'Другой установщик уже запущен (PID %s)' "$pid")"
 		fi
 		case "$pid" in
 		'' | *[!0-9]*)
 			if [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ] && lock_dir_within_grace "$LOCK_DIR" 5; then
-				release_guard_fd9
 				fail 1 "$(t 'Another installer is initializing lock %s' 'Другой установщик инициализирует блокировку %s' "$LOCK_DIR")"
 			fi
 			;;
 		esac
 		if ! safe_rm_rf_lock_dir "$LOCK_DIR"; then
-			release_guard_fd9
 			fail 1 "$(t 'Failed to clear stale lock %s' 'Не удалось очистить устаревшую блокировку %s' "$LOCK_DIR")"
 		fi
 		if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-			release_guard_fd9
 			fail 1 "$(t 'Failed to acquire lock %s' 'Не удалось занять блокировку %s' "$LOCK_DIR")"
 		fi
 	fi
@@ -1005,7 +975,6 @@ lock() {
 	if [ -n "$my_ticks" ]; then
 		printf '%s\n' "$my_ticks" >"$LOCK_DIR/ticks"
 	fi
-	release_guard_fd9
 	LOCKED=1
 }
 
@@ -3228,11 +3197,8 @@ acquire_state_lock() {
 	else
 		my_owner="cli:$$"
 	fi
-	acquire_guard_fd9 "${lockdir}.guard" ||
-		fail 1 "$(t 'Failed to acquire update-state lock guard' 'Не удалось получить guard-блокировку update-state')"
 	if mkdir "$lockdir" 2>/dev/null; then
 		printf '%s\n' "$my_owner" >"$lockdir/owner"
-		release_guard_fd9
 		STATE_LOCKED=1
 		return 0
 	fi
@@ -3241,32 +3207,26 @@ acquire_state_lock() {
 	pid=$(printf '%s' "$owner_line" | cut -d: -f2)
 	ticks=$(printf '%s' "$owner_line" | cut -d: -f3)
 	if [ "$role" = "cli" ] && [ "$pid" = "$$" ] && { [ -z "$ticks" ] || [ "$ticks" = "$my_ticks" ]; }; then
-		release_guard_fd9
 		STATE_LOCKED=1
 		return 0
 	fi
 	if [ -n "$pid" ] && pid_is_live_incarnation "$pid" "$ticks"; then
-		release_guard_fd9
 		fail 1 "$(t 'Another update operation (%s) is already holding %s' 'Другая операция обновления (%s) уже удерживает %s' "$owner_line" "$lockdir")"
 	fi
 	case "$pid" in
 	'' | *[!0-9]*)
 		if [ -d "$lockdir" ] && [ ! -L "$lockdir" ] && lock_dir_within_grace "$lockdir" 5; then
-			release_guard_fd9
 			fail 1 "$(t 'Another update operation is initializing %s' 'Другая операция обновления инициализирует %s' "$lockdir")"
 		fi
 		;;
 	esac
 	if ! safe_rm_rf_op_lock "$lockdir" "$sdir"; then
-		release_guard_fd9
 		fail 1 "$(t 'Failed to clear stale update-state lock' 'Не удалось очистить устаревшую блокировку update-state')"
 	fi
 	if ! mkdir "$lockdir" 2>/dev/null; then
-		release_guard_fd9
 		fail 1 "$(t 'Failed to acquire update-state lock' 'Не удалось получить блокировку update-state')"
 	fi
 	printf '%s\n' "$my_owner" >"$lockdir/owner"
-	release_guard_fd9
 	STATE_LOCKED=1
 }
 
@@ -3275,15 +3235,12 @@ release_state_lock() {
 	[ "${STATE_LOCKED:-0}" = 1 ] || return 0
 	sdir=$(update_state_dir)
 	my_ticks=$(proc_pid_starttime "$$" || true)
-	if acquire_guard_fd9 "$sdir/op.lock.guard"; then
-		owner=$(sed -n '1p' "$sdir/op.lock/owner" 2>/dev/null || true)
-		role=$(printf '%s' "$owner" | cut -d: -f1)
-		pid=$(printf '%s' "$owner" | cut -d: -f2)
-		ticks=$(printf '%s' "$owner" | cut -d: -f3)
-		if [ "$role" = "cli" ] && [ "$pid" = "$$" ] && { [ -z "$ticks" ] || [ "$ticks" = "$my_ticks" ]; }; then
-			safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
-		fi
-		release_guard_fd9
+	owner=$(sed -n '1p' "$sdir/op.lock/owner" 2>/dev/null || true)
+	role=$(printf '%s' "$owner" | cut -d: -f1)
+	pid=$(printf '%s' "$owner" | cut -d: -f2)
+	ticks=$(printf '%s' "$owner" | cut -d: -f3)
+	if [ "$role" = "cli" ] && [ "$pid" = "$$" ] && { [ -z "$ticks" ] || [ "$ticks" = "$my_ticks" ]; }; then
+		safe_rm_rf_op_lock "$sdir/op.lock" "$sdir" 2>/dev/null || true
 	fi
 	STATE_LOCKED=0
 }

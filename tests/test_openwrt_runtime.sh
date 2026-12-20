@@ -1660,7 +1660,7 @@ if [ "$LOCK_RACE_RC" -eq 0 ]; then
 		awk "
 			/^proc_pid_state\(\) \{/ { p=1 }
 			p { print }
-			p && /^release_guard_fd9\(\) \{/ { in_last=1 }
+			p && /^lock_dir_within_grace\(\) \{/ { in_last=1 }
 			in_last && /^\}/ { p=0; in_last=0 }
 		" "$INSTALL_SH" >"$HELPERS"
 		. "$HELPERS"
@@ -3049,3 +3049,83 @@ fi
 
 rm -rf "$TMP_SIGM"
 echo "[PASS] RouteX 3.2.16-compatible signature matrix (auto/1/0) and mandatory SHA256 verified"
+
+echo "[*] Checking install.sh BusyBox-compatible atomic mkdir lock (no flock -w/--wait, concurrent block, live lock preserved, stale lock recovered)..."
+if grep -qE 'flock[[:space:]]+(-w|--wait)|acquire_guard_fd9' "$REPO_ROOT/install.sh"; then
+	echo "[FAIL] install.sh still contains flock -w/--wait or acquire_guard_fd9" >&2
+	exit 1
+fi
+TMP_MKLCK=$(mktemp -d /tmp/routex-mkdir-lock-test.XXXXXX)
+trap 'rm -rf "$TMP_MKLCK"' EXIT
+cat >"$TMP_MKLCK/lock_harness.sh" <<'EOF'
+#!/bin/sh
+set -eu
+ROUTEX_ROOT="$1"
+LOCK_DIR="$2"
+ROUTEX_LOCK_DIR="$LOCK_DIR"
+LOCKED=0
+STATE_LOCKED=0
+RU=0
+t() {
+	local en="$1"
+	shift 2
+	printf "$en" "$@"
+}
+warn() { printf 'WARN: %s\n' "$1" >&2; }
+fail() {
+	local code="$1" msg="$2"
+	printf 'FAIL: %s\n' "$msg" >&2
+	exit "$code"
+}
+EOF
+awk '/^strip_trailing_slashes\(\)/{p=1} /^validate_state_dir_path\(\)/{p=0} p{print}' "$REPO_ROOT/install.sh" >>"$TMP_MKLCK/lock_harness.sh"
+awk '/^proc_pid_state\(\)/{p=1} /^detect_package_manager\(\)/{p=0} p{print}' "$REPO_ROOT/install.sh" >>"$TMP_MKLCK/lock_harness.sh"
+
+# 1. BusyBox OpenWrt acquires atomic mkdir lock and records pid + ticks
+/bin/sh -eu -c '
+. "$1" "$2" "$3"
+lock
+[ -d "$LOCK_DIR" ]
+[ "$(sed -n 1p "$LOCK_DIR/pid")" = "$$" ]
+[ -s "$LOCK_DIR/ticks" ]
+safe_rm_rf_lock_dir "$LOCK_DIR"
+[ ! -d "$LOCK_DIR" ]
+' _ "$TMP_MKLCK/lock_harness.sh" "$TMP_MKLCK/root" "$TMP_MKLCK/root/var/lock/routex-install.lock"
+
+# 2. Two concurrent runs do not both acquire lock; live lock is NOT removed
+/bin/sh -eu -c '
+. "$1" "$2" "$3"
+lock
+printf "%s\n" "$$" >"$4"
+sleep 3
+safe_rm_rf_lock_dir "$LOCK_DIR"
+' _ "$TMP_MKLCK/lock_harness.sh" "$TMP_MKLCK/root" "$TMP_MKLCK/root/var/lock/routex-install.lock" "$TMP_MKLCK/holder.pid" &
+MK_HOLDER=$!
+while [ ! -s "$TMP_MKLCK/holder.pid" ]; do sleep 1; done
+HOLDER_ACTUAL_PID=$(cat "$TMP_MKLCK/holder.pid")
+if /bin/sh -eu -c '
+. "$1" "$2" "$3"
+lock
+' _ "$TMP_MKLCK/lock_harness.sh" "$TMP_MKLCK/root" "$TMP_MKLCK/root/var/lock/routex-install.lock" >/dev/null 2>&1; then
+	kill "$MK_HOLDER" 2>/dev/null || true
+	wait "$MK_HOLDER" 2>/dev/null || true
+	echo "[FAIL] Second concurrent run acquired active lock!" >&2
+	exit 1
+fi
+[ -d "$TMP_MKLCK/root/var/lock/routex-install.lock" ] || { echo "[FAIL] Live lock directory was removed by second run!" >&2; exit 1; }
+[ "$(sed -n 1p "$TMP_MKLCK/root/var/lock/routex-install.lock/pid")" = "$HOLDER_ACTUAL_PID" ] || { echo "[FAIL] Live lock PID was altered by second run!" >&2; exit 1; }
+wait "$MK_HOLDER" 2>/dev/null || true
+
+# 3. Stale lock (dead PID) is recovered cleanly
+mkdir -p "$TMP_MKLCK/root/var/lock/routex-install.lock"
+printf '999999\n' >"$TMP_MKLCK/root/var/lock/routex-install.lock/pid"
+printf '12345\n' >"$TMP_MKLCK/root/var/lock/routex-install.lock/ticks"
+/bin/sh -eu -c '
+. "$1" "$2" "$3"
+lock
+[ "$(sed -n 1p "$LOCK_DIR/pid")" = "$$" ]
+safe_rm_rf_lock_dir "$LOCK_DIR"
+' _ "$TMP_MKLCK/lock_harness.sh" "$TMP_MKLCK/root" "$TMP_MKLCK/root/var/lock/routex-install.lock"
+
+rm -rf "$TMP_MKLCK"
+echo "[PASS] install.sh BusyBox-compatible atomic mkdir lock (no flock -w/--wait, concurrent block, live lock preserved, stale lock recovered) verified"
