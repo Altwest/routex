@@ -3228,6 +3228,7 @@ let c_fail = command_capture("exit 7");
 assert(c_fail.status == 7, "command_capture exit code 7 (got " + c_fail.status + ")");
 
 // 1b. capture_checked_two_stage_pipe() & rollback_archive_field() + no leftover .rc temp files
+is_apk = () => false;
 let sample_ipk = getenv("SAMPLE_IPK");
 let pkg_name = rollback_archive_field(sample_ipk, "name");
 let pkg_ver = rollback_archive_field(sample_ipk, "version");
@@ -3345,6 +3346,7 @@ ROUTEX_BIN="$TMP_ACT_REG/mockbin/routex-bin" \
 cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part3_ok.uc"
 cat >>"$TMP_ACT_REG/test_part3_ok.uc" <<'EOF'
 let rt = getenv("MOCK_PROVIDER_RT");
+is_apk = () => false;
 pkg_is_installed = (name) => fs.stat(getenv("MOCK_STATE_DIR") + "/pkg_installed") != null;
 remove_optional_component("zapret", "zapret", "zapret", rt);
 EOF
@@ -3359,6 +3361,7 @@ touch "$TMP_ACT_REG/state/pkg_installed" "$TMP_ACT_REG/state/provider_installed"
 cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part3_fail.uc"
 cat >>"$TMP_ACT_REG/test_part3_fail.uc" <<'EOF'
 let rt = getenv("MOCK_PROVIDER_RT");
+is_apk = () => false;
 pkg_is_installed = (name) => fs.stat(getenv("MOCK_STATE_DIR") + "/pkg_installed") != null;
 init_tmp_dir();
 fs.writefile(getenv("MOCK_STATE_DIR") + "/last_tmp_dir", tmp_dir);
