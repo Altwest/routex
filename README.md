@@ -87,7 +87,7 @@
 
 ## Интерфейс LuCI
 
-Веб-интерфейс **Сервисы → RouteX** адаптирован для работы как на экране ПК, так и со смартфона. Ниже представлены ключевые разделы актуальной версии **RouteX 3.2.20**.
+Веб-интерфейс **Сервисы → RouteX** адаптирован для работы как на экране ПК, так и со смартфона. Ниже представлены ключевые разделы актуальной версии **RouteX 3.2.21**.
 
 ### Подписки и туннели
 
@@ -163,7 +163,7 @@ apk update && apk add curl
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.20"
+VER="3.2.21"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -173,7 +173,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.20"
+VER="3.2.21"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -226,7 +226,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Скопируйте на роутер установщик и каталог релиза с пакетами для вашего OpenWrt, `SHA256SUMS` и его подписью `SHA256SUMS.sig`. На роутере должен быть доверенный публичный ключ. Для обновления также подготовьте подписанные пакеты предыдущей версии для отката. Установите необходимые системные зависимости заранее.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.20 --offline-dir /tmp/routex-3.2.20
+sh /tmp/routex-install.sh --version 3.2.21 --offline-dir /tmp/routex-3.2.21
 ```
 
 Зеркала и офлайн-режим требуют подписанный комплект с `SHA256SUMS.sig` и доверенный публичный ключ на роутере. [Структура каталога и настройка ключа](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
@@ -235,14 +235,14 @@ sh /tmp/routex-install.sh --version 3.2.20 --offline-dir /tmp/routex-3.2.20
 
 Установщик поддерживает следующие источники.
 
-- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.20](https://github.com/Altwest/routex/releases/download/3.2.20/install.sh)
-- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.20](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.20/install.sh)
-- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.20](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.20/install.sh)
-- ghfast (`--source ghfast`). [Скачать install.sh 3.2.20](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.20/install.sh)
+- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.21](https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
+- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.21](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.21/install.sh)
+- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.21](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
+- ghfast (`--source ghfast`). [Скачать install.sh 3.2.21](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
 
-Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.20 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.20](https://github.com/Altwest/routex/releases/download/3.2.20/SHA256SUMS)
+Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.21 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.21](https://github.com/Altwest/routex/releases/download/3.2.21/SHA256SUMS)
 
-Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.20 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
+Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.21 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
 
 В режиме `auto` без дополнительных настроек установщик использует GitHub напрямую (а при указании `--mirror` или `--proxy` пробует их перед GitHub). Сторонние прокси (`jsdelivr`, `gh-proxy`, `ghfast`) исключены из автоматического перебора и используются только при явном указании `--source`. Для загрузки через прокси требуется подписанный комплект. [Порядок переключения и требования](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
 
@@ -262,16 +262,16 @@ sh /tmp/routex-install.sh --version 3.2.20 --offline-dir /tmp/routex-3.2.20
 
 ## Миграция с Forkop
 
-Прямая миграция поддерживается с Forkop 2.0.0. Если у вас Forkop 1.x, сначала обновите его до 2.0.0. Скачайте установщик 3.2.20 по инструкции выше и выполните предпросмотр по SSH.
+Прямая миграция поддерживается с Forkop 2.0.0. Если у вас Forkop 1.x, сначала обновите его до 2.0.0. Скачайте установщик 3.2.21 по инструкции выше и выполните предпросмотр по SSH.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.20 --preview-forkop
+sh /tmp/routex-install.sh --version 3.2.21 --preview-forkop
 ```
 
 Проверьте сводку преобразований и предупреждения. Затем запустите миграцию.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.20 --migrate-forkop
+sh /tmp/routex-install.sh --version 3.2.21 --migrate-forkop
 ```
 
 Установщик проверяет конфигурацию выбранным ядром до переключения и восстанавливает Forkop при сбое установки или запуска RouteX. [Поддерживаемые настройки и порядок отката](docs/FORKOP_MIGRATION.md)
@@ -344,13 +344,13 @@ routex/
 Для сборки пакетов `.ipk` и `.apk` на Linux (используется OpenWrt SDK 24.10.6 / 25.12.3):
 
 ```sh
-./build.sh 3.2.20
+./build.sh 3.2.21
 ```
 
 Готовые артефакты появятся в `dist/release/`:
-- `routex_3.2.20.ipk` / `routex_3.2.20.apk`
-- `luci-app-routex_3.2.20.ipk` / `luci-app-routex_3.2.20.apk`
-- `luci-i18n-routex-ru_3.2.20.ipk` / `luci-i18n-routex-ru_3.2.20.apk`
+- `routex_3.2.21.ipk` / `routex_3.2.21.apk`
+- `luci-app-routex_3.2.21.ipk` / `luci-app-routex_3.2.21.apk`
+- `luci-i18n-routex-ru_3.2.21.ipk` / `luci-i18n-routex-ru_3.2.21.apk`
 - `install.sh`, `release.json`, `SHA256SUMS` (а при сборке с ключом подписи — также `SHA256SUMS.sig` и `release-signing.pub`)
 
 ---

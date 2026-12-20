@@ -3129,3 +3129,251 @@ safe_rm_rf_lock_dir "$LOCK_DIR"
 
 rm -rf "$TMP_MKLCK"
 echo "[PASS] install.sh BusyBox-compatible atomic mkdir lock (no flock -w/--wait, concurrent block, live lock preserved, stale lock recovered) verified"
+
+echo "[*] Checking action.uc 3.2.21 regressions (command_capture, two-stage pipe, stopped-core RouteXTable/DNS cleanup, ByeDPI -r1, zapret/zapret2 post-install/post-rm exit 1, temp cleanup)..."
+TMP_ACT_REG=$(mktemp -d /tmp/routex-action-reg.XXXXXX)
+trap 'rm -rf "$TMP_ACT_REG"' EXIT
+awk '/^let mode = ARGV\[0\] \|\| "";$/{exit} {print}' "$LIB_DIR/components/action.uc" >"$TMP_ACT_REG/action_base.uc"
+
+# Build a minimal valid synthetic .ipk for capture_checked_two_stage_pipe / rollback_archive_field tests
+mkdir -p "$TMP_ACT_REG/ipk_build/ctrl" "$TMP_ACT_REG/ipk_build/data/usr/bin"
+cat >"$TMP_ACT_REG/ipk_build/ctrl/control" <<'EOF'
+Package: sing-box-extended
+Version: 1.14.10~extended~2.7.6
+Architecture: aarch64_cortex-a53
+Installed-Size: 1024
+EOF
+printf '#!/bin/sh\necho ok\n' >"$TMP_ACT_REG/ipk_build/data/usr/bin/dummy"
+(cd "$TMP_ACT_REG/ipk_build/ctrl" && tar -czf "$TMP_ACT_REG/ipk_build/control.tar.gz" ./control)
+(cd "$TMP_ACT_REG/ipk_build/data" && tar -czf "$TMP_ACT_REG/ipk_build/data.tar.gz" ./usr)
+(cd "$TMP_ACT_REG/ipk_build" && tar -czf "$TMP_ACT_REG/sample.ipk" ./control.tar.gz ./data.tar.gz)
+
+# Prepare mocked PATH directory for stopped-core cleanup and zapret/zapret2 exit-1 tests
+mkdir -p "$TMP_ACT_REG/mockbin" "$TMP_ACT_REG/state"
+cat >"$TMP_ACT_REG/mockbin/nft" <<'EOF'
+#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "RouteXTable" ]; then
+	[ -f "$MOCK_STATE_DIR/nft_has_table" ] && exit 0
+	exit 1
+fi
+exit 0
+EOF
+cat >"$TMP_ACT_REG/mockbin/uci" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-q" ]; then shift; fi
+if [ "$1" = "get" ] && [ "$2" = "dhcp.@dnsmasq[0].routex_applied_server" ]; then
+	if [ -f "$MOCK_STATE_DIR/dns_applied" ]; then
+		cat "$MOCK_STATE_DIR/dns_applied"
+		exit 0
+	fi
+	exit 1
+fi
+exit 1
+EOF
+cat >"$TMP_ACT_REG/mockbin/routex-init" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$MOCK_STATE_DIR/init_calls.log"
+exit 0
+EOF
+cat >"$TMP_ACT_REG/mockbin/routex-bin" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$MOCK_STATE_DIR/bin_calls.log"
+exit 0
+EOF
+cat >"$TMP_ACT_REG/mockbin/opkg" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$MOCK_STATE_DIR/opkg_calls.log"
+if [ "$1" = "remove" ]; then
+	if [ -f "$MOCK_STATE_DIR/opkg_rm_actually_removes" ]; then
+		rm -f "$MOCK_STATE_DIR/pkg_installed" "$MOCK_STATE_DIR/provider_installed"
+	fi
+	exit 1
+fi
+if [ "$1" = "status" ]; then
+	[ -f "$MOCK_STATE_DIR/pkg_installed" ] && printf 'Package: %s\nStatus: install user installed\n' "$2" && exit 0
+	exit 1
+fi
+exit 1
+EOF
+cat >"$TMP_ACT_REG/mock_provider_runtime.uc" <<'EOF'
+#!/usr/bin/env ucode
+let fs = require("fs");
+let state_dir = getenv("MOCK_STATE_DIR") || "";
+let cmd = ARGV[0] || "";
+if (cmd == "installed") {
+	exit(fs.stat(state_dir + "/provider_installed") != null ? 0 : 1);
+}
+if (cmd == "package-version") {
+	print("72.20260307-r1\n");
+	exit(0);
+}
+exit(0);
+EOF
+chmod +x "$TMP_ACT_REG/mockbin/"* "$TMP_ACT_REG/mock_provider_runtime.uc"
+
+# 1. Test command_capture(), capture_checked_two_stage_pipe(), rollback_archive_field(), ByeDPI versions, and run_logged_install()
+cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part1.uc"
+cat >>"$TMP_ACT_REG/test_part1.uc" <<'EOF'
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+
+// 1a. command_capture()
+let c_ok = command_capture("printf 'hello-capture\\n'");
+assert(c_ok.status == 0 && c_ok.output == "hello-capture\n", "command_capture success");
+let c_fail = command_capture("exit 7");
+assert(c_fail.status == 7, "command_capture exit code 7 (got " + c_fail.status + ")");
+
+// 1b. capture_checked_two_stage_pipe() & rollback_archive_field() + no leftover .rc temp files
+let sample_ipk = getenv("SAMPLE_IPK");
+let pkg_name = rollback_archive_field(sample_ipk, "name");
+let pkg_ver = rollback_archive_field(sample_ipk, "version");
+let pkg_arch = rollback_archive_field(sample_ipk, "arch");
+assert(pkg_name == "sing-box-extended", "rollback_archive_field name: " + pkg_name);
+assert(pkg_ver == "1.14.10~extended~2.7.6", "rollback_archive_field version: " + pkg_ver);
+assert(pkg_arch == "aarch64_cortex-a53", "rollback_archive_field arch: " + pkg_arch);
+
+let p_fail1 = capture_checked_two_stage_pipe("exit 3", "cat");
+assert(p_fail1.status != 0, "capture_checked_two_stage_pipe stage1 failure propagated");
+let p_fail2 = capture_checked_two_stage_pipe("printf 'ok\\n'", "exit 5");
+assert(p_fail2.status == 5, "capture_checked_two_stage_pipe stage2 failure propagated");
+let leftovers = fs.glob("/tmp/.rx_tar_pipe_*") || [];
+assert(length(leftovers) == 0, "no leftover /tmp/.rx_tar_pipe_* files after pipe tests");
+
+// 1c. ByeDPI asset identity with 0.17.3, 0.17.3-r1, and mismatch 0.18.0-r1
+let bd1 = validate_official_component_asset_identity(
+	"byedpi",
+	"https://github.com/DPITrickster/ByeDPI-OpenWrt/releases/download/v0.17.3-24.10/byedpi_0.17.3_aarch64_cortex-a53.ipk",
+	"0.17.3", "aarch64_cortex-a53", "ipk"
+);
+assert(bd1.ok === true, "ByeDPI 0.17.3 accepted: " + bd1.error);
+
+let bd2 = validate_official_component_asset_identity(
+	"byedpi",
+	"https://github.com/DPITrickster/ByeDPI-OpenWrt/releases/download/v0.17.3-24.10/byedpi_0.17.3-r1_aarch64_cortex-a53.ipk",
+	"0.17.3-r1", "aarch64_cortex-a53", "ipk"
+);
+assert(bd2.ok === true, "ByeDPI 0.17.3-r1 accepted: " + bd2.error);
+
+let bd3 = validate_official_component_asset_identity(
+	"byedpi",
+	"https://github.com/DPITrickster/ByeDPI-OpenWrt/releases/download/v0.17.3-24.10/byedpi_0.18.0-r1_aarch64_cortex-a53.ipk",
+	"0.18.0-r1", "aarch64_cortex-a53", "ipk"
+);
+assert(bd3.ok === false, "ByeDPI mismatched 0.18.0-r1 rejected");
+
+// 1d. run_logged_install() post_check_fn for zapret/zapret2 post-install exit 1
+assert(run_logged_install("Simulated zapret post-install exit 1 (installed)", "exit 1", () => true) === true,
+	"run_logged_install succeeds when post_check_fn confirms install despite exit 1");
+assert(run_logged_install("Simulated zapret genuine install error", "exit 1", () => false) === false,
+	"run_logged_install fails when post_check_fn reports not installed");
+
+print("PART1_OK\n");
+EOF
+SAMPLE_IPK="$TMP_ACT_REG/sample.ipk" ucode -L "$LIB_DIR" "$TMP_ACT_REG/test_part1.uc" | grep -q '^PART1_OK$'
+
+# 2. Test stopped-core RouteXTable / DNS cleanup in stop_routex_before_sing_box_change()
+cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part2.uc"
+cat >>"$TMP_ACT_REG/test_part2.uc" <<'EOF'
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+let state_dir = getenv("MOCK_STATE_DIR");
+
+// Case A: routex_was_running=false, no RouteXTable, no DNS -> no stop/restore called
+routex_was_running = false;
+routex_stopped_for_sing_box_change = false;
+assert(routex_runtime_cleanup_needed() === false, "cleanup not needed when clean");
+stop_routex_before_sing_box_change();
+assert(fs.readfile(state_dir + "/init_calls.log") == null, "SERVICE_INIT not called when clean");
+
+// Case B: routex_was_running=false, RouteXTable present -> stop & restore_dnsmasq called
+fs.writefile(state_dir + "/nft_has_table", "1");
+routex_stopped_for_sing_box_change = false;
+assert(routex_runtime_cleanup_needed() === true, "cleanup needed when RouteXTable present");
+stop_routex_before_sing_box_change();
+let init_log = as_string(fs.readfile(state_dir + "/init_calls.log"));
+let bin_log = as_string(fs.readfile(state_dir + "/bin_calls.log"));
+assert(index(init_log, "stop") >= 0, "SERVICE_INIT stop called when RouteXTable present");
+assert(index(bin_log, "restore_dnsmasq") >= 0, "BIN_PATH restore_dnsmasq called when RouteXTable present");
+
+print("PART2_AB_OK\n");
+EOF
+mkdir -p "$TMP_ACT_REG/uci_cfg"
+printf 'config dnsmasq\n\toption domainneeded '\''1'\''\n' >"$TMP_ACT_REG/uci_cfg/dhcp"
+PATH="$TMP_ACT_REG/mockbin:$PATH" \
+MOCK_STATE_DIR="$TMP_ACT_REG/state" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_ACT_REG/uci_cfg" \
+ROUTEX_SERVICE_INIT="$TMP_ACT_REG/mockbin/routex-init" \
+ROUTEX_BIN="$TMP_ACT_REG/mockbin/routex-bin" \
+	ucode -L "$LIB_DIR" "$TMP_ACT_REG/test_part2.uc" | grep -q '^PART2_AB_OK$'
+
+# Case C: routex_was_running=false, RouteXTable absent, DNS 127.0.0.42 applied -> cleanup needed
+rm -f "$TMP_ACT_REG/state/nft_has_table" "$TMP_ACT_REG/state/init_calls.log" "$TMP_ACT_REG/state/bin_calls.log"
+printf "config dnsmasq\n\toption routex_applied_server '127.0.0.42'\n" >"$TMP_ACT_REG/uci_cfg/dhcp"
+cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part2c.uc"
+cat >>"$TMP_ACT_REG/test_part2c.uc" <<'EOF'
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+let state_dir = getenv("MOCK_STATE_DIR");
+routex_was_running = false;
+routex_stopped_for_sing_box_change = false;
+assert(routex_runtime_cleanup_needed() === true, "cleanup needed when DNS 127.0.0.42 applied");
+stop_routex_before_sing_box_change();
+assert(index(as_string(fs.readfile(state_dir + "/init_calls.log")), "stop") >= 0, "SERVICE_INIT stop called when DNS applied");
+assert(index(as_string(fs.readfile(state_dir + "/bin_calls.log")), "restore_dnsmasq") >= 0, "BIN_PATH restore_dnsmasq called when DNS applied");
+print("PART2C_OK\n");
+EOF
+PATH="$TMP_ACT_REG/mockbin:$PATH" \
+MOCK_STATE_DIR="$TMP_ACT_REG/state" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_ACT_REG/uci_cfg" \
+ROUTEX_SERVICE_INIT="$TMP_ACT_REG/mockbin/routex-init" \
+ROUTEX_BIN="$TMP_ACT_REG/mockbin/routex-bin" \
+	ucode -L "$LIB_DIR" "$TMP_ACT_REG/test_part2c.uc" | grep -q '^PART2C_OK$'
+
+# 3. Test remove_optional_component() for zapret/zapret2 with post-rm exit 1 (both success when removed and fail when still installed) + temp dir cleanup on error
+cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part3_ok.uc"
+cat >>"$TMP_ACT_REG/test_part3_ok.uc" <<'EOF'
+let rt = getenv("MOCK_PROVIDER_RT");
+pkg_is_installed = (name) => fs.stat(getenv("MOCK_STATE_DIR") + "/pkg_installed") != null;
+remove_optional_component("zapret", "zapret", "zapret", rt);
+EOF
+touch "$TMP_ACT_REG/state/pkg_installed" "$TMP_ACT_REG/state/provider_installed" "$TMP_ACT_REG/state/opkg_rm_actually_removes"
+PART3_OUT=$(PATH="$TMP_ACT_REG/mockbin:$PATH" MOCK_STATE_DIR="$TMP_ACT_REG/state" MOCK_PROVIDER_RT="$TMP_ACT_REG/mock_provider_runtime.uc" \
+	ucode -L "$LIB_DIR" "$TMP_ACT_REG/test_part3_ok.uc")
+printf '%s\n' "$PART3_OUT" | grep -q '"success": true' || { echo "[FAIL] zapret post-rm exit 1 did not succeed when package was removed: $PART3_OUT" >&2; exit 1; }
+
+# Genuine remove failure (opkg remove exits 1 AND package still installed) must FAIL and clean up tmp_dir
+rm -f "$TMP_ACT_REG/state/opkg_rm_actually_removes"
+touch "$TMP_ACT_REG/state/pkg_installed" "$TMP_ACT_REG/state/provider_installed"
+cat "$TMP_ACT_REG/action_base.uc" >"$TMP_ACT_REG/test_part3_fail.uc"
+cat >>"$TMP_ACT_REG/test_part3_fail.uc" <<'EOF'
+let rt = getenv("MOCK_PROVIDER_RT");
+pkg_is_installed = (name) => fs.stat(getenv("MOCK_STATE_DIR") + "/pkg_installed") != null;
+init_tmp_dir();
+fs.writefile(getenv("MOCK_STATE_DIR") + "/last_tmp_dir", tmp_dir);
+remove_optional_component("zapret2", "zapret2", "zapret2", rt);
+EOF
+if PATH="$TMP_ACT_REG/mockbin:$PATH" MOCK_STATE_DIR="$TMP_ACT_REG/state" MOCK_PROVIDER_RT="$TMP_ACT_REG/mock_provider_runtime.uc" \
+	ucode -L "$LIB_DIR" "$TMP_ACT_REG/test_part3_fail.uc" >/dev/null 2>&1; then
+	echo "[FAIL] zapret2 genuine remove failure was masked" >&2
+	exit 1
+fi
+FAILED_TMP_DIR=$(cat "$TMP_ACT_REG/state/last_tmp_dir")
+if [ -z "$FAILED_TMP_DIR" ] || [ -e "$FAILED_TMP_DIR" ]; then
+	echo "[FAIL] Temporary directory $FAILED_TMP_DIR was not cleaned up after error" >&2
+	exit 1
+fi
+
+rm -rf "$TMP_ACT_REG"
+echo "[PASS] action.uc 3.2.21 regressions (command_capture, two-stage pipe, stopped-core RouteXTable/DNS cleanup, ByeDPI -r1, zapret/zapret2 post-install/post-rm exit 1, temp cleanup) verified"

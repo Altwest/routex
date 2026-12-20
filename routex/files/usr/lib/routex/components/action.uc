@@ -101,6 +101,18 @@ function capture_command_from_args(args) {
 	return { code: code, output: data == null ? "" : as_string(data) };
 }
 
+function command_capture(command) {
+	let pipe = fs.popen(as_string(command), "r");
+	if (!pipe)
+		return { status: 1, output: "" };
+	let data = pipe.read("all");
+	let status = pipe.close();
+	let code = int(status);
+	if (code > 255)
+		code = int(code / 256);
+	return { status: code, output: data == null ? "" : as_string(data) };
+}
+
 function command_exists(name) {
 	return command_success_from_args([ "command", "-v", name ]);
 }
@@ -705,11 +717,16 @@ function prune_broken_apk_world_entries() {
 		remove_file(staged);
 }
 
-function run_logged_install(description, command) {
+function run_logged_install(description, command, post_check_fn) {
 	let before_world = is_apk() ? fs.readfile("/etc/apk/world") : null;
 	if (is_apk())
 		prune_broken_apk_world_entries();
 	let ok = run_logged(description, command, true);
+	if (!ok && post_check_fn && post_check_fn()) {
+		if (is_apk())
+			prune_broken_apk_world_entries();
+		return true;
+	}
 	if (!ok && is_apk()) {
 		prune_broken_apk_world_entries();
 		if (before_world != null && fs.readfile("/etc/apk/world") != before_world) {
@@ -1277,6 +1294,16 @@ function restart_routex_after_successful_change() {
 	run_logged("Restarting RouteX after successful component change", command_from_args([ SERVICE_INIT, "restart" ]));
 }
 
+function routex_runtime_cleanup_needed() {
+	if (routex_was_running)
+		return true;
+	if (command_success_from_args([ "nft", "list", "table", "inet", "RouteXTable" ]))
+		return true;
+	if (uci_core.available() && as_string(uci_core.get("dhcp.@dnsmasq[0].routex_applied_server")) != "")
+		return true;
+	return false;
+}
+
 function stop_routex_before_sing_box_change() {
 	if (routex_stopped_for_sing_box_change)
 		return;
@@ -1284,10 +1311,11 @@ function stop_routex_before_sing_box_change() {
 		action_fail("sing_box", "install", "Configuration or installed core changed during preparation");
 	routex_stopped_for_sing_box_change = true;
 
-	if (routex_was_running && file_exists(SERVICE_INIT))
+	let needs_stop = routex_runtime_cleanup_needed();
+	if (needs_stop && file_exists(SERVICE_INIT))
 		run_logged("Stopping RouteX before sing-box package change", command_from_args([ SERVICE_INIT, "stop" ]));
 
-	if (routex_was_running && file_exists(BIN_PATH))
+	if (needs_stop && file_exists(BIN_PATH))
 		command_success_from_args([ BIN_PATH, "restore_dnsmasq" ]);
 
 	prepare_sing_box_service_disabled();
@@ -1630,7 +1658,8 @@ function validate_official_component_asset_identity(component, asset_url, expect
 	if (exp_arch != "" && name_arch != exp_arch)
 		return { ok: false, error: "byedpi architecture mismatch (" + name_arch + " != " + exp_arch + ")" };
 	let tag_base_ver = replace(norm_tag, /-.*$/, "");
-	if (name_ver != norm_tag && name_ver != tag_base_ver)
+	let name_base_ver = replace(name_ver, /-r?[0-9]+$/, "");
+	if (name_ver != norm_tag && name_ver != tag_base_ver && name_base_ver != tag_base_ver)
 		return { ok: false, error: "byedpi filename version mismatch (" + bm[1] + " != " + url_tag + ")" };
 	if (norm_exp_ver != "" && name_ver != norm_exp_ver)
 		return { ok: false, error: "byedpi release version mismatch (" + bm[1] + " != " + exp_ver + ")" };
@@ -1884,7 +1913,22 @@ function install_zapret_like(component, action, runtime_module, resolve_fn, down
 	if (pkg == null)
 		action_fail(component, action, "Failed to download or verify " + label + " package", current_version, release.version, "", release.release_url || "");
 
-	if (!run_logged_install("Installing " + label + " package " + pkg.name, pkg_install_files_command([ pkg.file ])))
+	let expected_version = normalize_zapret_version(pkg.version || release.version || "");
+	let prev_norm_version = normalize_zapret_version(current_version);
+	let post_install_ok = function() {
+		if (!pkg_is_installed(component) || !provider_installed(runtime_module))
+			return false;
+		let installed_ver = provider_package_version(runtime_module);
+		if (installed_ver == "")
+			return false;
+		let installed_norm = normalize_zapret_version(installed_ver);
+		if (installed && prev_norm_version != "" && expected_version != "" &&
+			prev_norm_version != expected_version && installed_norm != expected_version)
+			return false;
+		updates_log("Package " + label + " (" + installed_ver + ") is installed despite package manager post-install script failure; continuing with RouteX setup", "warn");
+		return true;
+	};
+	if (!run_logged_install("Installing " + label + " package " + pkg.name, pkg_install_files_command([ pkg.file ]), post_install_ok))
 		action_fail(component, action, package_failure_message("Failed to install " + label + " package"), current_version, pkg.version, "", release.release_url || "");
 
 	disable_standalone_service(component);
@@ -1955,8 +1999,11 @@ function remove_optional_component(component, package_name, label, runtime_modul
 	let command = is_apk() ?
 		command_from_args([ "apk", "del", package_name ]) + " </dev/null" :
 		command_from_args([ "opkg", "remove", "--force-depends", package_name ]) + " </dev/null";
-	if (!run_logged("Removing " + label + " package", command))
-		action_fail(component, "remove", "Failed to remove " + label + " package", current_version);
+	if (!run_logged("Removing " + label + " package", command)) {
+		if (pkg_is_installed(package_name) || provider_installed(runtime_module))
+			action_fail(component, "remove", "Failed to remove " + label + " package", current_version);
+		updates_log("Package " + label + " was removed despite package manager deinstall script failure; continuing", "warn");
+	}
 
 	clear_version_caches();
 	if (provider_installed(runtime_module))
