@@ -33,8 +33,9 @@ function tachyon_core_active() {
 	if (!success(["command", "-v", "tachyon-core"])) return false;
 	let engine = trim("" + (require("core.uci").get("routex.settings.core_engine") || ""));
 	if (engine == "tachyon-core") return true;
-	if (engine != "" && engine != "tachyon-core") return trim("" + (fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core";
-	return trim("" + (fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core" || !success(["command", "-v", "sing-box"]);
+	let variant_file = getenv("SB_VARIANT_STATE_FILE") || "/etc/routex/sing-box-variant";
+	if (engine != "" && engine != "tachyon-core") return trim("" + (fs.readfile(variant_file) || "")) == "tachyon-core";
+	return trim("" + (fs.readfile(variant_file) || "")) == "tachyon-core" || !success(["command", "-v", "sing-box"]);
 }
 function core_binary() { return tachyon_core_active() ? "tachyon-core" : "sing-box"; }
 function modern(version) {

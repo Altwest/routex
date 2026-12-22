@@ -32,7 +32,7 @@ function domain_only(rule){
 	// Exact published providers only; a URL containing "domains" is not proof.
 	// Mixed services retain destination/source IP and protocol-aware evaluation.
 	let community=require("singbox.rulesets");
-	for(let name in ["russia_inside","russia_outside","ukraine_inside","geoblock","block","porn","news","anime","youtube","hdrezka","tiktok","google_ai","google_play","hodca","ads_hagezi_pro","supercell","github"])
+	for(let name in ["russia_inside","russia_outside","ukraine_inside","geoblock","block","porn","news","anime","youtube","hdrezka","tiktok","google_ai","google_play","hodca","ads_hagezi_pro","supercell","github","legiz_ru_bundle","legiz_no_russia_hosts"])
 		if(community.community_kind(name)=="domains" && rule.url==community.community_url(name))return true;
 	return false;
 }

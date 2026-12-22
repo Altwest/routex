@@ -1297,6 +1297,7 @@ fi
 exit 0
 EOF
 chmod 0755 "$TMP_SUB/cfg_bin/sing-box"
+ln -sf "$TMP_SUB/cfg_bin/sing-box" "$TMP_SUB/cfg_bin/tachyon-core"
 
 cat >"$TMP_SUB/cfg_bin/routex-init" <<'EOF'
 #!/bin/sh
@@ -1496,6 +1497,7 @@ ROUTEX_CONFIG_FILE="$TMP_SUB/cfg_etc/routex" \
 ROUTEX_HISTORY_DIR="$TMP_SUB/cfg_hist" \
 ROUTEX_TRANSACTION_DIR="$TMP_SUB/cfg_tx" \
 ROUTEX_RUNTIME_STATE_DIR="$TMP_SUB/cfg_rt" \
+SB_VARIANT_STATE_FILE="$TMP_SUB/cfg_rt/sing-box-variant" \
 ROUTEX_SERVICE_INIT="$TMP_SUB/cfg_bin/routex-init" \
 ROUTEX_TEST_VALID_CONFIG="$REPO_ROOT/routex/files/etc/config/routex" \
 	ucode -L "$LIB_DIR" "$TMP_SUB/check_config_recovery.uc"
@@ -1611,16 +1613,22 @@ if (!ab.acquire_dir_lock(lock_dir)) {
 }
 ab.release_dir_lock(lock_dir, false);
 
-// 5. Parallel launch stress test (8 concurrent processes racing for the same lock)
+// 5. Parallel launch stress test (8 concurrent processes racing for the same lock with start barrier)
 let race_lock = tmp_dir + "/lock_adblock_run/jobs/race.lock.d";
 let winners_file = tmp_dir + "/lock_race_winners.txt";
+let ready_dir = tmp_dir + "/lock_race_ready";
+let go_file = tmp_dir + "/lock_race_go";
 fs.unlink(winners_file);
+fs.unlink(go_file);
+system("rm -rf " + ab.shell_quote(ready_dir) + " && mkdir -p " + ab.shell_quote(ready_dir));
 let cmd = "";
 for (let i = 0; i < 8; i++) {
-	cmd += "(ucode -L " + ab.shell_quote(lib_dir) + " -e 'let ab=require(\"adblock.common\"); if(ab.acquire_dir_lock(" + sprintf("%J", race_lock) + ")){ sleep(300); let f=require(\"fs\").open(" + sprintf("%J", winners_file) + ",\"a\"); f.write(\"W\\n\"); f.close(); ab.release_dir_lock(" + sprintf("%J", race_lock) + ",false); }') & ";
+	let ready_mark = ready_dir + "/" + i;
+	cmd += "(ucode -L " + ab.shell_quote(lib_dir) + " -e 'let fs=require(\"fs\"), ab=require(\"adblock.common\"); fs.writefile(" + sprintf("%J", ready_mark) + ",\"1\"); for(let w=0;w<400 && !fs.stat(" + sprintf("%J", go_file) + ");w++) sleep(25); if(ab.acquire_dir_lock(" + sprintf("%J", race_lock) + ")){ sleep(500); let f=fs.open(" + sprintf("%J", winners_file) + ",\"a\"); f.write(\"W\\n\"); f.close(); ab.release_dir_lock(" + sprintf("%J", race_lock) + ",false); }') & ";
 }
-cmd += "wait";
+cmd += "t=0; while [ $t -lt 200 ]; do cnt=$(ls " + ab.shell_quote(ready_dir) + " 2>/dev/null | wc -l); [ \"$cnt\" -ge 8 ] && break; sleep 0.05 2>/dev/null || sleep 1; t=$((t+1)); done; : > " + ab.shell_quote(go_file) + "; wait";
 system(cmd);
+system("rm -rf " + ab.shell_quote(ready_dir) + " " + ab.shell_quote(go_file));
 let winners_raw = ab.trim_str(fs.readfile(winners_file) || "");
 let winners = winners_raw == "" ? [] : split(winners_raw, "\n");
 if (length(winners) != 1) {
@@ -3380,3 +3388,739 @@ fi
 
 rm -rf "$TMP_ACT_REG"
 echo "[PASS] action.uc 3.2.21 regressions (command_capture, two-stage pipe, stopped-core RouteXTable/DNS cleanup, ByeDPI -r1, zapret/zapret2 post-install/post-rm exit 1, temp cleanup) verified"
+
+# ==============================================================================
+# Legiz built-in community lists: registration, kinds, config generation,
+# DNS exclusion for subnets-only lists, validator, and ruleset cache lifecycle
+# ==============================================================================
+echo "[*] Checking Legiz built-in community lists (registration, kinds, generator, validator, cache)..."
+TMP_LEGIZ=$(mktemp -d /tmp/routex-legiz-test.XXXXXX)
+trap 'rm -rf "${TMP_SUB:-}" "${TMP_LEGIZ:-}" "${TMP_REG:-}" "${TMP_CR:-}"' EXIT INT TERM
+mkdir -p "$TMP_LEGIZ/uci_cfg" "$TMP_LEGIZ/rulesets" "$TMP_LEGIZ/subs" "$TMP_LEGIZ/cache" "$TMP_LEGIZ/mockbin" "$TMP_LEGIZ/state"
+
+cat >"$TMP_LEGIZ/mockbin/df" <<'EOF'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'tmpfs 65536 1024 64512 2%% /tmp\n'
+EOF
+chmod +x "$TMP_LEGIZ/mockbin/df"
+
+cat >"$TMP_LEGIZ/mockbin/sing-box" <<'EOF'
+#!/bin/sh
+if [ "$1" = "rule-set" ] && [ "$2" = "decompile" ]; then
+	src="$3"
+	out=""
+	shift 3
+	while [ $# -gt 0 ]; do
+		if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+		shift
+	done
+	[ -s "$src" ] || exit 1
+	head -c 3 "$src" | grep -q '^SRS$' || exit 1
+	[ -n "$out" ] && printf '{"version":3,"rules":[]}\n' >"$out"
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "$TMP_LEGIZ/mockbin/sing-box"
+ln -sf "$TMP_LEGIZ/mockbin/sing-box" "$TMP_LEGIZ/mockbin/tachyon-core"
+
+cat >"$TMP_LEGIZ/mockbin/curl" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+write_out=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--output|-o) out="$2"; shift 2 ;;
+		--write-out|-w) write_out="$2"; shift 2 ;;
+		--connect-timeout|--max-time|--max-filesize|--proxy|--noproxy) shift 2 ;;
+		http://*|https://*) url="$1"; shift ;;
+		*) shift ;;
+	esac
+done
+state_dir="$MOCK_LEGIZ_STATE"
+if [ -f "$state_dir/fail_rkn" ] && printf '%s' "$url" | grep -q 'rknasnblock\.srs'; then
+	[ -n "$write_out" ] && printf '000'
+	exit 28
+fi
+ver="v1"
+[ -f "$state_dir/version" ] && ver=$(cat "$state_dir/version")
+printf 'SRS-%s-%s\n' "$ver" "$url" >"$out"
+[ -n "$write_out" ] && printf '200'
+exit 0
+EOF
+chmod +x "$TMP_LEGIZ/mockbin/curl"
+
+cat >"$TMP_LEGIZ/uci_cfg/routex" <<'EOF'
+config settings 'settings'
+	option dns_type 'udp'
+	option dns_server '8.8.8.8'
+	option bootstrap_dns_server '8.8.8.8'
+	option dns_rewrite_ttl '60'
+	option update_interval '1d'
+	option config_path '/tmp/sing-box-legiz.json'
+	option cache_path '/tmp/sing-box-legiz-cache.db'
+	option log_level 'warn'
+	list source_network_interfaces 'br-lan'
+
+config section 'main'
+	option enabled '1'
+	option action 'bypass'
+	list community_lists 'github'
+	list community_lists 'legiz_ru_bundle'
+	list community_lists 'legiz_rknasnblock'
+	list community_lists 'legiz_discord_voice'
+
+config section 'sec_domains'
+	option enabled '1'
+	option action 'bypass'
+	list community_lists 'russia_inside'
+	list community_lists 'legiz_no_russia_hosts'
+
+config section 'dns_ok'
+	option enabled '1'
+	option action 'dns'
+	option dns_type 'udp'
+	option dns_server '1.1.1.1'
+	list community_lists 'legiz_no_russia_hosts'
+EOF
+
+cat >"$TMP_LEGIZ/test_legiz.uc" <<'EOF'
+let fs = require("fs");
+let constants = require("core.constants");
+let rulesets = require("singbox.rulesets");
+let cache = require("singbox.ruleset_cache");
+
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+
+// 1. Constants & registration
+let legiz_all = ["legiz_ru_bundle", "legiz_no_russia_hosts", "legiz_rknasnblock", "legiz_discord_voice"];
+for (let name in legiz_all) {
+	assert(index(constants.COMMUNITY_SERVICES, name) >= 0, "COMMUNITY_SERVICES missing " + name);
+	assert(rulesets.is_community(name) === true, "is_community false for " + name);
+	let meta = rulesets.community_metadata(name);
+	assert(meta != null && meta.url == rulesets.community_url(name), "metadata missing for " + name);
+}
+assert(index(constants.COMMUNITY_SUBNETS_ONLY_SERVICES, "legiz_rknasnblock") >= 0, "SUBNETS_ONLY missing legiz_rknasnblock");
+assert(index(constants.COMMUNITY_SUBNETS_ONLY_SERVICES, "legiz_discord_voice") >= 0, "SUBNETS_ONLY missing legiz_discord_voice");
+
+// 2. Kinds & URLs
+assert(rulesets.community_kind("legiz_ru_bundle") == "domains", "legiz_ru_bundle must be domains");
+assert(rulesets.community_kind("legiz_no_russia_hosts") == "domains", "legiz_no_russia_hosts must be domains");
+assert(rulesets.community_kind("legiz_rknasnblock") == "subnets", "legiz_rknasnblock must be subnets");
+assert(rulesets.community_kind("legiz_discord_voice") == "subnets", "legiz_discord_voice must be subnets");
+assert(rulesets.is_community_subnets_only("legiz_ru_bundle") === false, "legiz_ru_bundle not subnets-only");
+assert(rulesets.is_community_subnets_only("legiz_no_russia_hosts") === false, "legiz_no_russia_hosts not subnets-only");
+assert(rulesets.is_community_subnets_only("legiz_rknasnblock") === true, "legiz_rknasnblock must be subnets-only");
+assert(rulesets.is_community_subnets_only("legiz_discord_voice") === true, "legiz_discord_voice must be subnets-only");
+assert(rulesets.community_kind("russia_inside") == "domains", "existing russia_inside kind preserved");
+assert(rulesets.community_kind("discord") == "mixed", "existing discord kind preserved");
+assert(rulesets.community_url("legiz_ru_bundle") == "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main/ru-bundle.srs", "ru-bundle url");
+assert(rulesets.community_url("legiz_no_russia_hosts") == "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main/no-russia-hosts.srs", "no-russia-hosts url");
+assert(rulesets.community_url("legiz_rknasnblock") == "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main/rknasnblock.srs", "rknasnblock url");
+assert(rulesets.community_url("legiz_discord_voice") == "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main/discord-voice-ip-list.srs", "discord-voice url");
+
+// 3. Generated sing-box config checks
+let cfg_path = getenv("MOCK_LEGIZ_CFG");
+let cfg = json(fs.readfile(cfg_path));
+assert(type(cfg) == "object" && type(cfg.route) == "object" && type(cfg.dns) == "object", "generated config valid");
+
+let rs_by_tag = {};
+for (let rs in cfg.route.rule_set || [])
+	rs_by_tag[rs.tag] = rs;
+
+for (let name in ["github", "legiz_ru_bundle", "legiz_rknasnblock", "legiz_discord_voice"]) {
+	let tag = "main-" + name + "-community-ruleset";
+	assert(rs_by_tag[tag] != null, "route.rule_set missing " + tag);
+	assert(rs_by_tag[tag].url == rulesets.community_url(name), "wrong url for " + tag);
+}
+for (let name in ["russia_inside", "legiz_no_russia_hosts"]) {
+	let tag = "sec_domains-" + name + "-community-ruleset";
+	assert(rs_by_tag[tag] != null, "route.rule_set missing " + tag);
+	assert(rs_by_tag[tag].url == rulesets.community_url(name), "wrong url for " + tag);
+}
+
+function collect_rule_set_tags(rules) {
+	let found = {};
+	for (let r in rules || []) {
+		let rs = r.rule_set;
+		if (type(rs) == "string") found[rs] = true;
+		else if (type(rs) == "array") for (let t in rs) found[t] = true;
+	}
+	return found;
+}
+
+let route_tags = collect_rule_set_tags(cfg.route.rules);
+let dns_tags = collect_rule_set_tags(cfg.dns.rules);
+
+for (let name in ["github", "legiz_ru_bundle", "legiz_rknasnblock", "legiz_discord_voice"])
+	assert(route_tags["main-" + name + "-community-ruleset"] === true, "route.rules missing " + name);
+for (let name in ["russia_inside", "legiz_no_russia_hosts"])
+	assert(route_tags["sec_domains-" + name + "-community-ruleset"] === true, "route.rules missing sec_domains " + name);
+
+assert(dns_tags["main-github-community-ruleset"] === true, "dns.rules missing github");
+assert(dns_tags["main-legiz_ru_bundle-community-ruleset"] === true, "dns.rules missing legiz_ru_bundle");
+assert(dns_tags["sec_domains-russia_inside-community-ruleset"] === true, "dns.rules missing russia_inside");
+assert(dns_tags["sec_domains-legiz_no_russia_hosts-community-ruleset"] === true, "dns.rules missing legiz_no_russia_hosts");
+assert(dns_tags["dns_ok-legiz_no_russia_hosts-community-ruleset"] === true, "dns.rules missing dns_ok legiz_no_russia_hosts");
+
+// IP-only lists MUST NEVER appear in dns.rules
+for (let tag in keys(dns_tags)) {
+	assert(index(tag, "legiz_rknasnblock") < 0, "legiz_rknasnblock leaked into dns.rules: " + tag);
+	assert(index(tag, "legiz_discord_voice") < 0, "legiz_discord_voice leaked into dns.rules: " + tag);
+}
+
+// 4. Cache refresh, unreachable source keeps previous snapshot, re-update updates snapshot
+let state_dir = getenv("MOCK_LEGIZ_STATE");
+let events = [];
+assert(cache.refresh(cfg, null, (e) => push(events, e)) === true, "initial cache refresh failed");
+assert(length(events) == 0, "unexpected errors on initial cache refresh");
+
+cache.apply(cfg, "1.14.0");
+let rkn_rule = rs_by_tag["main-legiz_rknasnblock-community-ruleset"];
+assert(rkn_rule.initial_path != null && fs.stat(rkn_rule.initial_path) != null, "initial_path missing for rknasnblock");
+let v1_bytes = fs.readfile(rkn_rule.initial_path);
+assert(index(v1_bytes, "SRS-v1-") == 0, "unexpected v1 cached content");
+
+// Simulate unreachable URL for rknasnblock -> previous snapshot MUST be preserved
+fs.writefile(state_dir + "/fail_rkn", "1");
+fs.writefile(state_dir + "/version", "v2");
+events = [];
+assert(cache.refresh(cfg, null, (e) => push(events, e)) === false, "refresh should fail when URL unreachable");
+let rkn_fail = filter(events, (e) => index(e.tag, "legiz_rknasnblock") >= 0);
+assert(length(rkn_fail) == 1 && rkn_fail[0].previous_snapshot == "kept", "expected previous_snapshot=kept on failure");
+assert(fs.readfile(rkn_rule.initial_path) == v1_bytes, "previous cached file was altered on download failure");
+
+// Re-apply cache still uses preserved snapshot
+delete rkn_rule.initial_path;
+cache.apply(cfg, "1.14.0");
+assert(rkn_rule.initial_path != null && fs.readfile(rkn_rule.initial_path) == v1_bytes, "cache reuse failed after unreachable refresh");
+
+// URL recovers -> re-update replaces snapshot atomically
+fs.unlink(state_dir + "/fail_rkn");
+events = [];
+assert(cache.refresh(cfg, null, (e) => push(events, e)) === true, "recovery cache refresh failed");
+assert(index(fs.readfile(rkn_rule.initial_path), "SRS-v2-") == 0, "cache did not update to v2 after recovery");
+
+print("LEGIZ_SUITE_OK\n");
+EOF
+
+ROUTEX_UCI_CONFIG_DIR="$TMP_LEGIZ/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/config/validator.uc" validate-runtime
+
+SB_VARIANT_STATE_FILE="$TMP_LEGIZ/state/sing-box-variant" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_LEGIZ/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/singbox/generator.uc" generate-config \
+	"$TMP_LEGIZ/sing-box.json" "$TMP_LEGIZ/rulesets" "$TMP_LEGIZ/subs" "" "1" "1.14.0"
+
+PATH="$TMP_LEGIZ/mockbin:$PATH" \
+SB_VARIANT_STATE_FILE="$TMP_LEGIZ/state/sing-box-variant" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_LEGIZ/uci_cfg" \
+ROUTEX_RULESET_CACHE_DIR="$TMP_LEGIZ/cache" \
+MOCK_LEGIZ_CFG="$TMP_LEGIZ/sing-box.json" \
+MOCK_LEGIZ_STATE="$TMP_LEGIZ/state" \
+	ucode -L "$LIB_DIR" "$TMP_LEGIZ/test_legiz.uc" | grep -q '^LEGIZ_SUITE_OK$'
+
+# Validator MUST reject subnets-only Legiz lists on DNS sections
+for bad_list in legiz_rknasnblock legiz_discord_voice; do
+	cat >"$TMP_LEGIZ/uci_cfg/routex" <<EOF
+config settings 'settings'
+	option dns_type 'udp'
+	option dns_server '8.8.8.8'
+	option bootstrap_dns_server '8.8.8.8'
+	option dns_rewrite_ttl '60'
+	option update_interval '1d'
+	option config_path '/tmp/sing-box-legiz.json'
+	option cache_path '/tmp/sing-box-legiz-cache.db'
+	option log_level 'warn'
+	list source_network_interfaces 'br-lan'
+
+config section 'dns_bad'
+	option enabled '1'
+	option action 'dns'
+	option dns_type 'udp'
+	option dns_server '1.1.1.1'
+	list community_lists '$bad_list'
+EOF
+	if ROUTEX_UCI_CONFIG_DIR="$TMP_LEGIZ/uci_cfg" \
+		ucode -L "$LIB_DIR" "$LIB_DIR/config/validator.uc" validate-runtime >/dev/null 2>&1; then
+		echo "[FAIL] validator.uc accepted subnets-only list '$bad_list' in DNS section" >&2
+		exit 1
+	fi
+done
+
+rm -rf "$TMP_LEGIZ"
+echo "[PASS] Legiz built-in community lists (registration, kinds, generator, DNS exclusion, validator, cache/unreachable/re-update) verified"
+
+# ==============================================================================
+# Regional community lists switching, deduplication, UCI preservation & migration
+# ==============================================================================
+echo "[*] Checking regional community list switching, deduplication, UCI preservation, and migration..."
+TMP_REG=$(mktemp -d /tmp/routex-regional-test.XXXXXX)
+mkdir -p "$TMP_REG/uci_cfg" "$TMP_REG/rulesets" "$TMP_REG/subs"
+
+cat >"$TMP_REG/uci_cfg/routex" <<'EOF'
+config settings 'settings'
+	option config_version '1.0.6'
+	option dns_type 'udp'
+	option dns_server '8.8.8.8'
+	option bootstrap_dns_server '8.8.8.8'
+	option dns_rewrite_ttl '60'
+	option update_interval '1d'
+	option config_path '/tmp/sing-box-reg.json'
+	option cache_path '/tmp/sing-box-reg-cache.db'
+	option log_level 'warn'
+	list source_network_interfaces 'br-lan'
+
+config section 'empty_sec'
+	option enabled '1'
+	option action 'bypass'
+
+config section 'main'
+	option enabled '1'
+	option action 'bypass'
+	list community_lists 'russia_inside'
+	list community_lists 'legiz_no_russia_hosts'
+	list community_lists 'youtube'
+	list community_lists 'discord'
+	list rule_set 'https://example.com/custom.srs'
+
+config section 'legacy_dup'
+	option enabled '1'
+	option action 'bypass'
+	list community_lists 'russia_inside'
+	list community_lists 'legiz_ru_bundle'
+	list community_lists 'legiz_no_russia_hosts'
+	list community_lists 'youtube'
+	list community_lists 'discord'
+	list rule_set 'https://example.com/keep-me.srs'
+EOF
+
+cat >"$TMP_REG/test_regional.uc" <<'EOF'
+let fs = require("fs");
+let rulesets = require("singbox.rulesets");
+let rule = require("config.rule");
+let uci_core = require("core.uci");
+let migration = require("config.migration");
+
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+
+function has(arr, val) {
+	return type(arr) == "array" && index(arr, val) >= 0;
+}
+
+// 1. Bundle membership & regional list registry
+let reg_all = rulesets.regional_community_services();
+for (let r in ["russia_inside", "russia_outside", "ukraine_inside", "legiz_ru_bundle"]) {
+	assert(has(reg_all, r), "regional list missing: " + r);
+	assert(rulesets.is_regional_community(r) === true, "is_regional_community false: " + r);
+}
+let bundle = rulesets.bundle_included_lists("legiz_ru_bundle");
+assert(has(bundle, "legiz_no_russia_hosts"), "legiz_ru_bundle must include legiz_no_russia_hosts");
+assert(has(bundle, "youtube") && has(bundle, "geoblock"), "legiz_ru_bundle must include russia_inside sub-lists");
+assert(!has(bundle, "discord"), "legiz_ru_bundle must not include discord");
+
+// 2. Empty config -> select legiz_ru_bundle
+let r_empty = rule.switch_regional_community_list("empty_sec", "legiz_ru_bundle", "routex");
+assert(r_empty.ok === true, "empty_sec switch failed");
+assert(length(r_empty.active) == 1 && r_empty.active[0] == "legiz_ru_bundle", "empty_sec active mismatch: " + sprintf("%J", r_empty.active));
+assert(length(r_empty.disabled) == 0, "empty_sec should have no disabled lists");
+
+// 3. russia_inside + legiz_no_russia_hosts + youtube + discord -> legiz_ru_bundle
+let r1 = rule.switch_regional_community_list("main", "legiz_ru_bundle", "routex");
+assert(r1.ok === true, "russia_inside -> legiz_ru_bundle failed");
+assert(has(r1.active, "legiz_ru_bundle") && has(r1.active, "discord"), "active should keep legiz_ru_bundle + discord");
+assert(!has(r1.active, "russia_inside") && !has(r1.active, "legiz_no_russia_hosts") && !has(r1.active, "youtube"), "duplicates must be removed from active");
+assert(has(r1.disabled, "russia_inside") && has(r1.disabled, "legiz_no_russia_hosts") && has(r1.disabled, "youtube"), "disabled lists must be preserved in UCI");
+assert(r1.disabled_by == "legiz_ru_bundle", "disabled_by should be legiz_ru_bundle");
+
+// Verify custom rule_set URL untouched in UCI
+assert(uci_core.load("routex"), "reload uci");
+let sec_after_r1 = uci_core.get_all("routex", "main");
+assert(has(sec_after_r1.rule_set, "https://example.com/custom.srs"), "custom rule_set URL must not be changed");
+assert(has(sec_after_r1.community_lists_disabled, "legiz_no_russia_hosts"), "UCI must preserve community_lists_disabled");
+
+// 4. Idempotency: repeat selecting legiz_ru_bundle
+let r1_again = rule.switch_regional_community_list("main", "legiz_ru_bundle", "routex");
+assert(r1_again.ok === true, "repeat legiz_ru_bundle failed");
+assert(sprintf("%J", r1_again.active) == sprintf("%J", r1.active), "repeat active not idempotent");
+assert(sprintf("%J", r1_again.disabled) == sprintf("%J", r1.disabled), "repeat disabled not idempotent");
+
+// 5. Reverse switch: legiz_ru_bundle -> russia_inside (restores legiz_no_russia_hosts, keeps youtube disabled under russia_inside)
+let r2 = rule.switch_regional_community_list("main", "russia_inside", "routex");
+assert(r2.ok === true, "legiz_ru_bundle -> russia_inside failed");
+assert(has(r2.active, "russia_inside") && has(r2.active, "legiz_no_russia_hosts") && has(r2.active, "discord"), "reverse to russia_inside must restore legiz_no_russia_hosts");
+assert(!has(r2.active, "legiz_ru_bundle"), "legiz_ru_bundle must not stick after reverse switch");
+assert(has(r2.disabled, "youtube") && has(r2.disabled, "legiz_ru_bundle"), "youtube stays disabled under russia_inside");
+
+// 6. Switch: russia_outside -> legiz_ru_bundle -> russia_outside
+let r3a = rule.switch_regional_community_list("main", "russia_outside", "routex");
+assert(r3a.ok === true && has(r3a.active, "russia_outside") && has(r3a.active, "youtube") && has(r3a.active, "legiz_no_russia_hosts"), "switch to russia_outside must restore youtube and legiz_no_russia_hosts");
+assert(!has(r3a.active, "russia_inside") && !has(r3a.active, "legiz_ru_bundle"), "no stale regional list under russia_outside");
+
+let r3b = rule.switch_regional_community_list("main", "legiz_ru_bundle", "routex");
+assert(r3b.ok === true && has(r3b.active, "legiz_ru_bundle") && !has(r3b.active, "russia_outside") && !has(r3b.active, "legiz_no_russia_hosts") && !has(r3b.active, "youtube"), "russia_outside -> legiz_ru_bundle dedup");
+assert(has(r3b.disabled, "russia_outside") && has(r3b.disabled, "legiz_no_russia_hosts") && has(r3b.disabled, "youtube"), "russia_outside -> legiz_ru_bundle preserves disabled");
+
+let r3c = rule.switch_regional_community_list("main", "russia_outside", "routex");
+assert(r3c.ok === true && has(r3c.active, "russia_outside") && has(r3c.active, "legiz_no_russia_hosts") && has(r3c.active, "youtube") && !has(r3c.active, "legiz_ru_bundle"), "legiz_ru_bundle -> russia_outside restore");
+
+// 7. Switch: ukraine_inside -> legiz_ru_bundle -> ukraine_inside
+let r4a = rule.switch_regional_community_list("main", "ukraine_inside", "routex");
+assert(r4a.ok === true && has(r4a.active, "ukraine_inside") && has(r4a.active, "legiz_no_russia_hosts") && has(r4a.active, "youtube") && !has(r4a.active, "russia_outside"), "switch to ukraine_inside");
+
+let r4b = rule.switch_regional_community_list("main", "legiz_ru_bundle", "routex");
+assert(r4b.ok === true && has(r4b.active, "legiz_ru_bundle") && !has(r4b.active, "ukraine_inside") && !has(r4b.active, "legiz_no_russia_hosts"), "ukraine_inside -> legiz_ru_bundle");
+
+let r4c = rule.switch_regional_community_list("main", "ukraine_inside", "routex");
+assert(r4c.ok === true && has(r4c.active, "ukraine_inside") && has(r4c.active, "legiz_no_russia_hosts") && has(r4c.active, "youtube") && !has(r4c.active, "legiz_ru_bundle"), "legiz_ru_bundle -> ukraine_inside restore");
+
+// Leave main on legiz_ru_bundle for generator verification
+let r_final = rule.switch_regional_community_list("main", "legiz_ru_bundle", "routex");
+assert(r_final.ok === true, "final switch to legiz_ru_bundle");
+
+// 8. Migration of legacy config with overlapping regional/bundle lists (idempotent, preserves UCI disabled & custom rule_set)
+assert(migration.main(["migrate"]) == 0, "migration failed");
+assert(uci_core.load("routex"), "reload uci after migration");
+let leg = uci_core.get_all("routex", "legacy_dup");
+assert(has(leg.community_lists, "legiz_ru_bundle") && has(leg.community_lists, "discord"), "migrated legacy_dup active");
+assert(!has(leg.community_lists, "russia_inside") && !has(leg.community_lists, "legiz_no_russia_hosts") && !has(leg.community_lists, "youtube"), "migrated legacy_dup removed duplicates from active");
+assert(has(leg.community_lists_disabled, "russia_inside") && has(leg.community_lists_disabled, "legiz_no_russia_hosts") && has(leg.community_lists_disabled, "youtube"), "migrated legacy_dup preserved disabled in UCI");
+assert(has(leg.rule_set, "https://example.com/keep-me.srs"), "migration preserved custom rule_set URL");
+assert(migration.main(["migrate"]) == 0, "second migration must be idempotent");
+
+print("REGIONAL_SUITE_OK\n");
+EOF
+
+ROUTEX_UCI_CONFIG_DIR="$TMP_REG/uci_cfg" \
+	ucode -L "$LIB_DIR" "$TMP_REG/test_regional.uc" | grep -q '^REGIONAL_SUITE_OK$'
+
+ROUTEX_UCI_CONFIG_DIR="$TMP_REG/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/config/validator.uc" validate-runtime
+
+SB_VARIANT_STATE_FILE="$TMP_REG/sing-box-variant" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_REG/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/singbox/generator.uc" generate-config \
+	"$TMP_REG/sing-box.json" "$TMP_REG/rulesets" "$TMP_REG/subs" "" "1" "1.14.0"
+
+cat >"$TMP_REG/check_gen.uc" <<'EOF'
+let fs = require("fs");
+let cfg = json(fs.readfile(getenv("TMP_REG_CFG")));
+let seen_tags = {};
+for (let rs in cfg.route.rule_set || []) {
+	if (seen_tags[rs.tag]) {
+		warn("DUPLICATE rule_set tag: " + rs.tag + "\n");
+		exit(1);
+	}
+	seen_tags[rs.tag] = true;
+}
+if (!seen_tags["main-legiz_ru_bundle-community-ruleset"]) {
+	warn("Missing main-legiz_ru_bundle-community-ruleset\n");
+	exit(1);
+}
+if (seen_tags["main-legiz_no_russia_hosts-community-ruleset"] || seen_tags["main-russia_inside-community-ruleset"]) {
+	warn("Disabled/duplicate community list leaked into route.rule_set\n");
+	exit(1);
+}
+print("REGIONAL_GEN_OK\n");
+EOF
+TMP_REG_CFG="$TMP_REG/sing-box.json" ucode "$TMP_REG/check_gen.uc" | grep -q '^REGIONAL_GEN_OK$'
+
+rm -rf "$TMP_REG"
+echo "[PASS] Regional community list switching, deduplication, UCI preservation, migration, and generator verified"
+
+# ==============================================================================
+# Custom rule-set URLs (custom_rulesets_enabled + custom_rulesets):
+# format detection (SRS/JSON/plain/extensionless/HTML/corrupt), prefixes,
+# IPv4/IPv6 CIDR, split domains/subnets, partial/all failure, cache preservation,
+# atomic publish, DNS exclusion, and toggle off keeping UCI URLs
+# ==============================================================================
+echo "[*] Checking custom_rulesets_enabled and custom_rulesets (formats, split, validation, cache, generator)..."
+TMP_CR=$(mktemp -d /tmp/routex-custom-rs-test.XXXXXX)
+mkdir -p "$TMP_CR/uci_cfg" "$TMP_CR/rulesets" "$TMP_CR/subs" "$TMP_CR/mockbin" "$TMP_CR/state"
+
+cat >"$TMP_CR/mockbin/sing-box" <<'EOF'
+#!/bin/sh
+if [ "$1" = "rule-set" ] && [ "$2" = "decompile" ]; then
+	src="$3"
+	out=""
+	shift 3
+	while [ $# -gt 0 ]; do
+		if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+		shift
+	done
+	[ -s "$src" ] || exit 1
+	head -c 3 "$src" | grep -q '^SRS$' || exit 1
+	cat >"$out" <<'JSON'
+{"version":3,"rules":[{"domain_suffix":["srs-domain.example"],"ip_cidr":["198.51.100.0/24","2001:db8:abcd::/48"]},{"process_name":["curl"],"domain":["ignored-proc.example"]},{"invert":true,"domain":["ignored-invert.example"]}]}
+JSON
+	exit 0
+fi
+if [ "$1" = "rule-set" ] && [ "$2" = "match" ]; then
+	# -f source <file> <probe>
+	shift 2
+	[ "$1" = "-f" ] && shift 2
+	file="$1"
+	[ -s "$file" ] || exit 1
+	printf '%s\n' "$file" >>"$MOCK_CR_STATE/match_calls.log"
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "$TMP_CR/mockbin/sing-box"
+ln -sf "$TMP_CR/mockbin/sing-box" "$TMP_CR/mockbin/tachyon-core"
+
+cat >"$TMP_CR/uci_cfg/routex" <<'EOF'
+config settings 'settings'
+	option config_version '1.0.6'
+	option dns_type 'udp'
+	option dns_server '8.8.8.8'
+	option bootstrap_dns_server '8.8.8.8'
+	option dns_rewrite_ttl '60'
+	option update_interval '1d'
+	option config_path '/tmp/sing-box-cr.json'
+	option cache_path '/tmp/sing-box-cr-cache.db'
+	option log_level 'warn'
+	list source_network_interfaces 'br-lan'
+
+config section 'sec_on'
+	option enabled '1'
+	option action 'bypass'
+	option custom_rulesets_enabled '1'
+	list custom_rulesets 'https://example.org/a.srs'
+	list custom_rulesets 'https://example.org/b.json'
+	list custom_rulesets 'https://example.org/c.lst'
+	list custom_rulesets 'https://example.org/d.txt'
+	list custom_rulesets 'https://example.org/noext-srs'
+	list custom_rulesets 'https://example.org/noext-json'
+	list custom_rulesets 'https://example.org/noext-plain'
+
+config section 'sec_off'
+	option enabled '1'
+	option action 'bypass'
+	option custom_rulesets_enabled '0'
+	list custom_rulesets 'https://example.org/saved-when-off.srs'
+	list domain_suffix 'keep.example'
+
+config section 'sec_dns'
+	option enabled '1'
+	option action 'dns'
+	option dns_type 'udp'
+	option dns_server '1.1.1.1'
+	option custom_rulesets_enabled '1'
+	list custom_rulesets 'https://example.org/c.lst'
+EOF
+
+cat >"$TMP_CR/test_cr.uc" <<'EOF'
+let fs = require("fs");
+let custom_rs = require("routing.custom_rulesets");
+let connections = require("config.connections");
+let uci_core = require("core.uci");
+
+function assert(cond, msg) {
+	if (!cond) {
+		warn("ASSERTION FAILED: " + msg + "\n");
+		exit(1);
+	}
+}
+
+let folder = getenv("MOCK_CR_RULESETS");
+let state = getenv("MOCK_CR_STATE");
+
+// 1. Toggle on/off & UCI preservation when disabled
+assert(uci_core.load("routex"), "load uci");
+let s_on = uci_core.get_all("routex", "sec_on");
+let s_off = uci_core.get_all("routex", "sec_off");
+assert(connections.custom_rulesets_enabled(s_on) === true, "sec_on enabled");
+assert(length(connections.active_custom_rulesets(s_on)) == 7, "sec_on has 7 active urls");
+assert(connections.custom_rulesets_enabled(s_off) === false, "sec_off disabled");
+assert(length(connections.active_custom_rulesets(s_off)) == 0, "sec_off has 0 active urls");
+assert(length(connections.custom_rulesets(s_off)) == 1 && connections.custom_rulesets(s_off)[0] == "https://example.org/saved-when-off.srs", "sec_off keeps saved URL in UCI");
+
+// 2. Mock fixtures for all formats (SRS, JSON, .lst, .txt, extensionless SRS/JSON/plain, HTML, corrupt JSON)
+let fixtures = {
+	"https://example.org/a.srs": "SRS-binary-payload-1",
+	"https://example.org/b.json": '{"version":3,"rules":[{"domain":["json-exact.example"],"ip_cidr":["10.10.0.0/16"]},{"type":"logical","mode":"or","rules":[{"domain_suffix":["or-child.example"]}]},{"type":"logical","mode":"and","rules":[{"domain":["and-ignored.example"]}]}]}',
+	"https://example.org/c.lst": "# comment\nfull:full.example.org\ndomain:dom.example.org\nkeyword:kwpart\nregex:^re-one\\.example$\nregexp:^re-two\\.example$\n203.0.113.10\n203.0.113.0/24\n2001:db8::1\n2001:db8:1::/48\n",
+	"https://example.org/d.txt": "plain-txt.example.org // inline comment\n192.0.2.0/24 # cidr comment\n",
+	"https://example.org/noext-srs": "SRS-binary-noext",
+	"https://example.org/noext-json": '{"version":3,"rules":[{"domain_suffix":["noext-json.example"]}]}',
+	"https://example.org/noext-plain": "noext-plain.example.org\n",
+	"https://example.org/html-200": "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>",
+	"https://example.org/corrupt.json": '{"version":3,"rules":[BROKEN',
+	"https://example.org/bad-schema.json": '{"foo":"bar"}'
+};
+
+let dl_ok = function(url, dest) {
+	if (fixtures[url] == null)
+		return false;
+	return fs.writefile(dest, fixtures[url]) != null;
+};
+
+// 3. Full import with all 7 valid URLs (including .srs, .json, .lst, .txt, extensionless)
+let res1 = custom_rs.import_for_section("sec_on", connections.active_custom_rulesets(s_on), {
+	ruleset_folder: folder,
+	include_subnets: true,
+	download_fn: dl_ok
+});
+assert(res1.ok === true && res1.published === true && res1.succeeded == 7 && res1.failed == 0, "import all 7 valid URLs failed: " + sprintf("%J", res1));
+assert(res1.core_checked === true, "expected sing-box rule-set match check");
+assert(fs.stat(folder + "/sec_on-custom-domains-ruleset.json") != null, "missing custom domains file");
+assert(fs.stat(folder + "/sec_on-custom-subnets-ruleset.json") != null, "missing custom subnets file");
+
+let dom_raw = fs.readfile(folder + "/sec_on-custom-domains-ruleset.json");
+let sub_raw = fs.readfile(folder + "/sec_on-custom-subnets-ruleset.json");
+let dom_json = json(dom_raw);
+let sub_json = json(sub_raw);
+
+// Verify all prefixes, formats, and unsupported rule filtering
+let dom_str = sprintf("%J", dom_json);
+let sub_str = sprintf("%J", sub_json);
+for (let expected in ["srs-domain.example", "json-exact.example", "or-child.example", "full.example.org", "dom.example.org", "kwpart", "^re-one\\\\.example$", "^re-two\\\\.example$", "plain-txt.example.org", "noext-json.example", "noext-plain.example.org"])
+	assert(index(dom_str, expected) >= 0, "domains ruleset missing: " + expected);
+for (let forbidden in ["ignored-proc.example", "ignored-invert.example", "and-ignored.example", "ip_cidr"])
+	assert(index(dom_str, forbidden) < 0, "domains ruleset must not contain: " + forbidden);
+for (let cidr in ["198.51.100.0/24", "2001:db8:abcd::/48", "10.10.0.0/16", "203.0.113.10/32", "203.0.113.0/24", "2001:db8::1/128", "2001:db8:1::/48", "192.0.2.0/24"])
+	assert(index(sub_str, cidr) >= 0, "subnets ruleset missing CIDR: " + cidr);
+
+// Verify atomic publish left no .tmp files
+for (let f in fs.lsdir(folder) || [])
+	assert(index(f, ".tmp.") < 0, "leftover temp file after atomic publish: " + f);
+
+// 4. Partial failure (HTML 200 + corrupt JSON + unreachable + 1 valid) must NOT block valid URL
+let res_partial = custom_rs.import_for_section("sec_partial", [
+	"https://example.org/html-200",
+	"https://example.org/corrupt.json",
+	"https://example.org/bad-schema.json",
+	"https://example.org/unreachable.lst",
+	"https://example.org/d.txt"
+], {
+	ruleset_folder: folder,
+	include_subnets: true,
+	download_fn: dl_ok
+});
+assert(res_partial.published === true && res_partial.succeeded == 1 && res_partial.failed == 4, "partial import should publish valid URL despite 4 failures");
+assert(index(fs.readfile(folder + "/sec_partial-custom-domains-ruleset.json"), "plain-txt.example.org") >= 0, "partial valid domain missing");
+
+// 5. All URLs failing MUST preserve previous cache files untouched!
+let res_all_fail = custom_rs.import_for_section("sec_on", [
+	"https://example.org/html-200",
+	"https://example.org/corrupt.json",
+	"https://example.org/unreachable.lst"
+], {
+	ruleset_folder: folder,
+	include_subnets: true,
+	download_fn: dl_ok
+});
+assert(res_all_fail.ok === false && res_all_fail.kept_previous === true && res_all_fail.succeeded == 0, "all-fail must report kept_previous");
+assert(fs.readfile(folder + "/sec_on-custom-domains-ruleset.json") == dom_raw, "previous custom domains file was overwritten on all-fail");
+assert(fs.readfile(folder + "/sec_on-custom-subnets-ruleset.json") == sub_raw, "previous custom subnets file was overwritten on all-fail");
+
+// 6. DNS section ignores subnets (no subnets file created)
+let res_dns = custom_rs.import_for_section("sec_dns", ["https://example.org/c.lst"], {
+	ruleset_folder: folder,
+	include_subnets: false,
+	download_fn: dl_ok
+});
+assert(res_dns.ok === true && fs.stat(folder + "/sec_dns-custom-domains-ruleset.json") != null, "dns section custom domains missing");
+assert(fs.stat(folder + "/sec_dns-custom-subnets-ruleset.json") == null, "dns section must not create custom subnets file");
+
+// 7. Generated sing-box config checks:
+// - sec_on has custom-domains in dns.rules + route.rules, custom-subnets ONLY in route.rules (NEVER in dns.rules)
+// - sec_off has NEITHER custom rule-set
+// - sec_dns has ONLY custom-domains in dns.rules, NO custom-subnets
+let cfg = json(fs.readfile(getenv("MOCK_CR_CFG")));
+function collect_rs(rules) {
+	let out = {};
+	for (let r in rules || []) {
+		let rs = r.rule_set;
+		if (type(rs) == "string") out[rs] = true;
+		else if (type(rs) == "array") for (let t in rs) out[t] = true;
+	}
+	return out;
+}
+let route_rs = collect_rs(cfg.route.rules);
+let dns_rs = collect_rs(cfg.dns.rules);
+
+assert(route_rs["sec_on-custom-domains-ruleset"] === true, "route.rules missing sec_on custom domains");
+assert(route_rs["sec_on-custom-subnets-ruleset"] === true, "route.rules missing sec_on custom subnets");
+assert(dns_rs["sec_on-custom-domains-ruleset"] === true, "dns.rules missing sec_on custom domains");
+assert(dns_rs["sec_on-custom-subnets-ruleset"] == null, "sec_on custom subnets leaked into dns.rules!");
+
+assert(route_rs["sec_off-custom-domains-ruleset"] == null && route_rs["sec_off-custom-subnets-ruleset"] == null, "sec_off disabled custom rulesets must not appear in route.rules");
+assert(dns_rs["sec_off-custom-domains-ruleset"] == null, "sec_off disabled custom rulesets must not appear in dns.rules");
+
+assert(dns_rs["sec_dns-custom-domains-ruleset"] === true, "dns.rules missing sec_dns custom domains");
+assert(dns_rs["sec_dns-custom-subnets-ruleset"] == null && route_rs["sec_dns-custom-subnets-ruleset"] == null, "sec_dns must not have custom subnets");
+
+print("CUSTOM_RULESETS_SUITE_OK\n");
+EOF
+
+ROUTEX_UCI_CONFIG_DIR="$TMP_CR/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/config/validator.uc" validate-runtime
+
+ROUTEX_UCI_CONFIG_DIR="$TMP_CR/uci_cfg" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/singbox/generator.uc" generate-config \
+	"$TMP_CR/sing-box.json" "$TMP_CR/rulesets" "$TMP_CR/subs" "" "1" "1.14.0"
+
+SB_VARIANT_STATE_FILE="$TMP_CR/sing-box-variant" \
+PATH="$TMP_CR/mockbin:$PATH" \
+ROUTEX_UCI_CONFIG_DIR="$TMP_CR/uci_cfg" \
+MOCK_CR_RULESETS="$TMP_CR/rulesets" \
+MOCK_CR_STATE="$TMP_CR/state" \
+MOCK_CR_CFG="$TMP_CR/sing-box.json" \
+	ucode -L "$LIB_DIR" "$TMP_CR/test_cr.uc" | grep -q '^CUSTOM_RULESETS_SUITE_OK$'
+
+rm -rf "$TMP_CR"
+echo "[PASS] Custom rule-set URLs (formats, prefixes, IPv4/IPv6 CIDR, HTML/corrupt rejection, partial/all failure, cache, atomic publish, DNS exclusion) verified"
+
+# ==============================================================================
+# Streaming nftables loader (BusyBox awk -> nft -f - stdin, 57k+ CIDR,
+# IPv4/IPv6, block_leaks guard mirror, zero E2BIG, rollback)
+# ==============================================================================
+echo "[*] Checking streaming nftables batch loader under OpenWrt BusyBox awk & ucode..."
+sh "$(dirname "$0")/test_nft_streaming.sh"
+
+TMP_NFT_UC=$(mktemp -d /tmp/routex-nft-uc-test.XXXXXX)
+mkdir -p "$TMP_NFT_UC/mockbin" "$TMP_NFT_UC/state"
+cat >"$TMP_NFT_UC/mockbin/nft" <<'EOF'
+#!/bin/sh
+state="$MOCK_NFT_UC_STATE"
+printf '%s\n' "$*" >>"$state/calls.log"
+if [ "$1" = "list" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "RouteXGuard" ]; then
+	exit 0
+fi
+[ "$1" = "-f" ] && [ "$2" = "-" ] || exit 99
+cat >>"$state/stdin.nft"
+exit 0
+EOF
+chmod +x "$TMP_NFT_UC/mockbin/nft"
+printf '198.51.100.0/24\n2001:db8::/48\n' >"$TMP_NFT_UC/mixed.lst"
+
+PATH="$TMP_NFT_UC/mockbin:$PATH" \
+ROUTEX_LIB="$LIB_DIR" \
+ROUTEX_BLOCK_LEAKS=1 \
+ROUTEX_GUARD_TABLE="RouteXGuard" \
+ROUTEX_GUARD_SET4="guard_subnets" \
+ROUTEX_GUARD_SET6="guard_subnets6" \
+MOCK_NFT_UC_STATE="$TMP_NFT_UC/state" \
+	ucode -L "$LIB_DIR" "$LIB_DIR/nft/apply.uc" nft-add-file-chunks-to-family-sets \
+	"$TMP_NFT_UC/mixed.lst" RouteXTable routex_subnets routex_subnets6 ips "" 1000
+
+grep -q 'add element inet RouteXTable routex_subnets { 198.51.100.0/24 }' "$TMP_NFT_UC/state/stdin.nft" || { echo "[FAIL] apply.uc missing IPv4 stream" >&2; exit 1; }
+grep -q 'add element inet RouteXGuard guard_subnets { 198.51.100.0/24 }' "$TMP_NFT_UC/state/stdin.nft" || { echo "[FAIL] apply.uc missing IPv4 guard mirror" >&2; exit 1; }
+grep -q 'add element inet RouteXTable routex_subnets6 { 2001:db8::/48 }' "$TMP_NFT_UC/state/stdin.nft" || { echo "[FAIL] apply.uc missing IPv6 stream" >&2; exit 1; }
+grep -q 'add element inet RouteXGuard guard_subnets6 { 2001:db8::/48 }' "$TMP_NFT_UC/state/stdin.nft" || { echo "[FAIL] apply.uc missing IPv6 guard mirror" >&2; exit 1; }
+rm -rf "$TMP_NFT_UC"
+echo "[PASS] nft/apply.uc streaming loader & block_leaks guard mirroring verified under OpenWrt ucode"

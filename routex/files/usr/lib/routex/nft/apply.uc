@@ -494,7 +494,12 @@ function nft_create_ifname_set(table, name) {
 }
 
 function nft_add_set_elements(table, set_name, elements) {
-	return nft_write([ "nft", "add", "element", "inet", table, set_name, "{ " + as_string(elements) + " }" ]);
+	let args = [ "add", "element", "inet", as_string(table), as_string(set_name), "{ " + as_string(elements) + " }" ];
+	if (nft_transaction != null)
+		return nft_transaction.command(args);
+	// Always stream via `nft -f -` stdin to avoid Linux argv E2BIG on large element lists.
+	let transaction = require("nft.transaction").create();
+	return transaction.command(args) && transaction.commit();
 }
 
 function whitespace_values(value) {
@@ -666,6 +671,7 @@ function section_has_fully_routed_ips(section) {
 function section_has_subnet_update_sources(section) {
 	return rule_config.has_community_subnet_list(connections.community_lists_value(section)) ||
 		length(connections.rule_sets_with_subnets(section)) > 0 ||
+		length(connections.active_custom_rulesets(section)) > 0 ||
 		option(section, "domain_ip_lists", "") != "";
 }
 
@@ -684,7 +690,7 @@ function section_priority_needs_plain_ip_rules(section) {
 
 function section_priority_needs_ip_port_rules(section) {
 	return section_has_nft_ip_matchers(section) &&
-		(section_rule_ports_csv(section) != "" || length(connections.rule_sets_with_subnets(section)) > 0);
+		(section_rule_ports_csv(section) != "" || length(connections.rule_sets_with_subnets(section)) > 0 || length(connections.active_custom_rulesets(section)) > 0);
 }
 
 function section_needs_priority_sets(section) {
@@ -1277,11 +1283,79 @@ function nft_log_invalid_elements(invalid) {
 	}
 }
 
+function nft_stream_loader_path() {
+	let lib = getenv("ROUTEX_LIB") || "/usr/lib/routex";
+	return lib + "/nft/stream_load.sh";
+}
+
+function nft_guard_mirror_args(set_name, family_filter) {
+	let block_leaks = getenv("ROUTEX_BLOCK_LEAKS") == "1" || bool_option(uci_settings(), "block_leaks", false);
+	if (!block_leaks)
+		return [];
+	let guard_table = getenv("ROUTEX_GUARD_TABLE") || "RouteXGuard";
+	if (!run_args_quiet([ "nft", "list", "table", "inet", guard_table ]))
+		return [];
+	let guard_set = family_filter == 6
+		? (getenv("ROUTEX_GUARD_SET6") || as_string(set_name))
+		: (getenv("ROUTEX_GUARD_SET4") || as_string(set_name));
+	return [ "--mirror", guard_table, guard_set ];
+}
+
+function nft_stream_file_to_set(path, table, set_name, chunk_size_text, family_filter, flush_first) {
+	let loader = nft_stream_loader_path();
+	if (fs.stat(loader) == null || fs.stat(path) == null)
+		return false;
+
+	let batch_size = as_string(chunk_size_text) == "" ? 1000 : nft_chunk_size(chunk_size_text);
+	if (batch_size > 4096)
+		batch_size = 4096;
+
+	let mirror = nft_guard_mirror_args(set_name, family_filter);
+
+	if (nft_transaction == null) {
+		let args = [ "sh", loader, "load", "" + family_filter, as_string(table), as_string(set_name), as_string(path), "" + batch_size ];
+		if (flush_first)
+			push(args, "--flush");
+		for (let m in mirror)
+			push(args, m);
+		return run_args(args);
+	}
+
+	let args = [ "sh", loader, "emit", "" + family_filter, as_string(table), as_string(set_name), as_string(path), "" + batch_size ];
+	if (flush_first)
+		push(args, "--flush");
+	for (let m in mirror)
+		push(args, m);
+
+	let pipe = fs.popen(command_from_args(args), "r");
+	if (!pipe)
+		return false;
+	let ok = true;
+	while (true) {
+		let data = pipe.read(65536);
+		if (data == null || data == "")
+			break;
+		if (section_transaction_budget != null) {
+			section_transaction_budget -= length(data);
+			if (section_transaction_budget < 0) {
+				ok = false;
+				break;
+			}
+		}
+		if (!nft_transaction.append(data)) {
+			ok = false;
+			break;
+		}
+	}
+	let status = pipe.close();
+	return ok && status == 0;
+}
+
 function nft_add_chunks_to_set(table, set_name, chunks, invalid) {
 	nft_log_invalid_elements(invalid);
 	let own_transaction = nft_transaction == null;
 	let transaction = nft_transaction || require("nft.transaction").create();
-	let size = 0, total = 0;
+	let total = 0;
 
 	for (let item in chunks) {
 		let separator = index(item, "\t");
@@ -1294,19 +1368,8 @@ function nft_add_chunks_to_set(table, set_name, chunks, invalid) {
 			continue;
 
 		let args = [ "add", "element", "inet", table, set_name, "{ " + elements + " }" ];
-		let bytes = length(join(" ", args)) + 1;
-		// Remote lists can be large: keep each independent fill batch bounded.
-		if (own_transaction && size > 0 && size + bytes > 65536) {
-			if (!transaction.commit()) return false;
-			transaction = require("nft.transaction").create();
-			size = 0;
-		}
-		if (own_transaction && length(chunks) == 1) {
-			if (!nft_add_set_elements(table, set_name, elements)) return false;
-		}
-		else if (!transaction.command(args))
+		if (!transaction.command(args))
 			return false;
-		size += bytes;
 		total += int(count);
 	}
 	if (total > 0)
@@ -1315,6 +1378,8 @@ function nft_add_chunks_to_set(table, set_name, chunks, invalid) {
 }
 
 function nft_add_file_chunks_to_set(path, table, set_name, kind, ports_csv, chunk_size_text, family_filter) {
+	if (as_string(kind) == "ips" && as_string(ports_csv) == "" && (family_filter == 4 || family_filter == 6))
+		return nft_stream_file_to_set(path, table, set_name, chunk_size_text, family_filter, false);
 	let prepared = nft_build_chunks_from_values(nft_trimmed_lines(path), kind, ports_csv, chunk_size_text, family_filter);
 	return nft_add_chunks_to_set(table, set_name, prepared.chunks, prepared.invalid);
 }
@@ -1603,6 +1668,7 @@ function nft_rule_signature_body(body, section) {
 	body = signature_add_value(body, "rule." + section_name + ".community_subnet_lists", filter_community_subnet_lists_value(connections.community_lists_value(section)));
 	body = signature_add_value(body, "rule." + section_name + ".remote_subnet_lists", option(section, "remote_subnet_lists", ""));
 	body = signature_add_value(body, "rule." + section_name + ".rule_set_with_subnets", connections.rule_sets_with_subnets_value(section));
+	body = signature_add_value(body, "rule." + section_name + ".custom_rulesets", connections.active_custom_rulesets_value(section));
 	body = signature_add_value(body, "rule." + section_name + ".domain_ip_lists", option(section, "domain_ip_lists", ""));
 
 	return body;
@@ -1700,6 +1766,7 @@ function prepare_retained_destination_sets(table) {
 			continue;
 		if (!rule_config.has_community_subnet_list(connections.community_lists_value(section)) &&
 			option(section, "remote_subnet_lists", "") == "" && connections.rule_sets_with_subnets_value(section) == "" &&
+			connections.active_custom_rulesets_value(section) == "" &&
 			!match(option(section, "domain_ip_lists", ""), /https?:\/\//))
 			continue;
 		let sets = section_priority_sets(section);
@@ -2215,6 +2282,8 @@ else if (mode == "tproxy-marking-rule6-present")
 	exit(tproxy_marking_rule6_present(ARGV[1], ARGV[2]) ? 0 : 1);
 else if (mode == "tproxy-route-rule-present")
 	exit(tproxy_route_rule_present(ARGV[1], ARGV[2]) ? 0 : 1);
+else if (mode == "nft-add-file-chunks-to-family-sets")
+	exit(nft_add_file_chunks_to_family_sets(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7]) ? 0 : 1);
 else if (mode == "ensure-bridge-netfilter-disabled")
 	exit(ensure_bridge_netfilter_disabled() ? 0 : 1);
 else {

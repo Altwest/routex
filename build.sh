@@ -665,6 +665,10 @@ generate_apk_metadata_files() {
     printf '%s\n' "$conffile_path" > "$conffiles_file"
     printf '%s %s\n' "$conffile_path" "$hash_value" > "$conffiles_static_file"
   fi
+
+  if [[ "$package_name" == "routex" ]]; then
+    printf 'routexbyedpi:routexbyedpi\n' > "$package_root/lib/apk/packages/${package_name}.rusers"
+  fi
 }
 
 installed_size_bytes() {
@@ -702,6 +706,15 @@ EOF
 export root="${IPKG_INSTROOT}"
 export pkgname="routex"
 add_group_and_user
+if ! group_exists "routexbyedpi"; then
+	_rx_gid="$(group_add_next "routexbyedpi")"
+else
+	_rx_gid="$(awk -F: '$1 == "routexbyedpi" { print $3; exit }' "${IPKG_INSTROOT}/etc/group" 2>/dev/null)"
+fi
+if ! user_exists "routexbyedpi"; then
+	user_add "routexbyedpi" "" "${_rx_gid}"
+fi
+group_add_user "routexbyedpi" "routexbyedpi"
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/migration.uc migrate || exit $?
 /usr/bin/routex package_postinst
@@ -716,7 +729,16 @@ if (getenv("IPKG_INSTROOT") == null || getenv("IPKG_INSTROOT") == "")
 exit(0);
 EOF
 
-  chmod 0755 "$control_dir/postinst" "$control_dir/prerm"
+  cat > "$control_dir/postrm" <<'EOF'
+#!/bin/sh
+[ "${1:-remove}" = "remove" ] || exit 0
+for d in "${IPKG_INSTROOT}/usr/lib/routex" "${IPKG_INSTROOT}/usr/share/routex"; do
+	[ -d "$d" ] && find "$d" -depth -type d -exec rmdir {} + 2>/dev/null || true
+done
+exit 0
+EOF
+
+  chmod 0755 "$control_dir/postinst" "$control_dir/prerm" "$control_dir/postrm"
 }
 
 write_app_ipk_control() {
@@ -831,6 +853,15 @@ EOF
 export root="${IPKG_INSTROOT}"
 export pkgname="routex"
 add_group_and_user
+if ! group_exists "routexbyedpi"; then
+	_rx_gid="$(group_add_next "routexbyedpi")"
+else
+	_rx_gid="$(awk -F: '$1 == "routexbyedpi" { print $3; exit }' "${IPKG_INSTROOT}/etc/group" 2>/dev/null)"
+fi
+if ! user_exists "routexbyedpi"; then
+	user_add "routexbyedpi" "" "${_rx_gid}"
+fi
+group_add_user "routexbyedpi" "routexbyedpi"
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/migration.uc migrate || exit $?
 /usr/bin/routex package_postinst
@@ -857,6 +888,15 @@ EOF
 export root="${IPKG_INSTROOT}"
 export pkgname="routex"
 add_group_and_user
+if ! group_exists "routexbyedpi"; then
+	_rx_gid="$(group_add_next "routexbyedpi")"
+else
+	_rx_gid="$(awk -F: '$1 == "routexbyedpi" { print $3; exit }' "${IPKG_INSTROOT}/etc/group" 2>/dev/null)"
+fi
+if ! user_exists "routexbyedpi"; then
+	user_add "routexbyedpi" "" "${_rx_gid}"
+fi
+group_add_user "routexbyedpi" "routexbyedpi"
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/migration.uc migrate || exit $?
 /usr/bin/routex package_postinst

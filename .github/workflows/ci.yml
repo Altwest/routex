@@ -18,6 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install validation tools
         run: |
           sudo apt-get update
@@ -27,9 +32,9 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
-          shellcheck -s dash tests/test_install.sh tests/test_acl.sh tests/test_openwrt_runtime.sh tests/test_adblock.sh tests/test_forkop_install.sh tests/test_forkop_migration.sh
+          shellcheck -s dash tests/*.sh
           shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
-          shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh
+          shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh routex/files/usr/lib/routex/nft/stream_load.sh
 
       - name: Validate LuCI JavaScript syntax
         run: |
@@ -37,8 +42,11 @@ jobs:
             node --check "$file"
           done < <(find luci-app-routex -type f -name '*.js' -print0)
 
-      - name: Verify LuCI bundle is up to date
-        run: node scripts/build-luci-main.mjs --check
+      - name: Verify LuCI bundle and metadata tests
+        run: |
+          node scripts/build-luci-main.mjs --check
+          node tests/test_luci_legiz.mjs
+          node tests/test_luci_security.mjs
 
       - name: Validate JSON files
         run: |
@@ -49,11 +57,13 @@ jobs:
       - name: Validate PO translation catalog
         run: msgfmt -c -o /dev/null luci-app-routex/po/ru/routex.po
 
-      - name: Test installer & ACL policies
+      - name: Test installer, ACL, and streaming nftables loader
         run: |
           ROUTEX_TEST_SCOPE=all dash tests/test_install.sh
           dash tests/test_forkop_install.sh
           dash tests/test_acl.sh
+          dash tests/test_nft_streaming.sh
+          dash tests/test_task7_regressions.sh
 
       - name: Check branding consistency
         run: |
@@ -77,7 +87,124 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run OpenWrt ucode, Adblock & installer tests (${{ matrix.openwrt }})
+      - name: Run OpenWrt ucode, rulesets E2E, Adblock & regression tests (${{ matrix.openwrt }})
         run: |
+          mkdir -p "$RUNNER_TEMP/openwrt-logs"
           docker run --rm -e ROUTEX_TEST_SCOPE=openwrt -v "$PWD:/work" -w /work "${{ matrix.image }}" \
-            sh -c 'sh tests/test_openwrt_runtime.sh && sh tests/test_forkop_migration.sh && sh tests/test_adblock.sh && sh tests/test_install.sh'
+            sh -c '
+              set -eu
+              sh tests/test_openwrt_runtime.sh
+              sh tests/test_rulesets_end_to_end.sh
+              sh tests/test_rulesets_security.sh
+              sh tests/test_forkop_migration.sh
+              sh tests/test_adblock.sh
+              sh tests/test_mirrors_and_offline.sh
+              sh tests/test_b01_b02_regressions.sh
+              sh tests/test_b03_b04_b05_regressions.sh
+              sh tests/test_b06_b07_b08_regressions.sh
+              sh tests/test_b09_b10_regressions.sh
+              sh tests/test_task4_regressions.sh
+              sh tests/test_busybox_ruleset_cleanup.sh
+              sh tests/test_legiz_cache_isolation.sh
+              sh tests/test_config_runtime_invariants.sh
+              sh tests/test_install.sh
+            ' 2>&1 | tee "$RUNNER_TEMP/openwrt-logs/openwrt-${{ matrix.openwrt }}.log"
+
+      - name: Upload OpenWrt runtime failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.openwrt }}-runtime-logs
+          path: ${{ runner.temp }}/openwrt-logs/
+          if-no-files-found: ignore
+
+  package-install-and-procd-smoke:
+    name: Package build (IPK/APK), dependency check, sing-box check & OpenWrt procd/nft smoke
+    runs-on: ubuntu-24.04
+    needs: [lint-and-validate]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl fakeroot file gawk git jq patch perl tar unzip util-linux xz-utils zstd
+
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/routex/openwrt-sdk
+          key: openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3
+          restore-keys: |
+            openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
+
+      - name: Build IPK and APK packages
+        run: |
+          SOURCE_DATE_EPOCH=1766320000 bash build.sh 3.2.22 "$PWD/dist/ci-release"
+          (cd "$PWD/dist/ci-release" && sha256sum -c SHA256SUMS)
+
+      - name: Verify package install (strict deps), upgrade, init/procd, kernel nftables & real sing-box check
+        run: |
+          set -euo pipefail
+          # Install sing-box >= 1.14 on runner for real `sing-box check`
+          SB_URL=$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=15" | jq -r '[ .[] | select(.tag_name | test("^v1\\.(1[4-9]|[2-9][0-9])\\.")) ] | .[0].assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url')
+          mkdir -p "$RUNNER_TEMP/sb"
+          curl -fsSL -o "$RUNNER_TEMP/sb/sb.tgz" "$SB_URL"
+          tar -xzf "$RUNNER_TEMP/sb/sb.tgz" -C "$RUNNER_TEMP/sb"
+          SB_BIN=$(find "$RUNNER_TEMP/sb" -type f -name sing-box | head -n 1)
+          chmod +x "$SB_BIN"
+          "$SB_BIN" version
+
+          # Run strict IPK dependency check, install, upgrade, procd/ubus init check, and kernel nftables streaming smoke in OpenWrt 24.10 container
+          docker run --rm --privileged \
+            -v "$PWD:/work" \
+            -v "$SB_BIN:/usr/local/bin/sing-box:ro" \
+            -w /work \
+            "openwrt/rootfs:x86_64-openwrt-24.10@sha256:09c5ae5821feec7eb2d1200910afad388725b7a920e5e428e788fff3d4537d26" \
+            sh -c '
+              set -eu
+              mkdir -p /var/lock /var/run /tmp/sing-box/rulesets /tmp/sing-box/subscriptions
+              # 1. Confirm opkg rejects install when dependencies are absent
+              if opkg install /work/dist/ci-release/routex_3.2.22.ipk >/dev/null 2>&1; then
+                echo "FAIL: opkg accepted routex without required dependencies" >&2
+                exit 1
+              fi
+              # 2. Install without --force-depends via opkg feeds (or fail clearly if offline)
+              opkg update
+              opkg install /work/dist/ci-release/routex_3.2.22.ipk /work/dist/ci-release/luci-app-routex_3.2.22.ipk /work/dist/ci-release/luci-i18n-routex-ru_3.2.22.ipk
+              # 3. Verify postinst user/group, init enable/disable, ubusd/procd presence, and config check
+              grep -q "^routexbyedpi:" /etc/passwd
+              /etc/init.d/routex enable
+              /etc/init.d/routex enabled
+              /etc/init.d/routex disable
+              ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/migration.uc migrate
+              ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/validator.uc validate-runtime
+              ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/singbox/generator.uc generate-config /work/dist/ci-sb.json /tmp/sing-box/rulesets /tmp/sing-box/subscriptions "" 1 1.14.0
+              # 4. Verify kernel nftables streaming load & clean table removal (zero orphan rules)
+              if command -v nft >/dev/null 2>&1; then
+                nft add table inet RouteXSmoke
+                nft add set inet RouteXSmoke smoke_v4 "{ type ipv4_addr; flags interval; auto-merge; }"
+                printf "198.51.100.0/24\n203.0.113.0/24\n" >/tmp/smoke.lst
+                sh /usr/lib/routex/nft/stream_load.sh load 4 RouteXSmoke smoke_v4 /tmp/smoke.lst 1000 --flush
+                nft list set inet RouteXSmoke smoke_v4 | grep -q "198.51.100.0/24"
+                nft delete table inet RouteXSmoke
+                ! nft list table inet RouteXSmoke >/dev/null 2>&1
+              fi
+              # 5. Clean uninstall preserves conffile and removes empty RouteX directories
+              opkg remove luci-i18n-routex-ru luci-app-routex routex
+              [ ! -e /usr/lib/routex/nft/stream_load.sh ]
+              [ ! -d /usr/lib/routex ]
+              [ ! -d /usr/share/routex ]
+              [ -f /etc/config/routex ]
+            '
+          # Run real sing-box check on the config generated inside the installed OpenWrt container
+          "$SB_BIN" check -c "$PWD/dist/ci-sb.json"
+          rm -f "$PWD/dist/ci-sb.json"
+          if [ -n "${ROUTEX_CORES_DIR:-}" ] && [ -d "${ROUTEX_CORES_DIR}" ]; then
+            ROUTEX_CORES_DIR="${ROUTEX_CORES_DIR}" sh tests/test_core_compatibility.sh
+          else
+            echo "[SKIP] ROUTEX_CORES_DIR not provided; 5-core matrix requires pre-staged core binaries"
+          fi
+          echo "CI_PACKAGE_AND_RUNTIME_SMOKE_OK"

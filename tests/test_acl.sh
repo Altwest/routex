@@ -8,6 +8,11 @@
 
 set -eu
 
+if ! command -v jq >/dev/null 2>&1; then
+	echo "[SKIP] jq not installed (host-only JSON assertion dependency; not required by RouteX runtime)"
+	exit 0
+fi
+
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 ACL_FILE="$REPO_ROOT/luci-app-routex/root/usr/share/rpcd/acl.d/luci-app-routex.json"

@@ -4,14 +4,14 @@ PKG_NAME:=routex
 
 ROUTEX_SOURCE_VERSION:=$(or $(ROUTEX_PACKAGE_VERSION),$(ROUTEX_VERSION))
 ROUTEX_HAS_RELEASE_VERSION:=$(if $(filter dev,$(ROUTEX_SOURCE_VERSION)),,$(ROUTEX_SOURCE_VERSION))
-ROUTEX_COMPILED_VERSION:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(ROUTEX_SOURCE_VERSION),$(or $(ROUTEX_SOURCE_VERSION),3.2.10))
+ROUTEX_COMPILED_VERSION:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(ROUTEX_SOURCE_VERSION),$(or $(ROUTEX_SOURCE_VERSION),3.2.22))
 ROUTEX_RELEASE_VERSION_VALID:=$(if $(ROUTEX_HAS_RELEASE_VERSION),$(shell printf '%s\n' '$(ROUTEX_SOURCE_VERSION)' | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' && printf '1'),1)
 
 ifeq ($(ROUTEX_RELEASE_VERSION_VALID),)
 $(error ROUTEX_PACKAGE_VERSION and ROUTEX_VERSION must use x.y.z format)
 endif
 
-PKG_VERSION:=$(or $(ROUTEX_HAS_RELEASE_VERSION),3.2.10)
+PKG_VERSION:=$(or $(ROUTEX_HAS_RELEASE_VERSION),3.2.22)
 PKG_RELEASE:=
 
 PKG_MAINTAINER:=Altwest <altwest64@gmail.com>
@@ -47,6 +47,15 @@ define Package/routex/postinst
 export root="$${IPKG_INSTROOT}"
 export pkgname="routex"
 add_group_and_user
+if ! group_exists "routexbyedpi"; then
+	_rx_gid="$$(group_add_next "routexbyedpi")"
+else
+	_rx_gid="$$(awk -F: '$$1 == "routexbyedpi" { print $$3; exit }' "$${IPKG_INSTROOT}/etc/group" 2>/dev/null)"
+fi
+if ! user_exists "routexbyedpi"; then
+	user_add "routexbyedpi" "" "$${_rx_gid}"
+fi
+group_add_user "routexbyedpi" "routexbyedpi"
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 ROUTEX_LIB=/usr/lib/routex ucode -L /usr/lib/routex /usr/lib/routex/config/migration.uc migrate || exit $$?
 /usr/bin/routex package_postinst
@@ -68,6 +77,15 @@ if (getenv("IPKG_INSTROOT") == null || getenv("IPKG_INSTROOT") == "") {
 }
 
 exit(0);
+endef
+
+define Package/routex/postrm
+#!/bin/sh
+[ "$${1:-remove}" = "remove" ] || exit 0
+for d in "$${IPKG_INSTROOT}/usr/lib/routex" "$${IPKG_INSTROOT}/usr/share/routex"; do
+	[ -d "$$d" ] && find "$$d" -depth -type d -exec rmdir {} + 2>/dev/null || true
+done
+exit 0
 endef
 
 define Package/routex/conffiles

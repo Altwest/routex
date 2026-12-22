@@ -18,6 +18,7 @@ const CONFIG_FILE = getenv("ROUTEX_CONFIG_FILE") || "/etc/config/" + CONFIG_NAME
 const LIB_DIR = getenv("ROUTEX_LIB") || "/usr/lib/routex";
 const BIN_PATH = getenv("ROUTEX_BIN") || constant_value("ROUTEX_BIN", "/usr/bin/routex");
 const SERVICE_INIT = getenv("ROUTEX_SERVICE_INIT") || constant_value("ROUTEX_SERVICE_INIT", "/etc/init.d/routex");
+const SING_BOX_INIT = getenv("ROUTEX_SING_BOX_INIT") || "/etc/init.d/sing-box";
 const SERVICE_NAME = getenv("ROUTEX_SERVICE_NAME") || constant_value("ROUTEX_SERVICE_NAME", "routex");
 const LUCI_VIEW_DIR = getenv("ROUTEX_LUCI_VIEW_DIR") || constant_value("ROUTEX_LUCI_VIEW_DIR", "/www/luci-static/resources/view/routex");
 const LUCI_I18N_DOMAIN = getenv("ROUTEX_LUCI_I18N_DOMAIN") || constant_value("ROUTEX_LUCI_I18N_DOMAIN", "routex");
@@ -728,7 +729,7 @@ function start_main() {
 
 	let startup_diagnostics = require("singbox.startup_diagnostics");
 	let startup_marker = startup_diagnostics.begin();
-	if (!command_success_from_args([ "/etc/init.d/sing-box", "start" ])) {
+	if (!command_success_from_args([ SING_BOX_INIT, "start" ])) {
 		log_message("Failed to start sing-box. Aborted.", "fatal");
 		return 1;
 	}
@@ -813,6 +814,30 @@ function start_impl() {
 	return 0;
 }
 
+function cleanup_regular_files_in_dir(dir, prefix, suffix) {
+	let entries = fs.lsdir(dir);
+	if (!entries)
+		return true;
+	let ok = true;
+	for (let name in entries) {
+		if (name == "." || name == "..")
+			continue;
+		if (prefix != null && substr(name, 0, length(prefix)) != prefix)
+			continue;
+		if (suffix != null && (length(name) < length(suffix) || substr(name, length(name) - length(suffix)) != suffix))
+			continue;
+		let path = dir + "/" + name;
+		let st = fs.lstat(path);
+		if (!st || st.type != "file")
+			continue;
+		if (!fs.unlink(path)) {
+			log_message("Failed to remove file: " + path, "warn");
+			ok = false;
+		}
+	}
+	return ok;
+}
+
 function stop_main() {
 	let status = 0;
 
@@ -822,7 +847,8 @@ function stop_main() {
 	module_success(SUBSCRIPTION_CACHE_UC, [ "stop-deferred-bootstrap-worker" ]);
 	module_success(UPDATES_UC, [ "stop-list-update" ]);
 	remove_cron_jobs();
-	command_success_from_args([ "find", TMP_RULESET_FOLDER, "-mindepth", "1", "-maxdepth", "1", "-type", "f", "-delete" ]);
+	if (!cleanup_regular_files_in_dir(TMP_RULESET_FOLDER, null, null))
+		status = 1;
 
 	module_success(ZAPRET_UC, [ "stop-runtime" ]);
 	module_success(ZAPRET2_UC, [ "stop-runtime" ]);
@@ -843,9 +869,13 @@ function stop_main() {
 	if (module_success(NFT_UC, [ "tproxy-route6-present", RT_TABLE_NAME ]))
 		command_success_from_args([ "ip", "-6", "route", "flush", "table", RT_TABLE_NAME ]);
 
-	let sing_box_status = command_status_from_args([ "/etc/init.d/sing-box", "stop" ]);
-	if (sing_box_status != 0)
-		status = sing_box_status;
+	if (fs.stat(SING_BOX_INIT)) {
+		let sing_box_status = command_status_from_args([ SING_BOX_INIT, "stop" ]);
+		if (sing_box_status != 0)
+			status = sing_box_status;
+	} else {
+		log_message("Skipping sing-box stop: " + SING_BOX_INIT + " is not installed", "info");
+	}
 
 	return status;
 }
@@ -1464,7 +1494,7 @@ function uninstall() {
 	remove_file("/usr/share/luci/menu.d/luci-app-routex.json");
 	remove_file("/usr/share/rpcd/acl.d/luci-app-routex.json");
 	remove_file("/etc/uci-defaults/50_luci-routex");
-	command_success_from_args([ "find", "/usr/lib/lua/luci/i18n", "-maxdepth", "1", "-type", "f", "-name", LUCI_I18N_DOMAIN + ".*.lmo", "-delete" ]);
+	cleanup_regular_files_in_dir("/usr/lib/lua/luci/i18n", LUCI_I18N_DOMAIN + ".", ".lmo");
 	remove_file("/usr/lib/lua/luci/i18n/" + LUCI_I18N_DOMAIN + ".ru.lua");
 	remove_file("/usr/lib/lua/luci/i18n/" + LUCI_I18N_DOMAIN + ".en.lua");
 	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");

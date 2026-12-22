@@ -295,7 +295,9 @@ let community_subnet_lists = {
 	digitalocean: true,
 	cloudfront: true,
 	discord: true,
-	roblox: true
+	roblox: true,
+	legiz_rknasnblock: true,
+	legiz_discord_voice: true
 };
 
 function community_service_has_subnet_list(value) {
@@ -319,6 +321,57 @@ function has_community_subnet_list(value) {
 	return false;
 }
 
+function switch_regional_community_list(section_name, target_regional, config_name) {
+	let uci_core = require("core.uci");
+	let rulesets = require("singbox.rulesets");
+	let pkg = as_string(config_name) != "" ? as_string(config_name) : (getenv("ROUTEX_CONFIG_NAME") || "routex");
+	section_name = as_string(section_name);
+
+	if (section_name == "" || match(section_name, /^[A-Za-z0-9_-]+$/) == null)
+		return { ok: false, error: "invalid_section_name", message: "Invalid section name" };
+	let normalized_target = trim(as_string(target_regional));
+	if (target_regional == null || normalized_target == "" || !rulesets.is_regional_community(normalized_target))
+		return { ok: false, error: "invalid_regional_target", message: "Invalid regional community list target" };
+	if (!uci_core.load(pkg))
+		return { ok: false, error: "uci_load_failed", message: "Failed to load UCI configuration" };
+
+	let section = uci_core.get_all(pkg, section_name);
+	if (type(section) != "object")
+		return { ok: false, error: "section_not_found", message: "Section not found" };
+
+	let read_list = function(raw) {
+		if (type(raw) == "array")
+			return raw;
+		return whitespace_fields(raw);
+	};
+
+	let current_active = read_list(section.community_lists);
+	let current_disabled = read_list(section.community_lists_disabled);
+	let reconciled = rulesets.reconcile_community_lists(current_active, current_disabled, normalized_target);
+	if (reconciled.ok === false)
+		return reconciled;
+
+	if (length(reconciled.active) > 0)
+		uci_core.set(pkg + "." + section_name + ".community_lists", reconciled.active);
+	else
+		uci_core.delete(pkg + "." + section_name + ".community_lists");
+
+	if (length(reconciled.disabled) > 0) {
+		uci_core.set(pkg + "." + section_name + ".community_lists_disabled", reconciled.disabled);
+		uci_core.set(pkg + "." + section_name + ".community_lists_disabled_by", reconciled.disabled_by);
+	}
+	else {
+		uci_core.delete(pkg + "." + section_name + ".community_lists_disabled");
+		uci_core.delete(pkg + "." + section_name + ".community_lists_disabled_by");
+	}
+
+	if (!uci_core.commit(pkg))
+		return { ok: false, error: "uci_commit_failed" };
+
+	reconciled.ok = true;
+	return reconciled;
+}
+
 return {
 	text_list_values,
 	normalize_port_number_value,
@@ -335,5 +388,6 @@ return {
 	rule_ports_csv_value,
 	community_service_has_subnet_list,
 	filter_community_subnet_lists_value,
-	has_community_subnet_list
+	has_community_subnet_list,
+	switch_regional_community_list
 };

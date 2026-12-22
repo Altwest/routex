@@ -343,8 +343,25 @@ else
 	echo "[SKIP] dnsmasq daemon not running in this environment"
 fi
 
+# Step 11 requires kernel nftables with inet NAT prerouting hook support (OpenWrt/QEMU).
+# On hosts without nft_chain_nat (e.g. WSL2 5.10), the temporary probe table is cleaned up and step 11 is skipped.
+nft_nat_hook_supported() {
+	_probe_tbl="routex_ab_probe_$$"
+	_probe_rc=0
+	nft -f - >/dev/null 2>&1 <<EOF || _probe_rc=$?
+add table inet $_probe_tbl
+add chain inet $_probe_tbl prerouting { type nat hook prerouting priority dstnat; policy accept; }
+EOF
+	nft delete table inet "$_probe_tbl" >/dev/null 2>&1 || true
+	[ "$_probe_rc" = 0 ]
+}
+
 echo "[*] 11. Live nftables integration test (DoT/hijack + IP bad4/keep4 + pause/resume)..."
-if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
+if ! command -v nft >/dev/null 2>&1; then
+	echo "[SKIP] nft not installed"
+elif ! nft list tables >/dev/null 2>&1 || ! nft_nat_hook_supported; then
+	echo "[SKIP] nftables inet NAT prerouting hook not supported by host kernel (e.g. WSL2); run inside OpenWrt/QEMU for full live nftables test"
+else
 	mkdir -p "$TMP_AB/data/ip"
 	printf "198.51.100.10/32\n203.0.113.0/24\n" >"$TMP_AB/data/ip/et_spamhaus_block.txt"
 	NFT_PFX="routex_ab_t$$"
@@ -385,8 +402,6 @@ if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
 		if (net.get_dot_status().active || net.get_ip_status().live) { warn("stop_*_block did not clean nftables\n"); exit(1); }
 		print("[PASS] Live nftables DoT/DNS-hijack + IP bad4/keep4 + pause/resume verified\n");
 	'
-else
-	echo "[SKIP] nft not installed"
 fi
 
 echo "[*] 12. Full pause -> cron -> stash intact -> resume flow test..."

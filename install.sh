@@ -4181,8 +4181,8 @@ select_core_engine() {
 	fi
 
 	current_engine=$(uci -q get routex.settings.core_engine 2>/dev/null || true)
-	if [ -z "$current_engine" ] && [ -f /etc/routex/sing-box-variant ]; then
-		if [ "$(cat /etc/routex/sing-box-variant 2>/dev/null || true)" = "tachyon-core" ]; then
+	if [ -z "$current_engine" ] && [ -f "$ROUTEX_ROOT/etc/routex/sing-box-variant" ]; then
+		if [ "$(cat "$ROUTEX_ROOT/etc/routex/sing-box-variant" 2>/dev/null || true)" = "tachyon-core" ]; then
 			current_engine="tachyon-core"
 		else
 			current_engine="sing-box"
@@ -4880,11 +4880,11 @@ install_tachyon_core_binary() {
 	new_ver=$(tachyon-core version 2>/dev/null | head -n 1 | awk '{print $NF}')
 	[ -n "$new_ver" ] || new_ver="${tag#v}"
 
-	mkdir -p /etc/routex
-	[ ! -s /etc/config/routex ] || cp -f /etc/config/routex /etc/routex/core-migration.uci 2>/dev/null || true
+	mkdir -p "$ROUTEX_ROOT/etc/routex"
+	[ ! -s "$ROUTEX_ROOT/etc/config/routex" ] || cp -f "$ROUTEX_ROOT/etc/config/routex" "$ROUTEX_ROOT/etc/routex/core-migration.uci" 2>/dev/null || true
 
-	printf 'tachyon-core\n' >/etc/routex/sing-box-variant
-	printf '%s\n' "$new_ver" >/etc/routex/sing-box-version
+	printf 'tachyon-core\n' >"$ROUTEX_ROOT/etc/routex/sing-box-variant"
+	printf '%s\n' "$new_ver" >"$ROUTEX_ROOT/etc/routex/sing-box-version"
 	if uci -q get routex.settings >/dev/null 2>&1; then
 		uci set routex.settings.core_engine='tachyon-core'
 		uci -q delete routex.settings.sing_box_pinned_version || true

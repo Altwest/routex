@@ -59,7 +59,8 @@ const CONFIG_NAME = "routex";
 
 function is_tachyon_core_version(value) {
 	let raw = as_string(value);
-	return index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || "")) == "tachyon-core";
+	let variant_file = getenv("SB_VARIANT_STATE_FILE") || "/etc/routex/sing-box-variant";
+	return index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile(variant_file) || "")) == "tachyon-core";
 }
 
 function sing_box_uses_legacy_independent_cache(value) {
@@ -2895,6 +2896,54 @@ function add_dns_server_for_section(config, section) {
 	push(config.dns.servers, server);
 }
 
+function add_custom_url_rulesets(config, section, rule_set_tags, dns_rule_set_tags, domains_only) {
+	let urls = connections.active_custom_rulesets(section);
+	if (length(urls) == 0)
+		return;
+
+	let section_name = section[".name"];
+	let custom_rs = require("routing.custom_rulesets");
+
+	let dom_tag = custom_rs.domains_ruleset_tag(section_name);
+	let dom_path = custom_rs.domains_ruleset_path(section_name, runtime_ruleset_folder);
+	if (!source_file_exists(dom_path)) {
+		if (!ensure_parent_dir(dom_path))
+			runtime_generate_unsupported("failed to prepare custom domains rule-set");
+		source_rulesets.create_source(dom_path);
+	}
+	if (!ruleset_registered(config, dom_tag)) {
+		push(config.route.rule_set, {
+			type: "local",
+			tag: dom_tag,
+			format: "source",
+			path: dom_path
+		});
+	}
+	push(dns_rule_set_tags, dom_tag);
+	if (!domains_only)
+		push(rule_set_tags, dom_tag);
+
+	if (!domains_only) {
+		let sub_tag = custom_rs.subnets_ruleset_tag(section_name);
+		let sub_path = custom_rs.subnets_ruleset_path(section_name, runtime_ruleset_folder);
+		if (!source_file_exists(sub_path)) {
+			if (!ensure_parent_dir(sub_path))
+				runtime_generate_unsupported("failed to prepare custom subnets rule-set");
+			source_rulesets.create_source(sub_path);
+		}
+		if (!ruleset_registered(config, sub_tag)) {
+			push(config.route.rule_set, {
+				type: "local",
+				tag: sub_tag,
+				format: "source",
+				path: sub_path
+			});
+		}
+		// Subnet rule-set is used ONLY in route.rules, NEVER in dns.rules.
+		push(rule_set_tags, sub_tag);
+	}
+}
+
 function add_dns_action_rules_for_section(config, section) {
 	let domains = domain_conditions(section);
 	let domain = domains.domain;
@@ -2907,6 +2956,8 @@ function add_dns_action_rules_for_section(config, section) {
 	let fully_routed_ips = list_option(section, "fully_routed_ips");
 
 	for (let community in connections.community_lists(section)) {
+		if (runtime_rulesets.is_community_subnets_only(community))
+			continue;
 		let ensured = ensure_community_ruleset(config, section_name, as_string(community));
 		push(rule_set_tags, ensured.tag);
 	}
@@ -2923,6 +2974,7 @@ function add_dns_action_rules_for_section(config, section) {
 		list_option(section, "domain_ip_lists"),
 		true
 	);
+	add_custom_url_rulesets(config, section, [], rule_set_tags, true);
 
 	let rewrite_ttl = int_option(runtime_settings(), "dns_rewrite_ttl", "60");
 	let server_tag = dns_action_server_tag(section_name);
@@ -3055,7 +3107,8 @@ function add_combined_route_for_section(config, section) {
 	for (let community in connections.community_lists(section)) {
 		let ensured = ensure_community_ruleset(config, section_name, as_string(community));
 		push(rule_set_tags, ensured.tag);
-		push(dns_rule_set_tags, ensured.tag);
+		if (ensured.kind != "subnets")
+			push(dns_rule_set_tags, ensured.tag);
 		add_community_subnet_rulesets(config, as_string(community), rule_set_tags);
 	}
 	for (let reference in connections.rule_sets(section)) {
@@ -3078,6 +3131,7 @@ function add_combined_route_for_section(config, section) {
 		list_option(section, "domain_ip_lists"),
 		false
 	);
+	add_custom_url_rulesets(config, section, rule_set_tags, dns_rule_set_tags, false);
 
 	let target = runtime_route.target(section, outbound_tag(section_name));
 	if (target.unsupported)

@@ -619,11 +619,43 @@ function migrate_catalog_subscriptions_and_tunnels(ctx) {
 	}
 }
 
+function migrate_regional_community_lists_dedup(ctx) {
+	let rulesets = require("singbox.rulesets");
+	for (let section in ctx.model.sections || []) {
+		let raw_active = list_option(section, "community_lists");
+		let raw_disabled = list_option(section, "community_lists_disabled");
+		if (length(raw_active) == 0 && length(raw_disabled) == 0)
+			continue;
+
+		let reconciled = rulesets.reconcile_community_lists(raw_active, raw_disabled, null);
+		let active_same = sprintf("%J", raw_active) == sprintf("%J", reconciled.active);
+		let disabled_same = sprintf("%J", raw_disabled) == sprintf("%J", reconciled.disabled);
+		let by_same = option(section, "community_lists_disabled_by", "") == reconciled.disabled_by;
+		if (active_same && disabled_same && by_same)
+			continue;
+
+		if (length(reconciled.active) > 0)
+			set_list_option(ctx, section, "community_lists", reconciled.active);
+		else
+			delete_option(ctx, section, "community_lists");
+
+		if (length(reconciled.disabled) > 0) {
+			set_list_option(ctx, section, "community_lists_disabled", reconciled.disabled);
+			set_option(ctx, section, "community_lists_disabled_by", reconciled.disabled_by);
+		}
+		else {
+			delete_option(ctx, section, "community_lists_disabled");
+			delete_option(ctx, section, "community_lists_disabled_by");
+		}
+	}
+}
+
 const MIGRATIONS = [
 	{ id: "interface_sections", run: migrate_interface_sections },
 	{ id: "enable_component_checks", run: migrate_enable_component_checks },
 	{ id: "http_connection_urls", run: migrate_http_connection_urls },
-	{ id: "catalog_subscriptions_and_tunnels", run: migrate_catalog_subscriptions_and_tunnels }
+	{ id: "catalog_subscriptions_and_tunnels", run: migrate_catalog_subscriptions_and_tunnels },
+	{ id: "regional_community_lists_dedup", run: migrate_regional_community_lists_dedup }
 ];
 
 function apply_migrations(ctx) {

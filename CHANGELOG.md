@@ -6,6 +6,31 @@
 
 ---
 
+## [3.2.22] — Встроенные списки Legiz, переключение региональных списков, custom rule-set URL и потоковый nftables
+
+### Добавлено
+
+- добавлены 4 встроенных community rule-set из `legiz-ru/sb-rule-sets`: `legiz_ru_bundle` (доменный bundle), `legiz_no_russia_hosts` (доменный список), `legiz_rknasnblock` (`subnets-only`, только IPv4/IPv6 подсети) и `legiz_discord_voice` (`subnets-only`, только IPv4/IPv6 подсети);
+- вынесены URL и метаданные списков Legiz в `core/constants.uc` и `singbox/rulesets.uc` с разделением `domains` / `mixed` / `subnets` (`is_community_subnets_only()`);
+- обеспечено исключение IP-only списков (`legiz_rknasnblock`, `legiz_discord_voice`) из `dns.rules` в `singbox/generator.uc` и запрет их выбора в DNS-секциях на уровне `config/validator.uc` и LuCI;
+- добавлены названия, описания, маркировка `[subnets-only]` и предупреждение для DNS-секций в LuCI (`luci-app-routex/src/main.js`, `section.js`, `po/ru/routex.po`);
+- добавлены тесты регистрации, типов, генерации конфига, исключения из `dns.rules`, кэширования/недоступного источника/повторного обновления (`tests/test_openwrt_runtime.sh`) и LuCI-метаданных (`tests/test_luci_legiz.mjs`);
+- реализовано переключение между региональными списками (`russia_inside`, `russia_outside`, `ukraine_inside`, `legiz_ru_bundle`) и защита от дублей (`singbox/rulesets.uc`, `config/connections.uc`, `config/rule.uc`, `config/validator.uc`): при выборе `legiz_ru_bundle` вложенные списки (`legiz_no_russia_hosts`, `geoblock`, `block`, `porn`, `news`, `anime`, `youtube`, `hdrezka`, `tiktok`) и конфликтующие региональные списки автоматически переносятся в `community_lists_disabled` (без удаления из UCI) с атомарным сохранением и восстановлением при обратном переключении;
+- добавлена идемпотентная миграция `regional_community_lists_dedup` в `config/migration.uc` для дедупликации существующих конфигураций без изменения custom `rule_set` URL;
+- добавлены предупреждение LuCI с причиной отключения, обновление формы, защита от повторного добавления дублей и тесты всех переходов (`tests/test_openwrt_runtime.sh`, `tests/test_luci_legiz.mjs`);
+- добавлены пользовательские rule-set URL (`custom_rulesets_enabled` и `custom_rulesets`) в backend (`routing/custom_rulesets.uc`, `config/connections.uc`, `config/validator.uc`, `singbox/generator.uc`, `components/updates.uc`, `service/state.uc`) и LuCI (`section.js`, `po/ru/routex.po`) без изменения `rule_set`, `rule_set_with_subnets` и `domain_ip_lists`:
+  - автоопределение формата по magic bytes (`SRS`), JSON-содержимому и plain-text fallback (`.srs`, `.json`, `.lst`, `.txt` и URL без расширения), отклонение HTML (HTTP 200) и повреждённого JSON;
+  - поддержка `full:`, `domain:`, `keyword:`, `regex:`, `regexp:`, IPv4/IPv6 CIDR и разделение на `*-custom-domains-ruleset.json` (`dns.rules` + `route.rules`) и `*-custom-subnets-ruleset.json` (только `route.rules`, пропускается в DNS-секциях);
+  - атомарная публикация, валидация через `sing-box rule-set match` (при наличии `sing-box`), сохранение предыдущего кэша при ошибке/недоступности всех URL и сохранение URL в UCI при выключении переключателя;
+- реализована однопроходная потоковая загрузка крупных IPv4/IPv6 CIDR-списков в nftables через BusyBox `awk` и `nft -f -` (`nft/stream_load.sh`, `nft/apply.uc`): устранена ошибка `E2BIG`, исключены поштучные вызовы `nft` и промежуточные частичные коммиты, добавлена поддержка `--flush` и зеркалирования `block_leaks`/Guard, добавлены тесты на 57 000+ CIDR (`tests/test_nft_streaming.sh`, `tests/test_openwrt_runtime.sh`) и аудит `docs/nft-streaming-load-audit.md`;
+- добавлен сквозной интеграционный тест `tests/test_rulesets_end_to_end.sh` и отчёт `docs/rulesets-end-to-end-audit.md`, подтверждающие совместную работу Legiz community lists, регионального переключения, custom rule-set URL, потокового nftables, `RouteXGuard`/kill switch, rollback и совместимости со старыми секциями RouteX;
+- выполнена проверка реальных `.srs` Legiz, custom source JSON и всех сгенерированных конфигураций через настоящий `sing-box 1.15.0-beta.4` (`rule-set decompile`, `rule-set match`, `rule-set compile`, `sing-box check -c`), а также локальная установка, обновление `3.2.16 -> 3.2.22` и удаление IPK-пакетов в изолированном OpenWrt 24.10.6 rootfs (`docs/real-singbox-package-install-audit.md`);
+- проверены runtime-зависимости `routex`/`luci-app-routex`, строгая установка без `--force-depends`, `postinst` (`routexbyedpi`), `init.d/routex enable/disable`, reinstall/downgrade/upgrade/uninstall; расширен CI (`.github/workflows/ci.yml`: `test_luci_legiz.mjs`, `test_nft_streaming.sh`, `test_rulesets_end_to_end.sh`, `stream_load.sh` shellcheck и job `package-install-and-procd-smoke` со сборкой IPK/APK, установкой без `--force-depends`, kernel `nft` и `sing-box check`); добавлен отчёт `docs/package-dependencies-ci-audit.md` и обновлено `CONTRIBUTING.md`;
+- проведён аудит безопасности (`docs/security-rulesets-audit.md`) и добавлены негативные тесты (`tests/test_rulesets_security.sh`, `tests/test_luci_security.mjs`): усилена защита от symlink traversal, DoS по глубине вложенных JSON-правил, управляющих символов, инъекций через имена секций и XSS в LuCI (`escapeHtmlText`), проверены маскирование секретов, права `0600` и разделение ACL;
+- исправлено создание пользователя и группы `routexbyedpi` при установке APK-пакета на OpenWrt `25.12.x` (`build.sh`, `routex/Makefile`): добавлена генерация `/lib/apk/packages/routex.rusers` и идемпотентный fallback через `/lib/functions.sh` (`group_exists`/`group_add_next`/`user_exists`/`user_add`/`group_add_user`) в `postinst`/`post-install`/`post-upgrade`, проверено на QEMU VM OpenWrt `24.10.6` (IPK) и `25.12.3` (APK) для clean install, reinstall, upgrade `3.2.21 -> 3.2.22` и uninstall.
+
+---
+
 ## [3.2.21] — Исправления компонентов, очистки рантайма и rollback
 
 ### Исправлено

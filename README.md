@@ -18,6 +18,7 @@
     <a href="#источники-загрузки">Источники загрузки</a> ·
     <a href="#офлайн-установка">Офлайн-установка</a> ·
     <a href="#возможности">Возможности</a> ·
+    <a href="#списки-правил-и-custom-rule-set-url">Списки правил</a> ·
     <a href="#интерфейс-luci">Интерфейс LuCI</a> ·
     <a href="#cli-и-диагностика">CLI</a> ·
     <a href="#сборка-пакетов">Сборка</a>
@@ -85,9 +86,89 @@
 
 ---
 
+## Списки правил и Custom Rule-Set URL
+
+### Встроенные списки сообщества (включая Legiz)
+
+RouteX поддерживает встроенные community lists, включая 4 набора из [`legiz-ru/sb-rule-sets`](https://github.com/legiz-ru/sb-rule-sets):
+
+| Идентификатор | Тип | Использование | Назначение |
+| --- | --- | --- | --- |
+| `legiz_ru_bundle` | `domains` | `dns.rules` + `route.rules` | Объединённый доменный bundle RU |
+| `legiz_no_russia_hosts` | `domains` | `dns.rules` + `route.rules` | Домены, размещённые вне РФ |
+| `legiz_rknasnblock` | `subnets-only` | только `route.rules` | IPv4/IPv6 ASN-подсети, блокируемые РКН |
+| `legiz_discord_voice` | `subnets-only` | только `route.rules` | IPv4/IPv6 подсети голосовых серверов Discord |
+
+#### Переключение региональных списков и защита от дублей
+
+- Региональные списки (`russia_inside`, `russia_outside`, `ukraine_inside`, `legiz_ru_bundle`) переключаются взаимоисключающе.
+- При выборе `legiz_ru_bundle` перекрывающиеся списки (`legiz_no_russia_hosts`, `geoblock`, `block`, `porn`, `news`, `anime`, `youtube`, `hdrezka`, `tiktok`) и прежний региональный список автоматически переносятся в `community_lists_disabled` без удаления из UCI и восстанавливаются при обратном переключении.
+
+#### Ограничения DNS и `subnets-only`
+
+- Списки с пометкой `subnets-only` (`legiz_rknasnblock`, `legiz_discord_voice`, а также subnet-часть пользовательских rule-set) **никогда не добавляются в `dns.rules`** и запрещены для выбора в DNS-секциях — они применяются исключительно в `route.rules`.
+- В LuCI такие списки помечены как `[subnets-only]`, а при попытке использовать их в DNS-секции отображается предупреждение.
+
+> [!IMPORTANT]
+> Для современных бинарных `.srs` rule-set (включая списки `legiz-ru/sb-rule-sets` формата v3/v4) и расширенной схемы DNS требуется **`sing-box` 1.14+** (или **`Tachyon Core`**).
+
+### Пользовательские Rule-Set URL (`custom_rulesets`)
+
+В каждой секции маршрутизации доступны параметры `custom_rulesets_enabled` (включение/выключение без удаления сохранённых URL) и `custom_rulesets` (список HTTP/HTTPS URL).
+
+**Поддерживаемые форматы** (определяются автоматически по содержимому, а не только по расширению):
+- `.srs` — бинарный rule-set sing-box (определяется по magic bytes `SRS`);
+- `.json` — source JSON rule-set sing-box (проверяется структура; неподдерживаемые `process_*`, `source_*`, `invert` и чрезмерно вложенные `logical` отбрасываются);
+- `.lst` / `.txt` — текстовые списки с поддержкой префиксов `full:`, `domain:`, `keyword:`, `regex:`, `regexp:` и IPv4/IPv6 CIDR;
+- URL без расширения — формат определяется по magic bytes / JSON / plain-text fallback.
+
+**Разделение смешанных списков:** если источник содержит одновременно домены и IP/CIDR, RouteX автоматически разделяет его на два файла в кэше:
+- `*-custom-domains-ruleset.json` — подключается в `dns.rules` и `route.rules`;
+- `*-custom-subnets-ruleset.json` — подключается **только в `route.rules`** (в DNS-секциях игнорируется).
+
+**Поведение при недоступности URL:**
+- загрузка идёт во временный файл (`0600`) с таймаутами, лимитом размера, проверкой на HTML-страницу ошибки (даже при HTTP 200) и атомарной заменой;
+- сбой одного URL не блокирует обработку остальных;
+- если один или все URL недоступны, **сохраняются предыдущие валидные файлы кэша** (rollback без потери маршрутизации).
+
+#### Пример настройки UCI (`/etc/config/routex`)
+
+```text
+config section 'main'
+	option connection_type 'proxy'
+	list community_lists 'legiz_ru_bundle'
+	list community_lists 'legiz_rknasnblock'
+	option custom_rulesets_enabled '1'
+	list custom_rulesets 'https://example.com/rules/services.srs'
+	list custom_rulesets 'https://example.com/rules/mixed-list.txt'
+```
+
+#### Настройка в LuCI
+
+1. Откройте **Сервисы → RouteX → Настройки** и выберите секцию.
+2. В блоке **Списки сообщества** выберите нужные списки (`legiz_ru_bundle`, `legiz_rknasnblock` и др.). При выборе `legiz_ru_bundle` интерфейс покажет предупреждение об автоматически снятых дублях.
+3. Включите переключатель **Custom rule-set URLs** (`custom_rulesets_enabled`) и добавьте ссылки кнопкой **`+`**. При выключении переключателя список URL сохраняется в UCI.
+
+#### Пример пользовательского `.txt` (смешанный domain/IP список)
+
+```text
+# Комментарии начинаются с #
+full:api.example.org
+domain:example.com
+keyword:cdn-example
+regex:^media[0-9]+\.example\.net$
+regexp:^edge-.*\.example\.io$
+198.51.100.0/24
+2001:db8:abcd::/48
+```
+
+Из такого файла RouteX сгенерирует `*-custom-domains-ruleset.json` (для DNS и route) и `*-custom-subnets-ruleset.json` (только для route).
+
+---
+
 ## Интерфейс LuCI
 
-Веб-интерфейс **Сервисы → RouteX** адаптирован для работы как на экране ПК, так и со смартфона. Ниже представлены ключевые разделы актуальной версии **RouteX 3.2.21**.
+Веб-интерфейс **Сервисы → RouteX** адаптирован для работы как на экране ПК, так и со смартфона. Ниже представлены ключевые разделы актуальной версии **RouteX 3.2.22**.
 
 ### Подписки и туннели
 
@@ -163,7 +244,7 @@ apk update && apk add curl
 Подключитесь к роутеру по SSH и выполните установку **конкретного проверенного релиза** (рекомендуемый способ — установщик скачивается из фиксированного релиза и проверяет `SHA256SUMS` всех пакетов перед установкой):
 
 ```sh
-VER="3.2.21"
+VER="3.2.22"
 curl -fsSL -o /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 curl -fsSL -o /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -173,7 +254,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Или через `wget`:
 
 ```sh
-VER="3.2.21"
+VER="3.2.22"
 wget -qO /tmp/routex-install.sh "https://github.com/Altwest/routex/releases/download/${VER}/install.sh" && \
 wget -qO /tmp/routex-SHA256SUMS "https://github.com/Altwest/routex/releases/download/${VER}/SHA256SUMS" && \
 awk '$2 == "install.sh" { print $1 "  /tmp/routex-install.sh" }' /tmp/routex-SHA256SUMS | sha256sum -c - && \
@@ -226,7 +307,7 @@ sh /tmp/routex-install.sh --version "${VER}"
 Скопируйте на роутер установщик и каталог релиза с пакетами для вашего OpenWrt, `SHA256SUMS` и его подписью `SHA256SUMS.sig`. На роутере должен быть доверенный публичный ключ. Для обновления также подготовьте подписанные пакеты предыдущей версии для отката. Установите необходимые системные зависимости заранее.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.21 --offline-dir /tmp/routex-3.2.21
+sh /tmp/routex-install.sh --version 3.2.22 --offline-dir /tmp/routex-3.2.22
 ```
 
 Зеркала и офлайн-режим требуют подписанный комплект с `SHA256SUMS.sig` и доверенный публичный ключ на роутере. [Структура каталога и настройка ключа](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
@@ -235,14 +316,14 @@ sh /tmp/routex-install.sh --version 3.2.21 --offline-dir /tmp/routex-3.2.21
 
 Установщик поддерживает следующие источники.
 
-- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.21](https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
-- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.21](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.21/install.sh)
-- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.21](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
-- ghfast (`--source ghfast`). [Скачать install.sh 3.2.21](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.21/install.sh)
+- GitHub напрямую (`--source github`). [Скачать install.sh 3.2.22](https://github.com/Altwest/routex/releases/download/3.2.22/install.sh)
+- jsDelivr (`--source jsdelivr`). [Скачать install.sh 3.2.22](https://cdn.jsdelivr.net/gh/Altwest/routex@3.2.22/install.sh)
+- gh-proxy (`--source gh-proxy`). [Скачать install.sh 3.2.22](https://gh-proxy.com/https://github.com/Altwest/routex/releases/download/3.2.22/install.sh)
+- ghfast (`--source ghfast`). [Скачать install.sh 3.2.22](https://ghfast.top/https://github.com/Altwest/routex/releases/download/3.2.22/install.sh)
 
-Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.21 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.21](https://github.com/Altwest/routex/releases/download/3.2.21/SHA256SUMS)
+Сохраните скачанный файл на роутере как `/tmp/routex-install.sh` и сверьте его SHA-256 с опубликованным манифестом. Для установки версии 3.2.22 используйте команду из начала раздела. [SHA256SUMS релиза 3.2.22](https://github.com/Altwest/routex/releases/download/3.2.22/SHA256SUMS)
 
-Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.21 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
+Ссылки выше загружают сам скрипт. Параметр `--source` задаёт источник пакетов. Для 3.2.22 пакеты доступны в GitHub Releases, а в Git-дереве, которое обслуживает jsDelivr, есть только скрипт из перечисленных файлов релиза. Для установки через прокси нужен подписанный комплект с `SHA256SUMS.sig` (актуальный статус подписи указан на странице релиза).
 
 В режиме `auto` без дополнительных настроек установщик использует GitHub напрямую (а при указании `--mirror` или `--proxy` пробует их перед GitHub). Сторонние прокси (`jsdelivr`, `gh-proxy`, `ghfast`) исключены из автоматического перебора и используются только при явном указании `--source`. Для загрузки через прокси требуется подписанный комплект. [Порядок переключения и требования](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
 
@@ -262,16 +343,16 @@ sh /tmp/routex-install.sh --version 3.2.21 --offline-dir /tmp/routex-3.2.21
 
 ## Миграция с Forkop
 
-Прямая миграция поддерживается с Forkop 2.0.0. Если у вас Forkop 1.x, сначала обновите его до 2.0.0. Скачайте установщик 3.2.21 по инструкции выше и выполните предпросмотр по SSH.
+Прямая миграция поддерживается с Forkop 2.0.0. Если у вас Forkop 1.x, сначала обновите его до 2.0.0. Скачайте установщик 3.2.22 по инструкции выше и выполните предпросмотр по SSH.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.21 --preview-forkop
+sh /tmp/routex-install.sh --version 3.2.22 --preview-forkop
 ```
 
 Проверьте сводку преобразований и предупреждения. Затем запустите миграцию.
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.21 --migrate-forkop
+sh /tmp/routex-install.sh --version 3.2.22 --migrate-forkop
 ```
 
 Установщик проверяет конфигурацию выбранным ядром до переключения и восстанавливает Forkop при сбое установки или запуска RouteX. [Поддерживаемые настройки и порядок отката](docs/FORKOP_MIGRATION.md)
@@ -344,13 +425,13 @@ routex/
 Для сборки пакетов `.ipk` и `.apk` на Linux (используется OpenWrt SDK 24.10.6 / 25.12.3):
 
 ```sh
-./build.sh 3.2.21
+./build.sh 3.2.22
 ```
 
 Готовые артефакты появятся в `dist/release/`:
-- `routex_3.2.21.ipk` / `routex_3.2.21.apk`
-- `luci-app-routex_3.2.21.ipk` / `luci-app-routex_3.2.21.apk`
-- `luci-i18n-routex-ru_3.2.21.ipk` / `luci-i18n-routex-ru_3.2.21.apk`
+- `routex_3.2.22.ipk` / `routex_3.2.22.apk`
+- `luci-app-routex_3.2.22.ipk` / `luci-app-routex_3.2.22.apk`
+- `luci-i18n-routex-ru_3.2.22.ipk` / `luci-i18n-routex-ru_3.2.22.apk`
 - `install.sh`, `release.json`, `SHA256SUMS` (а при сборке с ключом подписи — также `SHA256SUMS.sig` и `release-signing.pub`)
 
 ---

@@ -1279,13 +1279,25 @@ function validate_plain_domain_ip_list_reference_value(reference) {
 	fail_validation("Unknown plain list reference '" + reference + "'. Aborted.");
 }
 
+function validate_custom_ruleset_url_value(url) {
+	let custom_rs = require("routing.custom_rulesets");
+	if (custom_rs.url_is_valid(url))
+		return;
+
+	fail_validation("Invalid custom rule-set URL '" + custom_rs.redact_url(url) + "'. Use a valid http:// or https:// URL. Aborted.");
+}
+
 function validate_common_rule_references(section, context) {
-	for (let value in connections.community_lists(section))
+	for (let value in connections.community_lists_raw(section))
+		validate_service_value(value, context);
+	for (let value in connections.community_lists_disabled(section))
 		validate_service_value(value, context);
 	for (let value in connections.rule_sets(section))
 		validate_ruleset_reference_value(value, context);
 	for (let value in connections.rule_sets_with_subnets(section))
 		validate_ruleset_reference_value(value, context);
+	for (let value in connections.custom_rulesets(section))
+		validate_custom_ruleset_url_value(value);
 	for (let value in list_option(section, "domain_ip_lists"))
 		validate_plain_domain_ip_list_reference_value(value);
 }
@@ -1388,23 +1400,38 @@ function validate_provider_strategy(kind, section, context) {
 }
 
 function dns_action_has_domain_matchers(section) {
+	let singbox_rulesets = require("singbox.rulesets");
 	for (let key in [ "domain", "domain_suffix", "domain_keyword", "domain_regex" ])
 		if (option(section, key, "") != "" || option(section, key + "_text", "") != "" || length(list_option(section, key)) > 0)
 			return true;
 
-	return length(connections.community_lists(section)) > 0 ||
-		length(connections.rule_sets(section)) > 0 ||
+	for (let community in connections.community_lists(section))
+		if (!singbox_rulesets.is_community_subnets_only(community))
+			return true;
+
+	for (let reference in connections.rule_sets(section))
+		if (!singbox_rulesets.is_community_subnets_only(reference))
+			return true;
+
+	return length(connections.active_custom_rulesets(section)) > 0 ||
 		length(list_option(section, "domain_ip_lists")) > 0;
 }
 
 function validate_dns_action(section, sections, context) {
 	let name = section_name(section);
+	let singbox_rulesets = require("singbox.rulesets");
 	let dns_type = option(section, "dns_type", "udp");
 	if (!contains([ "udp", "dot", "doh" ], dns_type))
 		fail_validation("DNS rule '" + name + "' uses unsupported protocol '" + dns_type + "'. Use udp, dot, or doh. Aborted.");
 	let dns_server = option(section, "dns_server", "");
 	if (!dns_server_value_valid(dns_server))
 		fail_validation("DNS rule '" + name + "' has an invalid DNS server '" + dns_server + "'. Aborted.");
+	for (let community in connections.community_lists(section))
+		if (singbox_rulesets.is_community_subnets_only(community))
+			fail_validation("DNS rule '" + name + "' cannot use subnets-only community list '" + community + "'. Remove IP-only lists from DNS rules. Aborted.");
+	for (let reference in connections.rule_sets(section))
+		if (singbox_rulesets.is_community_subnets_only(reference))
+			fail_validation("DNS rule '" + name + "' cannot use subnets-only community list '" + reference + "'. Remove IP-only lists from DNS rules. Aborted.");
 	if (length(connections.rule_sets_with_subnets(section)) > 0)
 		fail_validation("DNS rule '" + name + "' can use domain-only rule sets, but subnet extraction is enabled. Disable 'Include IP addresses and subnets'. Aborted.");
 	if (!dns_action_has_domain_matchers(section) && length(list_option(section, "fully_routed_ips")) == 0)

@@ -590,7 +590,7 @@ function rule_has_list_update_source(section) {
 
 	if (!bool_option(section, "enabled", true))
 		return false;
-	if (option(section, "community_lists", "") != "" || option(section, "rule_set", "") != "")
+	if (option(section, "community_lists", "") != "" || option(section, "rule_set", "") != "" || length(connections.active_custom_rulesets(section)) > 0)
 		return true;
 	if (option(section, "action", "") == "dns")
 		return list_has_remote_references(option(section, "domain_ip_lists", ""));
@@ -1139,7 +1139,7 @@ function subscription_cleanup_jobs() {
 		"-type", "f",
 		"-name", "*.out",
 		"-mmin", "+" + as_string(SUBSCRIPTION_JOB_ORPHAN_OUTPUT_TTL_MINUTES),
-		"-delete"
+		"-exec", "rm", "-f", "{}", "+"
 	]);
 
 	let old = command_output_from_args([
@@ -1667,7 +1667,7 @@ function component_cleanup_jobs() {
 		"-type", "f",
 		"-name", "*.out",
 		"-mmin", "+" + as_string(COMPONENT_JOB_ORPHAN_OUTPUT_TTL_MINUTES),
-		"-delete"
+		"-exec", "rm", "-f", "{}", "+"
 	]);
 	command_success_from_args([
 		"find",
@@ -1675,7 +1675,7 @@ function component_cleanup_jobs() {
 		"-type", "f",
 		"-name", "*.out.json",
 		"-mmin", "+" + as_string(COMPONENT_JOB_ORPHAN_OUTPUT_TTL_MINUTES),
-		"-delete"
+		"-exec", "rm", "-f", "{}", "+"
 	]);
 	command_success_from_args([
 		"find",
@@ -1683,7 +1683,7 @@ function component_cleanup_jobs() {
 		"-type", "f",
 		"-name", "*.json.*",
 		"-mmin", "+10",
-		"-delete"
+		"-exec", "rm", "-f", "{}", "+"
 	]);
 
 	let old = command_output_from_args([
@@ -2424,6 +2424,13 @@ function import_builtin_subnets_from_rule(section, settings) {
 		if (!singbox_rulesets_module().is_community(service))
 			continue;
 
+		if (singbox_rulesets_module().is_community_subnets_only(service)) {
+			let srs_url = singbox_rulesets_module().community_url(service);
+			if (srs_url == null || srs_url == "" || !import_custom_ruleset_subnets_from_remote(srs_url, "binary", section, "community:" + as_string(service), settings))
+				ok = false;
+			continue;
+		}
+
 		let urls = community_subnets_module().urls[as_string(service)];
 		if (type(urls) != "array")
 			continue;
@@ -3042,6 +3049,36 @@ function finish_section_nft_collection(section, collection, prepared) {
 	return ok;
 }
 
+function import_custom_rulesets_from_rule(section, settings) {
+	if (!bool_option(section, "enabled", true))
+		return true;
+
+	let urls = connections.active_custom_rulesets(section);
+	if (length(urls) == 0)
+		return true;
+
+	let name = section_name(section);
+	let include_subnets = option(section, "action", "") != "dns";
+	let proxy = service_proxy_address(settings, "lists");
+	let custom_rs = require("routing.custom_rulesets");
+
+	log_message("Importing custom rule-set URLs for '" + name + "' section", "info");
+	let res = custom_rs.import_for_section(name, urls, {
+		ruleset_folder: TMP_RULESET_FOLDER,
+		include_subnets,
+		core_bin: updates_decompile_core_bin(),
+		log_fn: log_message,
+		download_fn: function(url, dest_path) {
+			return download_to_file(url, dest_path, proxy, list_reference_label(section, "custom_rulesets", url)) && file_nonempty(dest_path);
+		}
+	});
+	if (include_subnets && res.published && file_nonempty(res.subnets_path)) {
+		if (!add_json_ruleset_subnets_to_nft_for_section(section, res.subnets_path, list_reference_label(section, "custom_rulesets", res.subnets_path)))
+			return false;
+	}
+	return res.ok;
+}
+
 function update_section_subnet_lists(section, settings) {
 	if (!bool_option(section, "enabled", true))
 		return true;
@@ -3055,7 +3092,8 @@ function update_section_subnet_lists(section, settings) {
 		for (let stage in [
 			[ "domain_ip", rebuild_domain_ip_lists_from_rule ],
 			[ "builtin_subnets", import_builtin_subnets_from_rule ],
-			[ "ruleset_subnets", import_rule_sets_with_subnets_from_rule ]
+			[ "ruleset_subnets", import_rule_sets_with_subnets_from_rule ],
+			[ "custom_rulesets", import_custom_rulesets_from_rule ]
 		])
 			if (!run_list_update_stage(stage[0], [section], settings, stage[1]))
 				ok = false;

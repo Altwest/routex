@@ -664,9 +664,11 @@ function has_community_subnet_list(value) {
 	return rule_config.has_community_subnet_list(value);
 }
 
-function rule_has_list_update_source(enabled, action, community_lists, remote_domain_lists, remote_subnet_lists, rule_set_with_subnets, domain_ip_lists) {
+function rule_has_list_update_source(enabled, action, community_lists, remote_domain_lists, remote_subnet_lists, rule_set_with_subnets, domain_ip_lists, active_custom_rulesets) {
 	if (!arg_bool(enabled))
 		return false;
+	if (as_string(active_custom_rulesets) != "")
+		return true;
 	if (as_string(action) == "dns")
 		return list_has_remote_references(domain_ip_lists);
 
@@ -679,7 +681,7 @@ function rule_has_list_update_source(enabled, action, community_lists, remote_do
 	);
 }
 
-function rule_has_nft_list_update_source(enabled, action, community_lists, remote_subnet_lists, rule_set_with_subnets, domain_ip_lists) {
+function rule_has_nft_list_update_source(enabled, action, community_lists, remote_subnet_lists, rule_set_with_subnets, domain_ip_lists, active_custom_rulesets) {
 	if (!arg_bool(enabled) || as_string(action) == "dns")
 		return false;
 
@@ -687,6 +689,7 @@ function rule_has_nft_list_update_source(enabled, action, community_lists, remot
 		has_community_subnet_list(community_lists) ||
 		as_string(remote_subnet_lists) != "" ||
 		as_string(rule_set_with_subnets) != "" ||
+		as_string(active_custom_rulesets) != "" ||
 		list_has_remote_references(domain_ip_lists)
 	);
 }
@@ -891,6 +894,7 @@ function nft_runtime_signature_body(settings, sections) {
 		body = signature_add_value(body, "rule." + name + ".community_subnet_lists", rule_config.filter_community_subnet_lists_value(connections.community_lists_value(section)));
 		body = signature_add_value(body, "rule." + name + ".remote_subnet_lists", option(section, "remote_subnet_lists", ""));
 		body = signature_add_value(body, "rule." + name + ".rule_set_with_subnets", connections.rule_sets_with_subnets_value(section));
+		body = signature_add_value(body, "rule." + name + ".custom_rulesets", connections.active_custom_rulesets_value(section));
 		body = signature_add_value(body, "rule." + name + ".domain_ip_lists", option(section, "domain_ip_lists", ""));
 	}
 
@@ -1114,11 +1118,13 @@ function append_list_update_signature_body(body, section) {
 		return body;
 
 	let action = option(section, "action", "");
+	let custom_urls = connections.active_custom_rulesets_value(section);
 	if (!rule_has_list_update_source(true, action, connections.community_lists_value(section),
 		option(section, "remote_domain_lists", ""), option(section, "remote_subnet_lists", ""),
-		connections.rule_sets_with_subnets_value(section), option(section, "domain_ip_lists", "")))
+		connections.rule_sets_with_subnets_value(section), option(section, "domain_ip_lists", ""), custom_urls))
 		return body;
 	body = signature_add_value(body, "lists." + name + ".action", action);
+	body = signature_add_value(body, "lists." + name + ".custom_rulesets", custom_urls);
 	if (action == "dns") {
 		body = signature_add_value(body, "lists." + name + ".domain_ip_lists", option(section, "domain_ip_lists", ""));
 		return body;
@@ -1670,7 +1676,8 @@ function has_list_update_sources_from_sections(sections) {
 			option(section, "remote_domain_lists", ""),
 			option(section, "remote_subnet_lists", ""),
 			connections.rule_sets_with_subnets_value(section),
-			option(section, "domain_ip_lists", "")
+			option(section, "domain_ip_lists", ""),
+			connections.active_custom_rulesets_value(section)
 		))
 			return true;
 
@@ -1685,7 +1692,8 @@ function has_nft_list_update_sources_from_sections(sections) {
 			connections.community_lists_value(section),
 			option(section, "remote_subnet_lists", ""),
 			connections.rule_sets_with_subnets_value(section),
-			option(section, "domain_ip_lists", "")
+			option(section, "domain_ip_lists", ""),
+			connections.active_custom_rulesets_value(section)
 		))
 			return true;
 
@@ -1903,9 +1911,9 @@ else if (mode == "community-service-has-subnet-list")
 else if (mode == "filter-community-subnet-lists")
 	filter_community_subnet_lists(ARGV[1]);
 else if (mode == "rule-has-list-update-source")
-	exit(rule_has_list_update_source(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7]) ? 0 : 1);
+	exit(rule_has_list_update_source(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]) ? 0 : 1);
 else if (mode == "rule-has-nft-list-update-source")
-	exit(rule_has_nft_list_update_source(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]) ? 0 : 1);
+	exit(rule_has_nft_list_update_source(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7]) ? 0 : 1);
 else if (mode == "rule-has-subscription-update-source")
 	exit(rule_has_subscription_update_source(ARGV[1], ARGV[2]) ? 0 : 1);
 else if (mode == "service-trigger-signature")

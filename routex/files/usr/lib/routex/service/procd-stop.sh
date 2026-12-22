@@ -16,7 +16,7 @@ procd_kill() {
 
     # UBUS_STATUS_NOT_FOUND is benign only while the service API is reachable.
     # Do not hide a missing/disconnected procd daemon or permission errors.
-    if [ "$result" = 4 ] && ubus call service list '{}' >/dev/null 2>&1; then
+    if { [ "$result" = 4 ] || [ "$result" = 252 ]; } && ubus call service list '{}' >/dev/null 2>&1; then
         result=0
         message=
     fi

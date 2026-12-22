@@ -702,8 +702,23 @@ function priority_levels(group_id) {
 	return result;
 }
 
-function community_lists(section) {
+function community_lists_raw(section) {
 	return whitespace_list_value(section, "community_lists");
+}
+
+function community_lists_disabled(section) {
+	return whitespace_list_value(section, "community_lists_disabled");
+}
+
+function community_lists_disabled_by(section) {
+	return option(section, "community_lists_disabled_by", "");
+}
+
+function community_lists(section) {
+	let raw = community_lists_raw(section);
+	if (length(raw) <= 1)
+		return raw;
+	return require("singbox.rulesets").reconcile_community_lists(raw, [], null).active;
 }
 
 function rule_sets(section) {
@@ -712,6 +727,22 @@ function rule_sets(section) {
 
 function rule_sets_with_subnets(section) {
 	return whitespace_list_value(section, "rule_set_with_subnets");
+}
+
+function custom_rulesets_enabled(section) {
+	return bool_option(section, "custom_rulesets_enabled", false);
+}
+
+function custom_rulesets(section) {
+	return whitespace_list_value(section, "custom_rulesets");
+}
+
+function active_custom_rulesets(section) {
+	return custom_rulesets_enabled(section) ? custom_rulesets(section) : [];
+}
+
+function active_custom_rulesets_value(section) {
+	return join(" ", active_custom_rulesets(section) || []);
 }
 
 function combined_domain_condition_text(section) {
@@ -737,14 +768,50 @@ function rule_condition_csv(section, key, kind) {
 	);
 }
 
+function has_domain_community_list(section) {
+	let rulesets = require("singbox.rulesets");
+	for (let item in community_lists(section))
+		if (!rulesets.is_community_subnets_only(item))
+			return true;
+	return false;
+}
+
+function has_domain_rule_sets(section) {
+	let rulesets = require("singbox.rulesets");
+	for (let item in rule_sets(section))
+		if (!rulesets.is_community_subnets_only(item))
+			return true;
+	return false;
+}
+
+function has_custom_domain_ruleset(section) {
+	let urls = active_custom_rulesets(section);
+	if (length(urls) == 0)
+		return false;
+	let fs = require("fs");
+	let custom_rs = require("routing.custom_rulesets");
+	let dom_path = custom_rs.domains_ruleset_path(section_name(section));
+	let raw = fs.readfile(dom_path);
+	if (raw == null || raw == "")
+		return true;
+	try {
+		let parsed = json(raw);
+		return type(parsed) == "object" && type(parsed.rules) == "array" && length(parsed.rules) > 0;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
 function has_dns_matchers(section) {
 	return rule_condition_csv(section, "domain", "domains") != "" ||
 		rule_condition_csv(section, "domain_suffix", "domains") != "" ||
 		rule_condition_csv(section, "domain_keyword", "generic") != "" ||
 		rule_condition_csv(section, "domain_regex", "generic") != "" ||
-		length(community_lists(section)) > 0 ||
-		length(rule_sets(section)) > 0 ||
-		length(rule_sets_with_subnets(section)) > 0 ||
+		has_domain_community_list(section) ||
+		has_domain_rule_sets(section) ||
+		(option(section, "action", "") != "dns" && length(rule_sets_with_subnets(section)) > 0) ||
+		has_custom_domain_ruleset(section) ||
 		option(section, "domain_ip_lists", "") != "";
 }
 
@@ -1549,8 +1616,15 @@ return {
 	dashboard_exclude_securities,
 	dashboard_exclude_groups,
 	community_lists,
+	community_lists_raw,
+	community_lists_disabled,
+	community_lists_disabled_by,
 	rule_sets,
 	rule_sets_with_subnets,
+	custom_rulesets_enabled,
+	custom_rulesets,
+	active_custom_rulesets,
+	active_custom_rulesets_value,
 	has_dns_matchers,
 	community_lists_value,
 	rule_sets_value,

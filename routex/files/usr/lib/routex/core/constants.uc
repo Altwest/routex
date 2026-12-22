@@ -16,7 +16,7 @@ function shell_quote(value) {
 function constants_map() {
 	let c = {};
 
-	c.ROUTEX_VERSION = env("ROUTEX_VERSION", "3.2.10");
+	c.ROUTEX_VERSION = env("ROUTEX_VERSION", "3.2.22");
 	c.ROUTEX_CONFIG_NAME = env("ROUTEX_CONFIG_NAME", "routex");
 	c.ROUTEX_CONFIG = env("ROUTEX_CONFIG", "/etc/config/" + c.ROUTEX_CONFIG_NAME);
 	c.ROUTEX_BIN = env("ROUTEX_BIN", "/usr/bin/routex");
@@ -82,6 +82,12 @@ function constants_map() {
 	c.SRS_MAIN_URL = env("SRS_MAIN_URL", "https://github.com/itdoginfo/allow-domains/releases/latest/download");
 	c.SRS_ADS_HAGEZI_PRO_URL = env("SRS_ADS_HAGEZI_PRO_URL", "https://github.com/zxc-rv/ad-filter/releases/latest/download/adlist.srs");
 	c.SRS_SUPERCELL_URL = env("SRS_SUPERCELL_URL", "https://raw.githubusercontent.com/ushan0v/sing-box-supercell-ruleset/main/supercell.srs");
+	c.SRS_GITHUB_URL = env("SRS_GITHUB_URL", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/github.srs");
+	c.LEGIZ_BASE_URL = env("LEGIZ_BASE_URL", "https://raw.githubusercontent.com/legiz-ru/sb-rule-sets/main");
+	c.SRS_LEGIZ_RU_BUNDLE_URL = env("SRS_LEGIZ_RU_BUNDLE_URL", c.LEGIZ_BASE_URL + "/ru-bundle.srs");
+	c.SRS_LEGIZ_NO_RUSSIA_HOSTS_URL = env("SRS_LEGIZ_NO_RUSSIA_HOSTS_URL", c.LEGIZ_BASE_URL + "/no-russia-hosts.srs");
+	c.SRS_LEGIZ_RKNASNBLOCK_URL = env("SRS_LEGIZ_RKNASNBLOCK_URL", c.LEGIZ_BASE_URL + "/rknasnblock.srs");
+	c.SRS_LEGIZ_DISCORD_VOICE_URL = env("SRS_LEGIZ_DISCORD_VOICE_URL", c.LEGIZ_BASE_URL + "/discord-voice-ip-list.srs");
 	c.SUBNETS_TWITTER = env("SUBNETS_TWITTER", c.GITHUB_RAW_URL + "/Subnets/IPv4/twitter.lst");
 	c.SUBNETS_META = env("SUBNETS_META", c.GITHUB_RAW_URL + "/Subnets/IPv4/meta.lst");
 	c.SUBNETS_DISCORD = env("SUBNETS_DISCORD", c.GITHUB_RAW_URL + "/Subnets/IPv4/discord.lst");
@@ -92,7 +98,8 @@ function constants_map() {
 	c.SUBNETS_OVH = env("SUBNETS_OVH", c.GITHUB_RAW_URL + "/Subnets/IPv4/ovh.lst");
 	c.SUBNETS_DIGITALOCEAN = env("SUBNETS_DIGITALOCEAN", c.GITHUB_RAW_URL + "/Subnets/IPv4/digitalocean.lst");
 	c.SUBNETS_CLOUDFRONT = env("SUBNETS_CLOUDFRONT", c.GITHUB_RAW_URL + "/Subnets/IPv4/cloudfront.lst");
-	c.COMMUNITY_SERVICES = env("COMMUNITY_SERVICES", "russia_inside russia_outside ukraine_inside geoblock block porn news anime youtube hdrezka tiktok google_ai google_play hodca discord meta twitter cloudflare cloudfront digitalocean hetzner ovh telegram roblox ads_hagezi_pro supercell github");
+	c.COMMUNITY_SERVICES = env("COMMUNITY_SERVICES", "russia_inside russia_outside ukraine_inside geoblock block porn news anime youtube hdrezka tiktok google_ai google_play hodca discord meta twitter cloudflare cloudfront digitalocean hetzner ovh telegram roblox ads_hagezi_pro supercell github legiz_ru_bundle legiz_no_russia_hosts legiz_rknasnblock legiz_discord_voice");
+	c.COMMUNITY_SUBNETS_ONLY_SERVICES = env("COMMUNITY_SUBNETS_ONLY_SERVICES", "legiz_rknasnblock legiz_discord_voice");
 
 	c.ZAPRET_PROVIDER_BASE_DIR = env("ZAPRET_PROVIDER_BASE_DIR", "/opt/zapret");
 	c.ZAPRET_PROVIDER_NFQWS_BIN = env("ZAPRET_PROVIDER_NFQWS_BIN", c.ZAPRET_PROVIDER_BASE_DIR + "/nfq/nfqws");

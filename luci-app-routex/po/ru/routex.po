@@ -4526,3 +4526,75 @@ msgstr "Без имени"
 
 msgid "Stale data"
 msgstr "Устаревшие данные"
+
+msgid "Legiz RU Bundle"
+msgstr "Legiz RU Bundle"
+
+msgid "Legiz No Russia Hosts"
+msgstr "Legiz No Russia Hosts"
+
+msgid "Legiz RKN ASN Block"
+msgstr "Legiz RKN ASN Block"
+
+msgid "Legiz Discord Voice"
+msgstr "Legiz Discord Voice"
+
+msgid "subnets-only"
+msgstr "только подсети"
+
+msgid "Combined RU domains bundle (legiz-ru/sb-rule-sets)"
+msgstr "Объединённый набор доменов для РФ (legiz-ru/sb-rule-sets)"
+
+msgid "Domains hosted outside Russia (legiz-ru/sb-rule-sets)"
+msgstr "Домены, размещённые вне РФ (legiz-ru/sb-rule-sets)"
+
+msgid "IPv4/IPv6 ASN subnets blocked by RKN (route rules only)"
+msgstr "Подсети IPv4/IPv6 ASN, заблокированные РКН (только правила маршрутизации)"
+
+msgid "IPv4/IPv6 Discord voice server subnets (route rules only)"
+msgstr "Подсети IPv4/IPv6 голосовых серверов Discord (только правила маршрутизации)"
+
+msgid "Select a predefined rule set. Lists marked [subnets-only] contain IPv4/IPv6 subnets only and apply to routing rules (not DNS rules)."
+msgstr "Выберите готовый набор правил. Списки с пометкой [только подсети] содержат только IPv4/IPv6-подсети и применяются только в правилах маршрутизации (не в DNS-правилах)."
+
+msgid "IP-only (subnets-only) lists cannot be used in DNS rules"
+msgstr "IP-only списки (только подсети) нельзя использовать в DNS-правилах"
+
+msgid "Automatically disabled due to"
+msgstr "Автоматически отключены из-за выбора"
+
+msgid "included in"
+msgstr "входит в состав"
+
+msgid "replaced by regional list"
+msgstr "заменён региональным списком"
+
+msgid "Disabled lists remain saved in UCI and are restored when switching back."
+msgstr "Отключённые списки сохранены в UCI и будут восстановлены при обратном переключении."
+
+msgid "Duplicate lists already included in"
+msgstr "Дублирующиеся списки уже входят в состав"
+
+msgid "Enable custom rule-set URLs"
+msgstr "Включить пользовательские rule-set URL"
+
+msgid "Download and split custom rule-set URLs (.srs, .json, .lst, .txt, or extensionless) into domain and subnet rule-sets. Turning this off keeps saved URLs in UCI."
+msgstr "Загружать и разделять пользовательские rule-set URL (.srs, .json, .lst, .txt или без расширения) на доменные и подсетевые rule-set. При выключении сохранённые URL остаются в UCI."
+
+msgid "Custom rule-set URLs"
+msgstr "Пользовательские rule-set URL"
+
+msgid "Add one or more http(s):// URLs (.srs, .json, .lst, .txt, or without extension). Format is auto-detected from content. In DNS sections, subnets are ignored."
+msgstr "Добавьте один или несколько URL http(s):// (.srs, .json, .lst, .txt или без расширения). Формат определяется автоматически по содержимому. В DNS-секциях подсети игнорируются."
+
+msgid "URL cannot be empty"
+msgstr "URL не может быть пустым"
+
+msgid "Invalid URL: whitespace is not allowed"
+msgstr "Некорректный URL: пробелы не допускаются"
+
+msgid "Invalid URL: must start with http:// or https://"
+msgstr "Некорректный URL: должен начинаться с http:// или https://"
+
+msgid "Custom rule-set URLs are enabled, but no URLs are configured. Add at least one URL or disable the toggle."
+msgstr "Пользовательские rule-set URL включены, но ни один URL не добавлен. Добавьте хотя бы один URL или отключите переключатель."

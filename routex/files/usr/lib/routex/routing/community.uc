@@ -30,13 +30,21 @@ function entries(service, folder) {
 
 // Keep the last valid family on download/validation failure. Publish a complete
 // source file atomically, before these same addresses are handed to nft.
+let publish_seq = 0;
+
 function publish(entry, input_path, normalized_path) {
+	if (type(entry) != "object" || entry.path == null || entry.path == "")
+		return false;
+	let existing = fs.lstat(entry.path);
+	if (existing && existing.type == "link")
+		return false;
+
 	let data = fs.readfile(input_path);
 	if (data == null)
 		return false;
 	let values = [];
 	let seen = {};
-	for (let value in rule.text_list_values(data, "space")) {
+	for (let value in rule.text_list_values(data, "comma-space")) {
 		if (ip.ip_family(value) != entry.family)
 			return false;
 		if (!seen[value]) {
@@ -48,29 +56,43 @@ function publish(entry, input_path, normalized_path) {
 		return false;
 	// nft list updates add elements rather than replacing sets. Keep matching
 	// routes for previously intercepted addresses until the runtime is reset.
+	// If the previous cache file is missing, empty, or corrupted, safely rebuild it.
 	let previous = fs.readfile(entry.path);
-	if (previous != null) {
+	if (previous != null && trim(previous) != "") {
 		try {
 			let old = json(previous);
-			for (let item in old.rules || []) {
-				for (let value in item.ip_cidr || []) {
-					if (ip.ip_family(value) == entry.family && !seen[value]) {
-						seen[value] = true;
-						push(values, value);
+			if (type(old) == "object" && type(old.rules) == "array") {
+				for (let item in old.rules) {
+					if (type(item) != "object" || type(item.ip_cidr) != "array")
+						continue;
+					for (let value in item.ip_cidr) {
+						if (ip.ip_family(value) == entry.family && !seen[value]) {
+							seen[value] = true;
+							push(values, value);
+						}
 					}
 				}
 			}
 		}
 		catch (e) {
-			return false;
+			// Ignore corrupted previous cache and replace it with the new valid payload.
 		}
 	}
-	let staging = entry.path + ".new";
-	let result = fs.writefile(staging, sprintf("%J\n", { version: 3, rules: [ { ip_cidr: values } ] }));
-	if (result == null || result === false)
+	let stamp = clock();
+	publish_seq++;
+	let staging = sprintf("%s.tmp.%d.%d.%d", entry.path, stamp[0], stamp[1], publish_seq);
+	let payload = sprintf("%J\n", { version: 3, rules: [ { ip_cidr: values } ] });
+	let fh = fs.open(staging, "wex", 384);
+	if (!fh)
 		return false;
-	result = fs.writefile(normalized_path, join("\n", values) + "\n");
-	if (result == null || result === false) {
+	let written = fh.write(payload);
+	let closed = fh.close();
+	if (written != length(payload) || !closed) {
+		fs.unlink(staging);
+		return false;
+	}
+	let norm_res = fs.writefile(normalized_path, join("\n", values) + "\n");
+	if (norm_res == null || norm_res === false) {
 		fs.unlink(staging);
 		return false;
 	}

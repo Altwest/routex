@@ -415,7 +415,7 @@ function helper_success(mode, args) {
 
 function cleanup_stale_tmp_files() {
 	command_success_from_args([ "find", "/tmp", "-maxdepth", "1", "-type", "d", "-name", "routex-updates.*", "-mmin", "+" + as_string(TMP_STALE_TTL_MINUTES), "-exec", "test", "!", "-e", "{}/.keep-rollback", ";", "-exec", "rm", "-rf", "{}", "+" ]);
-	command_success_from_args([ "find", "/tmp", "-maxdepth", "1", "-type", "f", "(", "-name", "routex-updates-command.*", "-o", "-name", "routex-updates-http.*", ")", "-mmin", "+" + as_string(TMP_FILE_STALE_TTL_MINUTES), "-delete" ]);
+	command_success_from_args([ "find", "/tmp", "-maxdepth", "1", "-type", "f", "(", "-name", "routex-updates-command.*", "-o", "-name", "routex-updates-http.*", ")", "-mmin", "+" + as_string(TMP_FILE_STALE_TTL_MINUTES), "-exec", "rm", "-f", "{}", "+" ]);
 }
 
 function init_tmp_dir() {
