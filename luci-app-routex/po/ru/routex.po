@@ -320,7 +320,7 @@ msgid "Before existing device rules"
 msgstr "Перед существующими правилами устройств"
 
 msgid "Block connection"
-msgstr "Заблокировать соединение"
+msgstr "Заблокировано"
 
 msgid "Block the connection"
 msgstr "Заблокировать соединение"
