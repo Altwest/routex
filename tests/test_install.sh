@@ -241,6 +241,30 @@ add)
 	# Simulate OpenWrt apk requiring --allow-untrusted for local unsigned packages
 	case "$*" in
 	*--allow-untrusted*)
+		if [ -n "${ROUTEX_ROOT:-}" ] && [ -f "$ROUTEX_ROOT/lib/apk/db/installed" ]; then
+			for _arg in "$@"; do
+				_base="${_arg##*/}"
+				case "$_base" in
+				routex_*.apk | luci-app-routex_*.apk | luci-i18n-routex-ru_*.apk)
+					_pkg="${_base%%_*}"
+					_ver="${_base#*_}"
+					_ver="${_ver%.apk}"
+					awk -v p="$_pkg" -v v="$_ver" '
+						BEGIN { RS=""; ORS="\n\n"; updated=0 }
+						$0 ~ ("(^|\n)P:" p "(\n|$)") {
+							sub(/V:[^\n]+/, "V:" v)
+							updated=1
+						}
+						{ print }
+						END {
+							if (!updated) printf "P:%s\nV:%s\n\n", p, v
+						}
+					' "$ROUTEX_ROOT/lib/apk/db/installed" >"$ROUTEX_ROOT/lib/apk/db/installed.tmp"
+					mv "$ROUTEX_ROOT/lib/apk/db/installed.tmp" "$ROUTEX_ROOT/lib/apk/db/installed"
+					;;
+				esac
+			done
+		fi
 		exit 0
 		;;
 	*.apk*)
@@ -271,7 +295,7 @@ compare-versions)
 	;;
 remove)
 	echo "opkg_remove:$2" >>"$SB_EVENTS"
-	if [ "${MOCK_OPKG_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
+	if [ "${MOCK_OPKG_TRACK_STATUS:-1}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
 		awk -v p="$2" 'BEGIN{RS=""; ORS="\n\n"} $0 !~ ("Package: " p "(\n|$)") { print }' \
 			"$ROUTEX_ROOT/usr/lib/opkg/status" >"$ROUTEX_ROOT/usr/lib/opkg/status.tmp"
 		mv "$ROUTEX_ROOT/usr/lib/opkg/status.tmp" "$ROUTEX_ROOT/usr/lib/opkg/status"
@@ -319,7 +343,7 @@ install)
 			esac
 		done
 	fi
-	if [ "${MOCK_OPKG_TRACK_STATUS:-0}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
+	if [ "${MOCK_OPKG_TRACK_STATUS:-1}" = 1 ] && [ -n "${ROUTEX_ROOT:-}" ]; then
 		for arg in "$@"; do
 			base="${arg##*/}"
 			if [ "${MOCK_OPKG_NO_DOWNGRADE:-0}" = 1 ] && [ "$base" = "routex_3.2.6.ipk" ]; then

@@ -1070,6 +1070,50 @@ pkg_install_files() {
 	fi
 }
 
+pkg_version_matches() {
+	local actual_ver="${1:-}" expected_ver="${2:-}"
+	[ -n "$actual_ver" ] && [ -n "$expected_ver" ] || return 1
+	if [ "$actual_ver" = "$expected_ver" ]; then
+		return 0
+	fi
+	case "$actual_ver" in
+	"${expected_ver}-"*) return 0 ;;
+	esac
+	return 1
+}
+
+pkg_install_routex_file() {
+	local pkg_name="$1" pkg_file="$2" target_ver="$3" cur_ver="" cmp=""
+	if [ "$PM" = "apk" ]; then
+		pkg_install_files 1 "$pkg_file"
+		return $?
+	fi
+	cur_ver=$(pkg_installed_version "$pkg_name" 2>/dev/null || true)
+	if [ -n "$cur_ver" ]; then
+		cmp=$(vercmp "$cur_ver" "$target_ver" 2>/dev/null || echo 0)
+		if [ "$cmp" = "1" ]; then
+			log "info: downgrading $pkg_name ($cur_ver -> $target_ver) with opkg --force-downgrade"
+			pkg_install_files 1 --force-downgrade "$pkg_file"
+			return $?
+		elif [ "$cmp" = "0" ]; then
+			log "info: reinstalling $pkg_name ($cur_ver -> $target_ver) with opkg --force-reinstall"
+			pkg_install_files 1 --force-reinstall "$pkg_file"
+			return $?
+		fi
+	fi
+	pkg_install_files 1 "$pkg_file"
+}
+
+verify_installed_routex_pkg() {
+	local pkg_name="$1" expected_ver="$2" actual_ver=""
+	actual_ver=$(pkg_installed_version "$pkg_name" 2>/dev/null || true)
+	if pkg_version_matches "$actual_ver" "$expected_ver"; then
+		return 0
+	fi
+	log "error: post-install version mismatch for $pkg_name: expected=$expected_ver actual=${actual_ver:-none}"
+	return 1
+}
+
 http_get() {
 	local url="$1" out="$2" errf="" rc=0 code="" err_line=""
 	LAST_FETCH_ERROR=""
@@ -5216,9 +5260,28 @@ do_install_or_update() {
 				fail 3 "$(t 'Package installation failed' 'Ошибка установки пакетов')"
 			fi
 		fi
+		for verify_pkg in routex luci-app-routex; do
+			if ! verify_installed_routex_pkg "$verify_pkg" "$VERSION"; then
+				rollback_failed_update "Installed version of $verify_pkg does not match target $VERSION" "$was_running" "$was_enabled"
+				rollback_trafira_migration
+				rollback_forkop_migration
+				cleanup_dual_rollback_state
+				fail 3 "$(t 'Installed version of %s does not match target %s' 'Установленная версия %s не совпадает с целевой %s' "$verify_pkg" "$VERSION")"
+			fi
+		done
+		if [ -f "$WORK/$pkg_i18n" ]; then
+			if ! verify_installed_routex_pkg luci-i18n-routex-ru "$VERSION"; then
+				rollback_failed_update "Installed version of luci-i18n-routex-ru does not match target $VERSION" "$was_running" "$was_enabled"
+				rollback_trafira_migration
+				rollback_forkop_migration
+				cleanup_dual_rollback_state
+				fail 3 "$(t 'Installed version of %s does not match target %s' 'Установленная версия %s не совпадает с целевой %s' "luci-i18n-routex-ru" "$VERSION")"
+			fi
+		fi
 	else
-		if ! pkg_install_files 1 "$WORK/$pkg_backend"; then
-			rollback_failed_update "Failed to install $pkg_backend" "$was_running" "$was_enabled"
+		if ! pkg_install_routex_file routex "$WORK/$pkg_backend" "$VERSION" ||
+			! verify_installed_routex_pkg routex "$VERSION"; then
+			rollback_failed_update "Failed to install or verify $pkg_backend ($VERSION)" "$was_running" "$was_enabled"
 			rollback_trafira_migration
 			rollback_forkop_migration
 			cleanup_dual_rollback_state
@@ -5231,15 +5294,23 @@ do_install_or_update() {
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to persist backend_installed state in update journal' 'Не удалось записать этап backend_installed в журнал состояния')"
 		fi
-		if ! pkg_install_files 1 "$WORK/$pkg_app"; then
-			rollback_failed_update "Failed to install $pkg_app after $pkg_backend succeeded" "$was_running" "$was_enabled"
+		if ! pkg_install_routex_file luci-app-routex "$WORK/$pkg_app" "$VERSION" ||
+			! verify_installed_routex_pkg luci-app-routex "$VERSION"; then
+			rollback_failed_update "Failed to install or verify $pkg_app ($VERSION) after $pkg_backend succeeded" "$was_running" "$was_enabled"
 			rollback_trafira_migration
 			rollback_forkop_migration
 			cleanup_dual_rollback_state
 			fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_app")"
 		fi
 		if [ -f "$WORK/$pkg_i18n" ]; then
-			pkg_install_files 1 "$WORK/$pkg_i18n" || warn "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_i18n")"
+			if ! pkg_install_routex_file luci-i18n-routex-ru "$WORK/$pkg_i18n" "$VERSION" ||
+				! verify_installed_routex_pkg luci-i18n-routex-ru "$VERSION"; then
+				rollback_failed_update "Failed to install or verify $pkg_i18n ($VERSION)" "$was_running" "$was_enabled"
+				rollback_trafira_migration
+				rollback_forkop_migration
+				cleanup_dual_rollback_state
+				fail 3 "$(t 'Failed to install %s' 'Не удалось установить %s' "$pkg_i18n")"
+			fi
 		fi
 	fi
 
