@@ -1,18 +1,18 @@
 # Сохранение нового локального Release Candidate после глубокого аудита (Задача 9)
 
-**Дата сохранения:** `2026-12-21 16:02 +04:00`  
-**Дата последней проверки архива:** `2026-12-21 16:08 +04:00`  
-**Версия:** `3.2.22` (после закрытия всех 10 ошибок глубокого аудита **B-01–B-10**)  
-**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1`  
-**Источник финальных пакетов:** `/opt/routex-3.2.22-deep-audit/build-final/src/dist/release/`
+**Дата сохранения:** `2026-12-21 16:02 +04:00`
+**Дата последней проверки архива:** `2026-12-21 16:08 +04:00`
+**Версия:** `3.2.22` (после закрытия всех 10 ошибок глубокого аудита **B-01–B-10**)
+**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1`
+**Источник финальных пакетов:** `<validation-artifacts>/build-final/src/dist/release/`
 
 ---
 
 ## 1. Параметры сохранённого архива
 
-- **Путь к архиву:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-deep-audit.tar.gz`
-- **Файл контрольной суммы:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-deep-audit-SHA256.txt`
-- **Копия отчёта сохранности рядом с архивом:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\deep-audit-rc-preservation.md`
+- **Путь к архиву:** `<validation-artifacts>/routex-3.2.22-rc-deep-audit.tar.gz`
+- **Файл контрольной суммы:** `<validation-artifacts>/routex-3.2.22-rc-deep-audit-SHA256.txt`
+- **Копия отчёта сохранности рядом с архивом:** `<validation-artifacts>/deep-audit-rc-preservation.md`
 - **Размер архива:** `3 580 581` байт (~`3.41 MiB`)
 - **SHA-256 архива (проверено `Get-FileHash` и `sha256sum`):** `5e0897c370f0b66c67cb9a5aa37624fe4d4a1c76ac35fcb257be029e09010ec5` (**MATCH**)
 - **Проверка `tar -tf`:** `337` записей (`GIT_ENTRIES=0`, `TMP_CACHE_ENTRIES=0`, `0` секретов, `0` mock-файлов в production, `0` пользовательских данных)
@@ -21,10 +21,10 @@
 
 ## 2. Сохранность старых RC-архивов и окружений
 
-- `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc.tar.gz` (`3 589 814` байт) — сохранён без изменений
-- `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar.gz` (`5 653 831` байт) — сохранён без изменений
-- `C:\Users\ПК\Desktop\Ubuntu-24.04-backup.tar` — сохранён без изменений
-- `Ubuntu-24.04`, `routex-test`, `routex-openwrt` и QEMU-диски — не изменялись
+- `<validation-artifacts>/routex-3.2.22-rc.tar.gz` (`3 589 814` байт) — сохранён без изменений
+- `<validation-artifacts>/routex-3.2.22-rc-task7.tar.gz` (`5 653 831` байт) — сохранён без изменений
+- `<local-backup-archive>` — сохранён без изменений
+- `Ubuntu-24.04`, `<test-env>`, `<test-stand>` и QEMU-диски — не изменялись
 
 ---
 
@@ -57,7 +57,7 @@
 ## 5. Команды проверки архива (PowerShell)
 
 ```powershell
-Get-FileHash "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-deep-audit.tar.gz" -Algorithm SHA256
-Get-Content "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-deep-audit-SHA256.txt"
-tar -tf "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-deep-audit.tar.gz"
+Get-FileHash "<validation-artifacts>/routex-3.2.22-rc-deep-audit.tar.gz" -Algorithm SHA256
+Get-Content "<validation-artifacts>/routex-3.2.22-rc-deep-audit-SHA256.txt"
+tar -tf "<validation-artifacts>/routex-3.2.22-rc-deep-audit.tar.gz"
 ```

@@ -1,8 +1,8 @@
 # Исправление функциональных проблем B-03, B-04 и B-05 (Задача 5)
 
-**Дата:** `2026-12-21`  
-**Область:** только **B-03**, **B-04** и **B-05** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md)  
-**Логи проверок:** `/opt/routex-3.2.22-deep-audit/logs/fixes-b03-b04-b05/`
+**Дата:** `2026-12-21`
+**Область:** только **B-03**, **B-04** и **B-05** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md)
+**Логи проверок:** `<validation-artifacts>/logs/fixes-b03-b04-b05/`
 
 ---
 
@@ -46,7 +46,7 @@
 | Реальный `sing-box check -c` (`1.14.10-extended-2.7.6`) | **PASS** | `11_singbox_check.log` |
 
 ### Сборка IPK/APK и проверка на обеих QEMU VM OpenWrt
-Собранные пакеты в `/opt/routex-3.2.22-deep-audit/build-b03-b04-b05/src/dist/release/`:
+Собранные пакеты в `<validation-artifacts>/build-b03-b04-b05/src/dist/release/`:
 - `routex_3.2.22.ipk` (`649 152` Б, `SHA-256: 4d335323808312975441cef9ea4f9974ab013143bf0ceeb7854ad8767324be54`)
 - `routex_3.2.22.apk` (`649 788` Б, `SHA-256: 8dfa54239d5601a69706ec7ea9aea96ebdc78d56b765d39c1fbb57953dd44350`)
 
@@ -64,4 +64,4 @@
 
 - **B-06–B-10 не изменялись** (`routing/community.uc`, `singbox/rulesets.uc:community_url()`, публикация парных файлов в `custom_rulesets.uc:import_for_section()`, `nft/stream_load.sh` не изменялись).
 - **Security hardening, URL validation, ACL и формат UCI не изменялись** (`test_rulesets_security.sh`, `test_luci_security.mjs`, `test_acl.sh` не нарушены).
-- `git commit`, `git tag`, `git push`, GitHub Release и изменения в `routex-test`, `routex-openwrt`, `Ubuntu-24.04-backup.tar` и пользовательском роутере **не выполнялись**.
+- `git commit`, `git tag`, `git push`, GitHub Release и изменения в `<test-env>`, `<test-stand>`, `Ubuntu-24.04-backup.tar` и пользовательском роутере **не выполнялись**.

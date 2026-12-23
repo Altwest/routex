@@ -1,7 +1,7 @@
 # Сквозной интеграционный аудит: Legiz, региональные списки, custom rule-sets и потоковый nftables
 
-Дата: 2026-12-20  
-Интеграционный тест: `tests/test_rulesets_end_to_end.sh`  
+Дата: 2026-12-20
+Интеграционный тест: `tests/test_rulesets_end_to_end.sh`
 Окружение: OpenWrt 24.10.6 (`x86_64`, реальный `ucode` + BusyBox `awk`), Windows Node.js `v26.13.1`, WSL2 Ubuntu 24.04 (`shellcheck`, `jq`, `msgfmt`, OpenWrt SDK 24.10.6 IPK & 25.12.3 APK).
 
 ---

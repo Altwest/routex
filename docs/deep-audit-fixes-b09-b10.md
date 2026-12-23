@@ -1,8 +1,8 @@
 # Исправление функциональных проблем B-09 и B-10 (Задача 7)
 
-**Дата:** `2026-12-21`  
-**Область:** **B-09** и **B-10** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md) — закрытие последних двух ошибок глубокого аудита (**все 10 из 10 ошибок B-01–B-10 закрыты**)  
-**Логи проверок:** `/opt/routex-3.2.22-deep-audit/logs/fixes-b09-b10/`
+**Дата:** `2026-12-21`
+**Область:** **B-09** и **B-10** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md) — закрытие последних двух ошибок глубокого аудита (**все 10 из 10 ошибок B-01–B-10 закрыты**)
+**Логи проверок:** `<validation-artifacts>/logs/fixes-b09-b10/`
 
 ---
 
@@ -45,7 +45,7 @@
 | Производительность `stream_load.sh emit` на **57 000 IPv4 CIDR** (`--flush`) | **`529 ms`** | `15_perf.log` |
 
 ### Сборка IPK/APK и проверка на обеих QEMU VM OpenWrt
-Собранные пакеты в `/opt/routex-3.2.22-deep-audit/build-b09-b10/src/dist/release/`:
+Собранные пакеты в `<validation-artifacts>/build-b09-b10/src/dist/release/`:
 - `routex_3.2.22.ipk` (`650 164` Б, `SHA-256: 64ca93e817818be461cb178a4bccf013080c3ad0d916898e3ce774d539c4d3f3`)
 - `routex_3.2.22.apk` (`650 884` Б, `SHA-256: 8a3b88218f347985133f7afae9d6400df888a35ae8f930b8b9d8a3a56b33ef21`)
 
@@ -79,4 +79,4 @@
 ## 5. Подтверждение соблюдения ограничений
 
 - **Security hardening, URL validation, ACL и формат UCI не изменялись** (`test_rulesets_security.sh`, `test_luci_security.mjs`, `test_acl.sh` — **PASS**).
-- `git commit`, `git tag`, `git push`, GitHub Release, `routex-test`, `routex-openwrt`, `Ubuntu-24.04-backup.tar` и пользовательский роутер **не затрагивались**.
+- `git commit`, `git tag`, `git push`, GitHub Release, `<test-env>`, `<test-stand>`, `Ubuntu-24.04-backup.tar` и пользовательский роутер **не затрагивались**.

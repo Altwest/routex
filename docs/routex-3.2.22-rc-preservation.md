@@ -5,8 +5,8 @@
 - **Дата сохранения:** `2026-12-20 21:50 +04:00`
 - **Версия Release Candidate:** `3.2.22`
 - **Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1` (ветка `master`)
-- **Путь хранения архива:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc.tar.gz`
-- **Файл контрольной суммы рядом с архивом:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\SHA256SUMS`
+- **Путь хранения архива:** `<validation-artifacts>/routex-3.2.22-rc.tar.gz`
+- **Файл контрольной суммы рядом с архивом:** `<validation-artifacts>/SHA256SUMS`
 - **Размер архива:** `3 589 814` байт (~3.42 MiB)
 - **SHA-256 архива:** `de97efe5e001bc4dd3e2a1702d95959eb93337a40b191e899557ea49d42a3b60`
 - **Количество записей в архиве (`tar -tf`):** `352` (`0` записей `.git`)
@@ -26,7 +26,7 @@
    - `install.sh` (`3.2.22`)
    - `release.json` (`version: "3.2.22"`, `tag: "3.2.22"`)
    - `SHA256SUMS` — зафиксированные контрольные суммы собранных в Задаче 10 пакетов `routex_3.2.22.{ipk,apk}`, `luci-app-routex_3.2.22.{ipk,apk}`, `luci-i18n-routex-ru_3.2.22.{ipk,apk}`, `install.sh` и `release.json` *(бинарные `.ipk`/`.apk` пересобираются командой `./build.sh 3.2.22` в Linux/OpenWrt SDK или CI, так как прежний кэш SDK находился в `Ubuntu-24.04`, который не затрагивался)*
-3. **`routex-3.2.22-rc/virtual-openwrt/`** — снимок изолированной виртуальной OpenWrt `routex-test` (без секретов и бинарников):
+3. **`routex-3.2.22-rc/virtual-openwrt/`** — снимок изолированной виртуальной OpenWrt `<test-env>` (без секретов и бинарников):
    - `etc-config-routex` (`/etc/config/routex`)
    - `matrix.tsv` (матрица совместимости 5 ядер)
    - `cores-SHA256SUMS`, `runs-SHA256SUMS`
@@ -45,13 +45,13 @@
 
 ```powershell
 # Проверка SHA-256 контрольной суммы
-Get-FileHash "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc.tar.gz" -Algorithm SHA256
+Get-FileHash "<validation-artifacts>/routex-3.2.22-rc.tar.gz" -Algorithm SHA256
 
 # Сравнение с эталонным SHA256
-Get-Content "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\SHA256SUMS"
+Get-Content "<validation-artifacts>/SHA256SUMS"
 
 # Просмотр содержимого архива
-tar -tf "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc.tar.gz"
+tar -tf "<validation-artifacts>/routex-3.2.22-rc.tar.gz"
 ```
 
 Ожидаемый SHA-256:

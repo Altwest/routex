@@ -1,8 +1,8 @@
 # Исправление функциональных проблем B-01 и B-02 (Задача 4)
 
-**Дата:** `2026-12-21`  
-**Область:** только **B-01** и **B-02** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md)  
-**Логи проверок:** `/opt/routex-3.2.22-deep-audit/logs/fixes-b01-b02/`
+**Дата:** `2026-12-21`
+**Область:** только **B-01** и **B-02** из [deep-audit-backend-findings.md](deep-audit-backend-findings.md)
+**Логи проверок:** `<validation-artifacts>/logs/fixes-b01-b02/`
 
 ---
 
@@ -59,7 +59,7 @@
 
 ## 4. Сборка IPK/APK и проверка на обеих QEMU VM OpenWrt
 
-Сборка выполнена в изолированном каталоге `/opt/routex-3.2.22-deep-audit/build-b01-b02/src/dist/release/` (старые RC-архивы не затрагивались):
+Сборка выполнена в изолированном каталоге `<validation-artifacts>/build-b01-b02/src/dist/release/` (старые RC-архивы не затрагивались):
 - `routex_3.2.22.ipk` (`648 640` Б, `SHA-256: f6d8dddf8f5ac040be6b950587358d1c634a5e79f311c509b3618fba355970a0`)
 - `routex_3.2.22.apk` (`649 268` Б, `SHA-256: 066d51b0d295b301cd215ad61883fa8555ce8f94b972253dcfb40e6cd6a04c84`)
 - `luci-app-routex_3.2.22.ipk` / `.apk`, `luci-i18n-routex-ru_3.2.22.ipk` / `.apk` — собраны без ошибок (`12_build_ipk_apk.log`).
@@ -80,4 +80,4 @@
 - **B-03–B-10 не изменялись** (`routing/custom_rulesets.uc`, `routing/community.uc`, `singbox/rulesets.uc`, `nft/stream_load.sh`, `has_dns_matchers()` не модифицировались).
 - **Security hardening, ACL, LuCI-логика и формат UCI не изменялись** (`test_rulesets_security.sh` и `test_luci_security.mjs` — **PASS**).
 - `git commit`, `git tag`, `git push`, GitHub Release и установка на пользовательский роутер **не выполнялись**.
-- `routex-test`, `routex-openwrt` и `Ubuntu-24.04-backup.tar` **не изменялись**.
+- `<test-env>`, `<test-stand>` и `Ubuntu-24.04-backup.tar` **не изменялись**.

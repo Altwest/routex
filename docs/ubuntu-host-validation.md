@@ -2,12 +2,12 @@
 
 ## 1. Условия выполнения
 
-- **Рабочий каталог исходников (из распакованного RC-архива):** `/opt/routex-3.2.22-validation/source/routex-3.2.22-rc/source`
-- **Каталог логов:** `/opt/routex-3.2.22-validation/logs/host/`
+- **Рабочий каталог исходников (из распакованного RC-архива):** `<validation-artifacts>/source/routex-3.2.22-rc/source`
+- **Каталог логов:** `<validation-artifacts>/logs/host/`
 - **Версии инструментов на `Ubuntu 24.04 LTS` (`amd64`):**
   - `bash 5.2.21`, `dash` (POSIX), `shellcheck 0.9.0`, `jq 1.7`, `msgfmt 0.21`, `node v18.19.1` (Ubuntu apt)
   - `ucode`: отсутствует на Ubuntu host (устанавливается только в OpenWrt runtime/rootfs)
-- **Ограничения соблюдены:** исходники не изменялись, IPK/APK не собирались, QEMU и OpenWrt не запускались, `routex-test`/`routex-openwrt`/`Ubuntu-24.04-backup.tar` не затрагивались.
+- **Ограничения соблюдены:** исходники не изменялись, IPK/APK не собирались, QEMU и OpenWrt не запускались, `<test-env>`/`<test-stand>`/`Ubuntu-24.04-backup.tar` не затрагивались.
 
 ---
 
@@ -15,20 +15,20 @@
 
 | # | Проверка | Команда | Exit code | Статус | Лог |
 | --- | --- | --- | ---: | :---: | --- |
-| 1a | ShellCheck (все `.sh` + `init.d` в режиме `-s dash`) | `find . -type f \( -name '*.sh' -o -path '*/init.d/*' \) -print0 \| xargs -0 shellcheck -s dash` | `123` | **FAIL (ожидаемо для `build.sh` и `init.d`)** | `/opt/routex-3.2.22-validation/logs/host/01a_shellcheck_all_dash.log` |
-| 1b | ShellCheck (проектный профиль CI / `CONTRIBUTING.md`) | `shellcheck -s dash install.sh ... tests/*.sh`, `shellcheck build.sh`, `shellcheck -s dash -e SC1091,... routex/files/etc/init.d/routex` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/01b_shellcheck_project.log` |
-| 2 | JSON validation | `find . -type f -name '*.json' -print0 \| xargs -0 -n1 jq empty` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/02_jq_json.log` |
-| 3 | Локализация PO | `msgfmt -c -o /dev/null luci-app-routex/po/ru/routex.po` | `0` | **PASS** *(3 header warnings)* | `/opt/routex-3.2.22-validation/logs/host/03_msgfmt_po.log` |
-| 4a | LuCI main bundle check | `node scripts/build-luci-main.mjs --check` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/04a_luci_bundle_check.log` |
-| 4b | JS syntax check | `find luci-app-routex -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \| xargs -0 -n1 node --check` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/04b_js_syntax.log` |
-| 5 | `ucode` syntax check (Ubuntu host) | `find routex -type f -name '*.uc' -print0 \| xargs -0 -n1 ucode -c` | `127` | **BLOCKED (нет `ucode` в Ubuntu)** | `/opt/routex-3.2.22-validation/logs/host/05_ucode_syntax.log` |
-| 6 | LuCI Legiz tests | `node tests/test_luci_legiz.mjs` | `1` | **FAIL (Node v18.19.1)** | `/opt/routex-3.2.22-validation/logs/host/06_test_luci_legiz.log` |
-| 7 | LuCI security tests | `node tests/test_luci_security.mjs` | `1` | **FAIL (Node v18.19.1)** | `/opt/routex-3.2.22-validation/logs/host/07_test_luci_security.log` |
-| 8 | ACL separation test | `dash tests/test_acl.sh` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/08_test_acl.log` |
-| 9 | Streaming nftables test | `dash tests/test_nft_streaming.sh` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/09_test_nft_streaming.log` |
-| 10 | Rulesets security test (Ubuntu host) | `dash tests/test_rulesets_security.sh` | `1` | **BLOCKED (нет `ucode` в Ubuntu)** | `/opt/routex-3.2.22-validation/logs/host/10_test_rulesets_security.log` |
-| 11 | Rulesets end-to-end test (Ubuntu host) | `dash tests/test_rulesets_end_to_end.sh` | `127` | **BLOCKED (нет `ucode` в Ubuntu)** | `/opt/routex-3.2.22-validation/logs/host/11_test_rulesets_end_to_end.log` |
-| 12 | Forkop migration test (Ubuntu host) | `dash tests/test_forkop_migration.sh` | `1` | **BLOCKED (нет `ucode` в Ubuntu)** | `/opt/routex-3.2.22-validation/logs/host/12_test_forkop_migration.log` |
+| 1a | ShellCheck (все `.sh` + `init.d` в режиме `-s dash`) | `find . -type f \( -name '*.sh' -o -path '*/init.d/*' \) -print0 \| xargs -0 shellcheck -s dash` | `123` | **FAIL (ожидаемо для `build.sh` и `init.d`)** | `<validation-artifacts>/logs/host/01a_shellcheck_all_dash.log` |
+| 1b | ShellCheck (проектный профиль CI / `CONTRIBUTING.md`) | `shellcheck -s dash install.sh ... tests/*.sh`, `shellcheck build.sh`, `shellcheck -s dash -e SC1091,... routex/files/etc/init.d/routex` | `0` | **PASS** | `<validation-artifacts>/logs/host/01b_shellcheck_project.log` |
+| 2 | JSON validation | `find . -type f -name '*.json' -print0 \| xargs -0 -n1 jq empty` | `0` | **PASS** | `<validation-artifacts>/logs/host/02_jq_json.log` |
+| 3 | Локализация PO | `msgfmt -c -o /dev/null luci-app-routex/po/ru/routex.po` | `0` | **PASS** *(3 header warnings)* | `<validation-artifacts>/logs/host/03_msgfmt_po.log` |
+| 4a | LuCI main bundle check | `node scripts/build-luci-main.mjs --check` | `0` | **PASS** | `<validation-artifacts>/logs/host/04a_luci_bundle_check.log` |
+| 4b | JS syntax check | `find luci-app-routex -type f \( -name '*.js' -o -name '*.mjs' \) -print0 \| xargs -0 -n1 node --check` | `0` | **PASS** | `<validation-artifacts>/logs/host/04b_js_syntax.log` |
+| 5 | `ucode` syntax check (Ubuntu host) | `find routex -type f -name '*.uc' -print0 \| xargs -0 -n1 ucode -c` | `127` | **BLOCKED (нет `ucode` в Ubuntu)** | `<validation-artifacts>/logs/host/05_ucode_syntax.log` |
+| 6 | LuCI Legiz tests | `node tests/test_luci_legiz.mjs` | `1` | **FAIL (Node v18.19.1)** | `<validation-artifacts>/logs/host/06_test_luci_legiz.log` |
+| 7 | LuCI security tests | `node tests/test_luci_security.mjs` | `1` | **FAIL (Node v18.19.1)** | `<validation-artifacts>/logs/host/07_test_luci_security.log` |
+| 8 | ACL separation test | `dash tests/test_acl.sh` | `0` | **PASS** | `<validation-artifacts>/logs/host/08_test_acl.log` |
+| 9 | Streaming nftables test | `dash tests/test_nft_streaming.sh` | `0` | **PASS** | `<validation-artifacts>/logs/host/09_test_nft_streaming.log` |
+| 10 | Rulesets security test (Ubuntu host) | `dash tests/test_rulesets_security.sh` | `1` | **BLOCKED (нет `ucode` в Ubuntu)** | `<validation-artifacts>/logs/host/10_test_rulesets_security.log` |
+| 11 | Rulesets end-to-end test (Ubuntu host) | `dash tests/test_rulesets_end_to_end.sh` | `127` | **BLOCKED (нет `ucode` в Ubuntu)** | `<validation-artifacts>/logs/host/11_test_rulesets_end_to_end.log` |
+| 12 | Forkop migration test (Ubuntu host) | `dash tests/test_forkop_migration.sh` | `1` | **BLOCKED (нет `ucode` в Ubuntu)** | `<validation-artifacts>/logs/host/12_test_forkop_migration.log` |
 
 ---
 
@@ -53,20 +53,20 @@
 ## 4. Задача 3 — подготовка недостающих host-инструментов и повторный прогон
 
 ### Установленные / настроенные инструменты (без изменения исходников)
-- **Node.js:** `v22.14.0` (`npm 10.9.2`), установлен локально в `/opt/routex-3.2.22-validation/tools/node/bin/node` (`import.meta.dirname` работает).
+- **Node.js:** `v22.14.0` (`npm 10.9.2`), установлен локально в `<validation-artifacts>/tools/node/bin/node` (`import.meta.dirname` работает).
 - **`ucode`:** обёртка `/usr/local/bin/ucode` поверх нативного бинарника OpenWrt 24.10.6 rootfs (`/root/.cache/routex/openwrt-24.10.6-rootfs/usr/bin/ucode`, версия пакета `2025.07.18~3f64c808-r1`, с загрузкой `fs.so` и `uci.so` через `ld-musl-x86_64.so.1`; на роутер не устанавливался).
 
-### Результаты повторных проверок (логи в `/opt/routex-3.2.22-validation/logs/host/task3/`)
+### Результаты повторных проверок (логи в `<validation-artifacts>/logs/host/task3/`)
 
 | # | Проверка | Exit code | Статус | Лог |
 | --- | --- | ---: | :---: | --- |
-| 1 | `node tests/test_luci_legiz.mjs` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/01_test_luci_legiz.log` |
-| 2 | `node tests/test_luci_security.mjs` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/02_test_luci_security.log` |
-| 3 | `ucode -c` по всем `.uc` (`162` файла) | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/03_ucode_syntax.log` |
-| 4 | `dash tests/test_rulesets_security.sh` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/04_test_rulesets_security.log` |
-| 5 | `dash tests/test_rulesets_end_to_end.sh` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/05_test_rulesets_end_to_end.log` |
-| 6 | `dash tests/test_forkop_migration.sh` | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/06_test_forkop_migration.log` |
-| 7 | ShellCheck (проектный профиль из `CONTRIBUTING.md`) | `0` | **PASS** | `/opt/routex-3.2.22-validation/logs/host/task3/07_shellcheck_project.log` |
+| 1 | `node tests/test_luci_legiz.mjs` | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/01_test_luci_legiz.log` |
+| 2 | `node tests/test_luci_security.mjs` | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/02_test_luci_security.log` |
+| 3 | `ucode -c` по всем `.uc` (`162` файла) | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/03_ucode_syntax.log` |
+| 4 | `dash tests/test_rulesets_security.sh` | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/04_test_rulesets_security.log` |
+| 5 | `dash tests/test_rulesets_end_to_end.sh` | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/05_test_rulesets_end_to_end.log` |
+| 6 | `dash tests/test_forkop_migration.sh` | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/06_test_forkop_migration.log` |
+| 7 | ShellCheck (проектный профиль из `CONTRIBUTING.md`) | `0` | **PASS** | `<validation-artifacts>/logs/host/task3/07_shellcheck_project.log` |
 
 ### Устранённые ошибки и оставшиеся предупреждения
 - **Устранены полностью (все 6 ранее падавших проверок теперь `PASS`):**
@@ -75,4 +75,3 @@
 - **Оставшиеся некритичные предупреждения / известные ограничения:**
   - `msgfmt -c`: 3 предупреждения заголовка PO (`PO-Revision-Date`, `Last-Translator`, `Language-Team`), ошибок нет.
   - Общий запуск `shellcheck -s dash` по `build.sh` (`bash`) и `init.d/routex` (OpenWrt `rc.common`) остаётся известным ограничением — используется проектный профиль из `CONTRIBUTING.md` (`exit code 0`).
-

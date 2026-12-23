@@ -2,14 +2,14 @@
 
 ## 1. Команды сборки и версии OpenWrt SDK
 
-- **Каталог исходников (из проверенного RC-архива):** `/opt/routex-3.2.22-validation/source/routex-3.2.22-rc/source`
+- **Каталог исходников (из проверенного RC-архива):** `<validation-artifacts>/source/routex-3.2.22-rc/source`
 - **Доустановленная build-зависимость Ubuntu:** `fakeroot` (`1.33-1`)
 - **OpenWrt SDK 24.10.6 (IPK):** `openwrt-sdk-24.10.6-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst` (SHA-256: `9e398ea7efc098e4a986f97efff595e32d08c615fe356bcb3d885d7ad3a39ac0`)
 - **OpenWrt SDK 25.12.3 (APK):** `openwrt-sdk-25.12.3-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst` (SHA-256: `70fc990b2f9a2705e8bbca610e421a55e789901d4aeba10d9fdd7c89777bf695`)
 - **Команды сборки:**
-  1. Первая сборка: `bash ./build.sh 3.2.22 /opt/routex-3.2.22-validation/build/first` (артефакты также разложены в `/opt/routex-3.2.22-validation/build/ipk` и `/opt/routex-3.2.22-validation/build/apk`)
-  2. Повторная сборка (rebuild): `bash ./build.sh 3.2.22 /opt/routex-3.2.22-validation/build/rebuild`
-- **Логи сборки и аудита:** `/opt/routex-3.2.22-validation/logs/build/` (`build_first.log`, `build_rebuild.log`, `first_sha256_verify.log`, `rebuild_sha256_verify.log`, `first_sizes.log`, `artifact_inspection.log`, `sha256_diff.log`)
+  1. Первая сборка: `bash ./build.sh 3.2.22 <validation-artifacts>/build/first` (артефакты также разложены в `<validation-artifacts>/build/ipk` и `<validation-artifacts>/build/apk`)
+  2. Повторная сборка (rebuild): `bash ./build.sh 3.2.22 <validation-artifacts>/build/rebuild`
+- **Логи сборки и аудита:** `<validation-artifacts>/logs/build/` (`build_first.log`, `build_rebuild.log`, `first_sha256_verify.log`, `rebuild_sha256_verify.log`, `first_sizes.log`, `artifact_inspection.log`, `sha256_diff.log`)
 
 ---
 

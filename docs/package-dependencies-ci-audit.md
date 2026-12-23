@@ -8,7 +8,7 @@
 
 ### 1.1. Backend (`routex/Makefile`)
 
-`DEPENDS:=+libc +ca-bundle +kmod-inet-diag +kmod-netlink-diag +kmod-tun +curl +ucode +ucode-mod-fs +ucode-mod-uci +kmod-nft-tproxy +coreutils-base64 +bind-dig +nftables +kmod-nft-nat +ip-full`  
+`DEPENDS:=+libc +ca-bundle +kmod-inet-diag +kmod-netlink-diag +kmod-tun +curl +ucode +ucode-mod-fs +ucode-mod-uci +kmod-nft-tproxy +coreutils-base64 +bind-dig +nftables +kmod-nft-nat +ip-full`
 `USERID:=routexbyedpi:routexbyedpi`
 
 | Зависимость | Когда нужна | В `DEPENDS` | IPK (24.10) | APK (25.12) | Примечание |

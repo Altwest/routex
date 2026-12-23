@@ -1,14 +1,14 @@
-# Отчёт аудита стенда `routex-openwrt` (OpenWrt 24.10.6 + RouteX 3.2.22)
+# Отчёт аудита стенда `<test-stand>` (OpenWrt 24.10.6 + RouteX 3.2.22)
 
 ## 1. Параметры стенда
 
-- **WSL-дистрибутив:** `routex-openwrt` (WSL2, полностью изолирован от `Ubuntu-24.04` и `routex-test`)
+- **WSL-дистрибутив:** `<test-stand>` (WSL2, полностью изолирован от `Ubuntu-24.04` и `<test-env>`)
 - **ОС:** OpenWrt `24.10.6` (`x86/64`, `r29141-81be8a8869`)
 - **Установленный RouteX:** `3.2.22` (backend `/usr/lib/routex`, CLI `/usr/bin/routex`, init `/etc/init.d/routex`, UCI `/etc/config/routex`, LuCI `/www/luci-static/resources/view/routex/`)
-- **Рабочий каталог артефактов:** `/opt/routex-openwrt` (безопасная очистка `/opt/routex-openwrt/clean-local.sh` с проверкой `pwd` и `realpath` `^/opt/routex-openwrt/`)
-- **Ручной вход:** `wsl -d routex-openwrt`
-- **Локальный web-интерфейс LuCI:** `http://127.0.0.1:8088/cgi-bin/luci` (привязан строго к `127.0.0.1:8088`; логин `root`, тестовый пароль `routex-test`; запуск: `sh /opt/routex-openwrt/web-local.sh start`)
-- **Остановка стенда:** `wsl --terminate routex-openwrt`
+- **Рабочий каталог артефактов:** `<validation-artifacts>` (безопасная очистка `<validation-artifacts>/clean-local.sh` с проверкой `pwd` и `realpath` `^<validation-artifacts>/`)
+- **Ручной вход:** `wsl -d <test-stand>`
+- **Локальный web-интерфейс LuCI:** `http://<test-endpoint>/cgi-bin/luci` (привязан строго к `<test-endpoint>`; логин `<test-user>`, тестовый пароль `<test-password>`; запуск: `sh <validation-artifacts>/web-local.sh start`)
+- **Остановка стенда:** `wsl --terminate <test-stand>`
 
 ---
 
@@ -26,11 +26,11 @@
 | IPv4, IPv6, kill switch, `RouteXGuard`, nftables streaming | **PASS** | `tests/test_nft_streaming.sh` (57 000 IPv4 + 5 000 IPv6 + rollback + `RouteXGuard`) + `tests/test_rulesets_end_to_end.sh` |
 | ACL и security tests | **PASS** | `tests/test_acl.sh`, `tests/test_rulesets_security.sh` |
 | Upgrade и uninstall | **PASS** | Подтверждено строгим `opkg` (`3.2.22 -> 3.2.16 -> 3.2.22` и uninstall с сохранением `/etc/config/routex`, см. `docs/package-dependencies-ci-audit.md`) |
-| Web-интерфейс LuCI (`127.0.0.1:8088`) | **PASS** | `uhttpd` слушает строго `127.0.0.1:8088`, `/cgi-bin/luci` отдаёт форму входа (`HTTP 403`, `<title>routex-openwrt - LuCI</title>`), статика `main.js` отдаётся с `HTTP 200` |
+| Web-интерфейс LuCI (`<test-endpoint>`) | **PASS** | `uhttpd` слушает строго `<test-endpoint>`, `/cgi-bin/luci` отдаёт форму входа (`HTTP 403`, `<title><test-stand> - LuCI</title>`), статика `main.js` отдаётся с `HTTP 200` |
 
 ---
 
-## 3. Матрица 5 ядер в `routex-openwrt`
+## 3. Матрица 5 ядер в `<test-stand>`
 
 | Ядро | Версия | Итог |
 | --- | --- | :---: |

@@ -1,9 +1,9 @@
 # Аудит окружения, `legiz` и custom rule-sets: Netshift 0.9.17 vs RouteX
 
-Дата проверки: 2026-12-20  
-Репозиторий RouteX: `master` @ `ca4fc61` (последний релиз `3.2.21` / `2f3819e`)  
-Эталонный checkout Netshift: тег `0.9.17`, commit `ff76a7b314f47381bcf309ae24b99bb7a000ec51` (`2026-12-20 14:30:36 +0300`, `chore: bump version to 0.9.17`)  
-Временный checkout Netshift: `/tmp/netshift-0.9.17` (в WSL `Ubuntu-24.04`; на Windows прямой checkout невозможен из-за файлов `*:Zone.Identifier` с двоеточием в репозитории Netshift).  
+Дата проверки: 2026-12-20
+Репозиторий RouteX: `master` @ `ca4fc61` (последний релиз `3.2.21` / `2f3819e`)
+Эталонный checkout Netshift: тег `0.9.17`, commit `ff76a7b314f47381bcf309ae24b99bb7a000ec51` (`2026-12-20 14:30:36 +0300`, `chore: bump version to 0.9.17`)
+Временный checkout Netshift: `/tmp/netshift-0.9.17` (в WSL `Ubuntu-24.04`; на Windows прямой checkout невозможен из-за файлов `*:Zone.Identifier` с двоеточием в репозитории Netshift).
 Лицензии: RouteX — `GPL-2.0-or-later`, Netshift — `GPL-2.0` (`LICENSE` в корне Netshift).
 
 ---
@@ -15,13 +15,13 @@
 | Инструмент / параметр | Версия / значение | Путь |
 | --- | --- | --- |
 | ОС / архитектура | Microsoft Windows NT 10.0.19044.0 (`AMD64`) | — |
-| Shell | Windows PowerShell `5.1.19041.1320`, Git Bash (`bash`, `sh`) | `C:\Users\ПК\AppData\Local\Programs\Git\usr\bin\bash.exe` |
-| `git` | `2.56.1.windows.1` | `C:\Users\ПК\AppData\Local\Programs\Git\cmd\git.exe` |
+| Shell | Windows PowerShell `5.1.19041.1320`, Git Bash (`bash`, `sh`) | `<git-bin>/bash.exe` |
+| `git` | `2.56.1.windows.1` | `<git-bin>/git.exe` |
 | `node` | `v26.13.1` | `C:\Program Files\nodejs\node.exe` |
 | `npm` | `11.20.0` | `C:\Program Files\nodejs\npm.ps1` |
-| `shellcheck` | `0.10.0` | `C:\Users\ПК\.local\bin\shellcheck.exe` |
-| `jq` | `1.7.1` | `C:\Users\ПК\.local\bin\jq.exe` |
-| `busybox` | локальный бинарник | `C:\Users\ПК\.local\bin\busybox.exe` |
+| `shellcheck` | `0.10.0` | `<local-bin>/shellcheck.exe` |
+| `jq` | `1.7.1` | `<local-bin>/jq.exe` |
+| `busybox` | локальный бинарник | `<local-bin>/busybox.exe` |
 | `curl` | `7.55.1` (WinSSL) | `C:\Windows\System32\curl.exe` |
 | `tar` | `bsdtar 3.3.2` | `C:\Windows\System32\tar.exe` |
 | `wsl` | WSL 2 (`Ubuntu-24.04`) | `C:\Windows\System32\wsl.exe` |

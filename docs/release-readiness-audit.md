@@ -68,14 +68,14 @@
 
 | Файл | Размер (байт) | SHA-256 |
 | --- | ---: | --- |
-| `routex_3.2.22.ipk` | `648 354` | `f37dd86bfbf99fecac3e29c048870484d78742ff16196f61756416581912c80b` |
-| `routex_3.2.22.apk` | `648 945` | `96f936ca2b6a025e3dce3dd8b8ce4131d8d5368c2861fcd6fc450f62af5bc2ca` |
-| `luci-app-routex_3.2.22.ipk` | `337 655` | `c5e548a6ba52767621a06cc2d255620c1e29205f9ec2575cfd6afeaad6c7ac0f` |
-| `luci-app-routex_3.2.22.apk` | `335 162` | `15d73b5a82bd922f7b04da0ae7cfd8c178ab5d6da956a20f054b6075ffda5aa8` |
-| `luci-i18n-routex-ru_3.2.22.ipk` | `43 001` | `a3e7597762ed9a843af9c34f4898769a779c508fafbf1b97deb22c1b37ed2ee8` |
-| `luci-i18n-routex-ru_3.2.22.apk` | `41 273` | `338c9fa2258145c87cae231ee304366aa29b7766f8c81a7b7ae471695dd2b7e3` |
-| `install.sh` | `220 132` | `2025613cb9f64966fbc67f1e49e4253da6194aae009722bd09edbfd81398d1b2` |
-| `release.json` | `147` | `78501151293888040746dbfaa9009545d15f7e93c37de909a76f1e14bc46d63` |
+| `routex_3.2.22.ipk` | `650 547` | `79e9dc4aeb03797668f1b9209d9ee5271e1b75a72061eb8486a360fdc6c60bda` |
+| `routex_3.2.22.apk` | `650 772` | `60b849e5cb276e43c7441fd790239c41244fe919a40fc1ceb5756d1e870f603a` |
+| `luci-app-routex_3.2.22.ipk` | `337 645` | `0d9a372a17714997fa3f4315b9e38da4b89ac35a8f09cccd63d6500462a01501` |
+| `luci-app-routex_3.2.22.apk` | `335 083` | `d3eb211daf3904fab52b8215e53e0e0e6a4ed4e6090e5f47388350fea1b0d70b` |
+| `luci-i18n-routex-ru_3.2.22.ipk` | `42 999` | `6a6b114fd2ab58975c350662352e1d9cfe4d616a05e573d20d176b08822bb749` |
+| `luci-i18n-routex-ru_3.2.22.apk` | `41 250` | `947ea7337d08fdb7fe28cf45e77ecef79c6558209a9ab195a1cd2c07d8655f29` |
+| `install.sh` | `223 214` | `d602761a13c4123e7ec33fbfcb87e685c8bea1e704cce056649749955e69d3b7` |
+| `release.json` | `147` | `78501151293888040746dbfaa9009545d15f7e93c37de0909a76f1e14bc46d63` |
 
 ### Аудит содержимого пакетов
 

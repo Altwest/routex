@@ -7,8 +7,8 @@
 - **Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1` (ветка `master`, локальные изменения Задач 1–7)
 - **OpenWrt SDK 24.10.6 (IPK):** `openwrt-sdk-24.10.6-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst`
 - **OpenWrt SDK 25.12.3 (APK):** `openwrt-sdk-25.12.3-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst`
-- **Новый архив:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar.gz`
-- **Файл контрольной суммы:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7-SHA256.txt`
+- **Новый архив:** `<validation-artifacts>/routex-3.2.22-rc-task7.tar.gz`
+- **Файл контрольной суммы:** `<validation-artifacts>/routex-3.2.22-rc-task7-SHA256.txt`
 - **Размер архива:** `5 653 831` байт (~`5.39 MiB`, `348` записей, `0` записей `.git`)
 - **SHA-256 архива:** `dcd4e317cbc0af047a3f658885317d540a0c270a516f6af4bb41b4d6ef75114a`
 - **Старый архив (`routex-3.2.22-rc.tar.gz`):** сохранён без изменений.
@@ -50,9 +50,9 @@
 ## 4. Команды проверки архива (PowerShell)
 
 ```powershell
-Get-FileHash "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar.gz" -Algorithm SHA256
-Get-Content "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7-SHA256.txt"
-tar -tf "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar.gz"
+Get-FileHash "<validation-artifacts>/routex-3.2.22-rc-task7.tar.gz" -Algorithm SHA256
+Get-Content "<validation-artifacts>/routex-3.2.22-rc-task7-SHA256.txt"
+tar -tf "<validation-artifacts>/routex-3.2.22-rc-task7.tar.gz"
 ```
 
 ---
@@ -60,4 +60,4 @@ tar -tf "C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar
 ## 5. Подтверждение отсутствия публикации
 
 - `git commit`, `git tag`, `git push` и GitHub Release **не выполнялись**.
-- Старый архив `routex-3.2.22-rc.tar.gz`, `Ubuntu-24.04-backup.tar`, `routex-test`, `routex-openwrt` и пользовательский роутер **не изменялись**.
+- Старый архив `routex-3.2.22-rc.tar.gz`, `Ubuntu-24.04-backup.tar`, `<test-env>`, `<test-stand>` и пользовательский роутер **не изменялись**.

@@ -1,6 +1,6 @@
 # Аудит безопасности: Legiz, региональные списки, custom rule-sets, nftables и LuCI
 
-Дата: 2026-12-20  
+Дата: 2026-12-20
 Негативные тесты: `tests/test_rulesets_security.sh`, `tests/test_luci_security.mjs`
 
 ---

@@ -1,10 +1,10 @@
 # Финальный отчёт глубокого аудита и валидации RouteX `3.2.22` (Задача 8)
 
-**Дата:** `2026-12-21`  
-**Версия:** `3.2.22` (после закрытия всех 10 функциональных ошибок глубокого аудита **B-01–B-10**)  
-**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1`  
-**Каталог логов финального прогона:** `/opt/routex-3.2.22-deep-audit/logs/final/`  
-**Каталог финальной сборки IPK/APK:** `/opt/routex-3.2.22-deep-audit/build-final/src/dist/release/`  
+**Дата:** `2026-12-21`
+**Версия:** `3.2.22` (после закрытия всех 10 функциональных ошибок глубокого аудита **B-01–B-10**)
+**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1`
+**Каталог логов финального прогона:** `<validation-artifacts>/logs/final/`
+**Каталог финальной сборки IPK/APK:** `<validation-artifacts>/build-final/src/dist/release/`
 **Статус публикации:** **НЕ ПУБЛИКОВАЛСЯ** (ожидает отдельного решения владельца)
 
 ---
@@ -91,6 +91,6 @@
 ## 5. Подтверждение безопасности и ограничений
 
 - **Security hardening, URL validation, ACL, маскирование секретов, защита временных файлов и symlink protection не изменялись** (`test_rulesets_security.sh`, `test_luci_security.mjs`, `test_acl.sh` — **PASS**).
-- Формат UCI не изменялся; `git commit`, `git tag`, `git push`, GitHub Release, `routex-test`, `routex-openwrt`, `Ubuntu-24.04-backup.tar` и пользовательский роутер **не затрагивались**.
+- Формат UCI не изменялся; `git commit`, `git tag`, `git push`, GitHub Release, `<test-env>`, `<test-stand>`, `Ubuntu-24.04-backup.tar` и пользовательский роутер **не затрагивались**.
 
 **Вердикт:** RouteX `3.2.22` (с закрытыми **B-01–B-10**) полностью проверен и готов к ручному решению о сохранении нового RC и/или публикации.

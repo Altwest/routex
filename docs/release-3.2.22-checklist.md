@@ -2,7 +2,7 @@
 
 ## 1. Состояние Git и базовый commit
 
-- **Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1` (ветка `master`)
+- **Финальный code commit (`HEAD` перед doc-cleanup):** `03e5f9b4f5124c29b4054af4670fe2be7b64fe85` (ветка `master`, `origin/master`: `ca4fc61fabd880e13e701dd0a3e24926ce556ea1`)
 - **Целевая версия RC:** `3.2.22` (предыдущий релиз `3.2.21`)
 - **Публикация / git tag / remote push:** **не выполнялись** (ожидает ручного решения владельца репозитория)
 - **Статус `Ubuntu-24.04`:** **не изменялся** (находится в `Stopped`, не запускался и не удалялся)
@@ -19,18 +19,18 @@
 
 ## 2. Проверка production-пакетов (`3.2.22`) и `SHA256SUMS`
 
-Production-код (`routex/`, `luci-app-routex/`, `install.sh`, `build.sh`) **не изменялся** после сборки и аудита артефактов `3.2.22` в Задаче 10.
+Финальные воспроизводимые артефакты `3.2.22` собраны с `SOURCE_DATE_EPOCH=1766320000` (подтверждено повторной сборкой: `8/8 OK`, 100% совпадение `SHA256SUMS`).
 
 | Артефакт | Размер (байт) | SHA-256 | Версия |
 | --- | ---: | --- | --- |
-| `routex_3.2.22.ipk` | `648 354` | `f37dd86bfbf99fecac3e29c048870484d78742ff16196f61756416581912c80b` | `3.2.22` |
-| `routex_3.2.22.apk` | `648 945` | `96f936ca2b6a025e3dce3dd8b8ce4131d8d5368c2861fcd6fc450f62af5bc2ca` | `3.2.22` |
-| `luci-app-routex_3.2.22.ipk` | `337 655` | `c5e548a6ba52767621a06cc2d255620c1e29205f9ec2575cfd6afeaad6c7ac0f` | `3.2.22` |
-| `luci-app-routex_3.2.22.apk` | `335 162` | `15d73b5a82bd922f7b04da0ae7cfd8c178ab5d6da956a20f054b6075ffda5aa8` | `3.2.22` |
-| `luci-i18n-routex-ru_3.2.22.ipk` | `43 001` | `a3e7597762ed9a843af9c34f4898769a779c508fafbf1b97deb22c1b37ed2ee8` | `3.2.22` |
-| `luci-i18n-routex-ru_3.2.22.apk` | `41 273` | `338c9fa2258145c87cae231ee304366aa29b7766f8c81a7b7ae471695dd2b7e3` | `3.2.22` |
-| `install.sh` | `220 132` | `2025613cb9f64966fbc67f1e49e4253da6194aae009722bd09edbfd81398d1b2` | `3.2.22` |
-| `release.json` | `147` | `78501151293888040746dbfaa9009545d15f7e93c37de909a76f1e14bc46d63` | `3.2.22` |
+| `routex_3.2.22.ipk` | `650 547` | `79e9dc4aeb03797668f1b9209d9ee5271e1b75a72061eb8486a360fdc6c60bda` | `3.2.22` |
+| `routex_3.2.22.apk` | `650 772` | `60b849e5cb276e43c7441fd790239c41244fe919a40fc1ceb5756d1e870f603a` | `3.2.22` |
+| `luci-app-routex_3.2.22.ipk` | `337 645` | `0d9a372a17714997fa3f4315b9e38da4b89ac35a8f09cccd63d6500462a01501` | `3.2.22` |
+| `luci-app-routex_3.2.22.apk` | `335 083` | `d3eb211daf3904fab52b8215e53e0e0e6a4ed4e6090e5f47388350fea1b0d70b` | `3.2.22` |
+| `luci-i18n-routex-ru_3.2.22.ipk` | `42 999` | `6a6b114fd2ab58975c350662352e1d9cfe4d616a05e573d20d176b08822bb749` | `3.2.22` |
+| `luci-i18n-routex-ru_3.2.22.apk` | `41 250` | `947ea7337d08fdb7fe28cf45e77ecef79c6558209a9ab195a1cd2c07d8655f29` | `3.2.22` |
+| `install.sh` | `223 214` | `d602761a13c4123e7ec33fbfcb87e685c8bea1e704cce056649749955e69d3b7` | `3.2.22` |
+| `release.json` | `147` | `78501151293888040746dbfaa9009545d15f7e93c37de0909a76f1e14bc46d63` | `3.2.22` |
 
 ### Проверенные атрибуты пакетов
 - **Единая версия `3.2.22`:** `routex/Makefile`, `luci-app-routex/Makefile`, `core/constants.uc`, `luci-app-routex/src/main.js`, `htdocs/.../main.js`, `README.md`, `CHANGELOG.md`, `release.json`, метаданные control всех IPK/APK — **PASS**.
@@ -50,13 +50,13 @@ Production-код (`routex/`, `luci-app-routex/`, `install.sh`, `build.sh`) **н
 | `node scripts/build-luci-main.mjs --check` & `node --check` по всем `.js`/`.mjs` | Windows host (`node v26.13.1`) | **PASS** |
 | `node tests/test_luci_legiz.mjs` | Windows host | **PASS** |
 | `node tests/test_luci_security.mjs` | Windows host | **PASS** |
-| `tests/test_acl.sh` | `routex-test` & `routex-openwrt` | **PASS** |
-| `tests/test_nft_streaming.sh` (57 000 IPv4 + 5 000 IPv6 + rollback + `RouteXGuard`) | `routex-test` & `routex-openwrt` | **PASS** |
-| `tests/test_rulesets_security.sh` | `routex-test` & `routex-openwrt` | **PASS** |
-| `tests/test_rulesets_end_to_end.sh` (18 шагов) | `routex-test` & `routex-openwrt` | **PASS** |
-| `tests/test_forkop_migration.sh` | `routex-test` | **PASS** |
-| `ucode -c` по всем `.uc` файлам | `routex-test` (OpenWrt 24.10.6 `ucode`) | **PASS** |
-| `tests/test_core_compatibility.sh` (все 5 реальных ядер: `sing-box` stable/tiny/extended/extended-compressed + `tachyon-core`) | `routex-test` & `routex-openwrt` | **PASS (5/5)** |
+| `tests/test_acl.sh` | `<test-env>` & `<test-stand>` | **PASS** |
+| `tests/test_nft_streaming.sh` (57 000 IPv4 + 5 000 IPv6 + rollback + `RouteXGuard`) | `<test-env>` & `<test-stand>` | **PASS** |
+| `tests/test_rulesets_security.sh` | `<test-env>` & `<test-stand>` | **PASS** |
+| `tests/test_rulesets_end_to_end.sh` (18 шагов) | `<test-env>` & `<test-stand>` | **PASS** |
+| `tests/test_forkop_migration.sh` | `<test-env>` | **PASS** |
+| `ucode -c` по всем `.uc` файлам | `<test-env>` (OpenWrt 24.10.6 `ucode`) | **PASS** |
+| `tests/test_core_compatibility.sh` (все 5 реальных ядер: `sing-box` stable/tiny/extended/extended-compressed + `tachyon-core`) | `<test-env>` & `<test-stand>` | **PASS (5/5)** |
 | `msgfmt -c` (`luci-app-routex/po/ru/routex.po`) | Задача 10 (файл `.po` не менялся) | **PASS** |
 | `tests/test_openwrt_runtime.sh` | Задача 10 (код `routex/` не менялся) | **PASS** |
 | Строгий `opkg` install / reinstall / downgrade / upgrade / uninstall + `./build.sh 3.2.22` | Задача 10 (код `routex/` и `luci-app-routex/` не менялся) | **PASS** |
@@ -72,7 +72,7 @@ Production-код (`routex/`, `luci-app-routex/`, `install.sh`, `build.sh`) **н
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Актуальные команды `shellcheck`, `jq`, `msgfmt`, LuCI/security/nft/E2E тестов и `./build.sh 3.2.22` | **PASS** |
 | [`docs/release-readiness-audit.md`](release-readiness-audit.md) | Замеры производительности, `VmHWM` (`2 832 kB`), размеры пакетов, `SHA256SUMS`, обратная совместимость, Release Notes | **PASS** |
 | [`docs/core-compatibility-audit.md`](core-compatibility-audit.md) | Матрица 5 ядер, capabilities, SHA-256, capability gating, ограничения, рекомендация по ядру по умолчанию | **PASS** |
-| [`docs/core-compatibility-access.md`](core-compatibility-access.md) | Доступ к `routex-openwrt` (LuCI на `127.0.0.1:8088`, `root`/`routex-test`) и `routex-test`, команды входа, проверки, очистки и остановки | **PASS** |
+| [`docs/core-compatibility-access.md`](core-compatibility-access.md) | Доступ к `<test-stand>` (LuCI на `<test-endpoint>`, `<test-user>`/`<test-password>`) и `<test-env>`, команды входа, проверки, очистки и остановки | **PASS** |
 | Доп. аудиты | `docs/netshift-rulesets-audit.md`, `docs/nft-streaming-load-audit.md`, `docs/rulesets-end-to-end-audit.md`, `docs/real-singbox-package-install-audit.md`, `docs/package-dependencies-ci-audit.md`, `docs/security-rulesets-audit.md` | **PASS** |
 
 ---

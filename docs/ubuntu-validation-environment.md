@@ -5,7 +5,7 @@
 - **ОС:** `Ubuntu 24.04 LTS` (`noble`, WSL 2)
 - **Ядро:** `Linux DESKTOP-5739ESM 5.10.16.3-microsoft-standard-WSL2 #1 SMP x86_64 GNU/Linux`
 - **Архитектура:** `amd64` (`x86_64`)
-- **Рабочий каталог валидации:** `/opt/routex-3.2.22-validation`
+- **Рабочий каталог валидации:** `<validation-artifacts>`
 
 ---
 
@@ -49,7 +49,7 @@
 
 ## 4. Проверка и распаковка RC-архива `3.2.22`
 
-- **Исходный архив:** `/mnt/c/Users/ПК/.t3/artifacts/routex-3.2.22-rc/routex-3.2.22-rc.tar.gz`
+- **Исходный архив:** `<validation-artifacts>/routex-3.2.22-rc.tar.gz`
 - **Фактический SHA-256:** `de97efe5e001bc4dd3e2a1702d95959eb93337a40b191e899557ea49d42a3b60`
 - **Эталонный SHA-256:** `de97efe5e001bc4dd3e2a1702d95959eb93337a40b191e899557ea49d42a3b60`
 - **Сверка SHA-256:** **PASS**
@@ -66,7 +66,7 @@
 
 ### Путь распаковки
 ```text
-/opt/routex-3.2.22-validation/source/routex-3.2.22-rc
+<validation-artifacts>/source/routex-3.2.22-rc
 ```
 Структура: `source/`, `release-metadata/`, `virtual-openwrt/`.
 
@@ -75,5 +75,5 @@
 ## 5. Соблюдение ограничений
 
 - Тесты проекта, сборка пакетов, QEMU и установка RouteX на виртуальный OpenWrt **не выполнялись**.
-- `routex-test`, `routex-openwrt` и `Ubuntu-24.04-backup.tar` **не изменялись**.
+- `<test-env>`, `<test-stand>` и `Ubuntu-24.04-backup.tar` **не изменялись**.
 - `rm -rf`, `git commit`, `git tag`, `git push` и GitHub Release **не выполнялись**.

@@ -1,21 +1,21 @@
 # Финальный регрессионный отчёт валидации RouteX `3.2.22` (Задача 9)
 
-**Дата сводки:** `2026-12-21`  
-**Версия кандидата на выпуск:** `3.2.22`  
-**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1` (ветка `master`; функциональный код после Задачи 8 не изменялся, `git diff --check` — `0` ошибок)  
+**Дата сводки:** `2026-12-21`
+**Версия кандидата на выпуск:** `3.2.22`
+**Базовый commit (`HEAD`):** `ca4fc61fabd880e13e701dd0a3e24926ce556ea1` (ветка `master`; функциональный код после Задачи 8 не изменялся, `git diff --check` — `0` ошибок)
 **Статус публикации:** **НЕ ПУБЛИКОВАЛСЯ** (`git commit`, `git tag`, `git push`, GitHub Release и установка на пользовательский роутер не выполнялись)
 
 ---
 
 ## 1. Проверенные локальные Release Candidate архивы и SHA-256
 
-Оба архива сохранены в `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\` и прошли повторную сверку контрольных сумм:
+Оба архива сохранены в `<validation-artifacts>/` и прошли повторную сверку контрольных сумм:
 
 | Архив | Назначение | Размер (байт) | SHA-256 | Статус |
 | --- | --- | ---: | --- | :---: |
 | **`routex-3.2.22-rc-task7.tar.gz`** *(актуальный RC)* | Финальный RC с исправлением APK `routex.rusers` + fallback создания `routexbyedpi` | `5 653 831` | `dcd4e317cbc0af047a3f658885317d540a0c270a516f6af4bb41b4d6ef75114a` | **PASS (Verified)** |
 | `routex-3.2.22-rc.tar.gz` *(исходный RC)* | Первичный снимок до исправления APK (сохранён для истории) | `3 589 814` | `de97efe5e001bc4dd3e2a1702d95959eb93337a40b191e899557ea49d42a3b60` | **Preserved** |
-| `C:\Users\ПК\Desktop\Ubuntu-24.04-backup.tar` | Резервная копия прежнего WSL `Ubuntu-24.04` | `6 727 444 480` | `1cde59866e17877383bf282e3fda71555f0eb5dab83e9c3b2abcf5a0654a2a14` | **Preserved** |
+| `<local-backup-archive>` | Резервная копия прежнего WSL `Ubuntu-24.04` | `6 727 444 480` | `1cde59866e17877383bf282e3fda71555f0eb5dab83e9c3b2abcf5a0654a2a14` | **Preserved** |
 
 ### Production-артефакты внутри `routex-3.2.22-rc-task7.tar.gz` (`8/8 SHA256SUMS OK`)
 
@@ -54,15 +54,15 @@
 
 | Pipeline / Область проверки | Окружение | Результат | Подробный отчёт / Логи |
 | --- | --- | :---: | --- |
-| **Host-проверки исходников** (`shellcheck` проектный профиль, `jq empty`, `msgfmt -c`, `build-luci-main.mjs --check`, `node --check`, `ucode -c` 162 файла) | `Ubuntu-24.04` (`Node v22.14.0`, `ucode 2025.07.18`) | **PASS** | `docs/ubuntu-host-validation.md`, `/opt/routex-3.2.22-validation/logs/host/` |
+| **Host-проверки исходников** (`shellcheck` проектный профиль, `jq empty`, `msgfmt -c`, `build-luci-main.mjs --check`, `node --check`, `ucode -c` 162 файла) | `Ubuntu-24.04` (`Node v22.14.0`, `ucode 2025.07.18`) | **PASS** | `docs/ubuntu-host-validation.md`, `<validation-artifacts>/logs/host/` |
 | **LuCI-тесты и безопасность UI** (`test_luci_legiz.mjs`, `test_luci_security.mjs`, `test_acl.sh`) | `Ubuntu-24.04` | **PASS** | `docs/ubuntu-host-validation.md`, `docs/security-rulesets-audit.md` |
-| **Security & Hardening** (`test_rulesets_security.sh`: URL-схемы, HTML HTTP 200, symlink traversal, JSON depth/size DoS, section/CIDR/nft injection, redaction логов) | `Ubuntu-24.04` + OpenWrt `ucode` | **PASS** | `docs/security-rulesets-audit.md`, `/opt/routex-3.2.22-validation/logs/host/task3/` |
+| **Security & Hardening** (`test_rulesets_security.sh`: URL-схемы, HTML HTTP 200, symlink traversal, JSON depth/size DoS, section/CIDR/nft injection, redaction логов) | `Ubuntu-24.04` + OpenWrt `ucode` | **PASS** | `docs/security-rulesets-audit.md`, `<validation-artifacts>/logs/host/task3/` |
 | **Потоковая загрузка nftables** (`test_nft_streaming.sh`: 57 000+ IPv4 CIDR, IPv6, batch `nft -f -`, 0 `E2BIG`, `RouteXGuard`, rollback) | `Ubuntu-24.04` + реальный kernel `nft` на QEMU `6.6.127`/`6.12.85` | **PASS** | `docs/nft-streaming-load-audit.md`, `docs/routex-3.2.22-rc-task7-runtime-validation.md` |
-| **End-to-End и миграции** (`test_rulesets_end_to_end.sh`, `test_forkop_migration.sh`, `test_openwrt_runtime.sh`) | `Ubuntu-24.04` + OpenWrt rootfs | **PASS** | `docs/rulesets-end-to-end-audit.md`, `/opt/routex-3.2.22-validation/logs/host/task3/` |
+| **End-to-End и миграции** (`test_rulesets_end_to_end.sh`, `test_forkop_migration.sh`, `test_openwrt_runtime.sh`) | `Ubuntu-24.04` + OpenWrt rootfs | **PASS** | `docs/rulesets-end-to-end-audit.md`, `<validation-artifacts>/logs/host/task3/` |
 | **Сборка IPK/APK и повторяемость** (`build.sh 3.2.22` + независимый rebuild, `apk adbdump`, `PAYLOAD_CLEAN_SCAN=PASS`) | OpenWrt SDK `24.10.6` & `25.12.3` | **PASS** | `docs/ubuntu-package-build-audit.md`, `docs/routex-3.2.22-rc-task7-preservation.md` |
-| **Совместимость 5 ядер** (`test_core_compatibility.sh`, capability gating XHTTP/DNS/SRS, региональное переключение) | `routex-test` + QEMU `24.10.6` & `25.12.3` | **PASS** (5/5) | `docs/core-compatibility-audit.md`, `docs/routex-3.2.22-rc-task7-runtime-validation.md` |
-| **Установка IPK и полный lifecycle (13 сценариев)** | QEMU OpenWrt `24.10.6` (`opkg`) | **PASS** | `docs/routex-3.2.22-rc-task7-runtime-validation.md`, `/opt/routex-3.2.22-validation/logs/openwrt-install/task7/vm24_*` |
-| **Установка APK и полный lifecycle (13 сценариев)** | QEMU OpenWrt `25.12.3` (`apk`) | **PASS** | `docs/routex-3.2.22-rc-task7-runtime-validation.md`, `/opt/routex-3.2.22-validation/logs/openwrt-install/task7/vm25_*` |
+| **Совместимость 5 ядер** (`test_core_compatibility.sh`, capability gating XHTTP/DNS/SRS, региональное переключение) | `<test-env>` + QEMU `24.10.6` & `25.12.3` | **PASS** (5/5) | `docs/core-compatibility-audit.md`, `docs/routex-3.2.22-rc-task7-runtime-validation.md` |
+| **Установка IPK и полный lifecycle (13 сценариев)** | QEMU OpenWrt `24.10.6` (`opkg`) | **PASS** | `docs/routex-3.2.22-rc-task7-runtime-validation.md`, `<validation-artifacts>/logs/openwrt-install/task7/vm24_*` |
+| **Установка APK и полный lifecycle (13 сценариев)** | QEMU OpenWrt `25.12.3` (`apk`) | **PASS** | `docs/routex-3.2.22-rc-task7-runtime-validation.md`, `<validation-artifacts>/logs/openwrt-install/task7/vm25_*` |
 
 ---
 
@@ -75,7 +75,7 @@
   - OpenWrt `24.10.6` (IPK): `uid=32768(routexbyedpi)`, `gid=32768(routexbyedpi)`, home `/var/run/routexbyedpi`, shell `/bin/false` — **PASS**.
   - OpenWrt `25.12.3` (APK): `uid=32768(routexbyedpi)`, `gid=32768(routexbyedpi)`, home `/var/run/routexbyedpi`, shell `/bin/false` (через `/lib/apk/packages/routex.rusers` + идемпотентный fallback `/lib/functions.sh`) — **PASS**.
 - **LuCI и локализация:**
-  - На обеих VM (`127.0.0.1:8024` и `127.0.0.1:8025`): login-страница отвечает `HTTP 403` (требуется аутентификация), `main.js` отдаётся `HTTP 200`, ACL `/usr/share/rpcd/acl.d/luci-app-routex.json` и русский перевод `/usr/lib/lua/luci/i18n/routex.ru.lmo` установлены и проверены — **PASS**.
+  - На обеих VM (`<test-endpoint>` и `<test-endpoint>`): login-страница отвечает `HTTP 403` (требуется аутентификация), `main.js` отдаётся `HTTP 200`, ACL `/usr/share/rpcd/acl.d/luci-app-routex.json` и русский перевод `/usr/lib/lua/luci/i18n/routex.ru.lmo` установлены и проверены — **PASS**.
 - **Kernel `nftables` и `RouteXGuard`:**
   - Потоковая загрузка IPv4 + IPv6 через `stream_load.sh` (`nft -f -`), зеркалирование в `RouteXGuard`, откат при ошибке `nft`, отсутствие orphan-правил после `stop` — **PASS** на реальных ядрах Linux `6.6.127` и `6.12.85`.
 - **Upgrade, Reinstall и Uninstall:**
@@ -104,8 +104,8 @@
 
 - **Production-пакеты (`PAYLOAD_CLEAN_SCAN=PASS`):** `0` секретов, `0` mock-файлов, `0` тестовых файлов, `0` Windows/WSL-путей, `0` временных файлов.
 - **Рабочее дерево (`routex/`, `luci-app-routex/`):** `0` незапланированных бинарников (`.exe`, `.bin`, `.ipk`, `.apk`, `.tmp`, `.bak`, `.log`), `git diff --check` — `0` ошибок.
-- **Документация и логи:** все `25` отчётов в `docs/` и полный комплект логов в `/opt/routex-3.2.22-validation/logs/` (`build/`, `host/`, `host/task3/`, `openwrt-install/`, `openwrt-install/task7/`) присутствуют.
-- **Изоляция окружений:** `Ubuntu-24.04`, `routex-test`, `routex-openwrt` и `Ubuntu-24.04-backup.tar` не изменялись.
+- **Документация и логи:** все `25` отчётов в `docs/` и полный комплект логов в `<validation-artifacts>/logs/` (`build/`, `host/`, `host/task3/`, `openwrt-install/`, `openwrt-install/task7/`) присутствуют.
+- **Изоляция окружений:** `Ubuntu-24.04`, `<test-env>`, `<test-stand>` и `Ubuntu-24.04-backup.tar` не изменялись.
 
 ---
 

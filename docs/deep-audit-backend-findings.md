@@ -1,8 +1,8 @@
 # Статический функциональный аудит backend RouteX `3.2.22` (Задача 3)
 
-**Дата аудита:** `2026-12-21`  
-**Область:** `routex/files/usr/lib/routex/{config,core,routing,singbox,components,service,nft,diagnostics}/`, `routex/files/etc/init.d/routex` (`172` файла)  
-**Логи аудита:** `/opt/routex-3.2.22-deep-audit/logs/backend-audit/` (`backend_files.log`, `grep_key_symbols.log`, `grep_validator_connections.log`, `static_findings_repro.log`, `control_security_rulesets.log`, `control_security_luci.log`)  
+**Дата аудита:** `2026-12-21`
+**Область:** `routex/files/usr/lib/routex/{config,core,routing,singbox,components,service,nft,diagnostics}/`, `routex/files/etc/init.d/routex` (`172` файла)
+**Логи аудита:** `<validation-artifacts>/logs/backend-audit/` (`backend_files.log`, `grep_key_symbols.log`, `grep_validator_connections.log`, `static_findings_repro.log`, `control_security_rulesets.log`, `control_security_luci.log`)
 **Контроль security-тестов:** `test_rulesets_security.sh` (`EXIT=0`), `test_luci_security.mjs` (`EXIT=0`). Исходный и security-код **не изменялись**.
 
 ---

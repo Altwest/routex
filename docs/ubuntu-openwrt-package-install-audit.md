@@ -2,7 +2,7 @@
 
 ## 1. Виртуальные окружения (QEMU x86_64)
 
-Обе виртуальные машины созданы как изолированные QEMU `qcow2` snapshots в `/opt/routex-3.2.22-validation/vm/` (`routex-test` и `routex-openwrt` не использовались и не изменялись). Все проброшенные порты привязаны **строго к `127.0.0.1`**.
+Обе виртуальные машины созданы как изолированные QEMU `qcow2` snapshots в `<validation-artifacts>/vm/` (`<test-env>` и `<test-stand>` не использовались и не изменялись). Все проброшенные порты привязаны **строго к `127.0.0.1`**.
 
 | Параметр | OpenWrt `24.10.6` (IPK) | OpenWrt `25.12.3` (APK) |
 | --- | --- | --- |
@@ -11,10 +11,10 @@
 | Init / сервисы | PID 1 `/sbin/procd`, `/sbin/ubusd`, `/sbin/rpcd`, `/usr/sbin/uhttpd` | PID 1 `/sbin/procd`, `/sbin/ubusd`, `/sbin/rpcd`, `/usr/sbin/uhttpd` |
 | Менеджер пакетов | `/bin/opkg` | `/usr/bin/apk` |
 | Kernel `nftables` | Включён (`table inet fw4`) | Включён (`table inet fw4`) |
-| Каталог VM | `/opt/routex-3.2.22-validation/vm/24.10.6` | `/opt/routex-3.2.22-validation/vm/25.12` |
-| SSH (только loopback) | `127.0.0.1:2224` (`root`, ключ `vm_id_ed25519` / пароль `routex-test`) | `127.0.0.1:2225` (`root`, ключ `vm_id_ed25519` / пароль `routex-test`) |
-| LuCI (только loopback) | `http://127.0.0.1:8024/cgi-bin/luci` (`root` / `routex-test`) | `http://127.0.0.1:8025/cgi-bin/luci` (`root` / `routex-test`) |
-| Логи проверок | `/opt/routex-3.2.22-validation/logs/openwrt-install/vm24_*.log` | `/opt/routex-3.2.22-validation/logs/openwrt-install/vm25_*.log` |
+| Каталог VM | `<validation-artifacts>/vm/24.10.6` | `<validation-artifacts>/vm/25.12` |
+| SSH (только loopback) | `<test-endpoint>` (`root`, ключ `<vm-ssh-key>` / пароль `<test-env>`) | `<test-endpoint>` (`root`, ключ `<vm-ssh-key>` / пароль `<test-env>`) |
+| LuCI (только loopback) | `http://<test-endpoint>/cgi-bin/luci` (`root` / `<test-env>`) | `http://<test-endpoint>/cgi-bin/luci` (`root` / `<test-env>`) |
+| Логи проверок | `<validation-artifacts>/logs/openwrt-install/vm24_*.log` | `<validation-artifacts>/logs/openwrt-install/vm25_*.log` |
 
 ---
 
@@ -52,31 +52,31 @@
 ### OpenWrt `24.10.6` (IPK)
 ```sh
 # Запуск VM (держать сессию WSL открытой во время работы)
-bash /opt/routex-3.2.22-validation/vm/24.10.6/vm.sh start
+bash <validation-artifacts>/vm/24.10.6/vm.sh start
 
-# Вход по SSH (только 127.0.0.1:2224)
-ssh -i /opt/routex-3.2.22-validation/vm/24.10.6/vm_id_ed25519 -p 2224 root@127.0.0.1
+# Вход по SSH (только <test-endpoint>)
+ssh -i <validation-artifacts>/vm/24.10.6/<vm-ssh-key> -p <ssh-port> <test-user>@<test-endpoint>
 
 # Веб-интерфейс LuCI (открывать в браузере Windows):
-# http://127.0.0.1:8024/cgi-bin/luci  (логин: root, пароль: routex-test)
+# http://<test-endpoint>/cgi-bin/luci  (логин: root, пароль: <test-env>)
 
 # Остановка VM
-bash /opt/routex-3.2.22-validation/vm/24.10.6/vm.sh stop
+bash <validation-artifacts>/vm/24.10.6/vm.sh stop
 ```
 
 ### OpenWrt `25.12.3` (APK)
 ```sh
 # Запуск VM (держать сессию WSL открытой во время работы)
-bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh start
+bash <validation-artifacts>/vm/25.12/vm.sh start
 
-# Вход по SSH (только 127.0.0.1:2225)
-ssh -i /opt/routex-3.2.22-validation/vm/25.12/vm_id_ed25519 -p 2225 root@127.0.0.1
+# Вход по SSH (только <test-endpoint>)
+ssh -i <validation-artifacts>/vm/25.12/<vm-ssh-key> -p <ssh-port> <test-user>@<test-endpoint>
 
 # Веб-интерфейс LuCI (открывать в браузере Windows):
-# http://127.0.0.1:8025/cgi-bin/luci  (логин: root, пароль: routex-test)
+# http://<test-endpoint>/cgi-bin/luci  (логин: root, пароль: <test-env>)
 
 # Остановка VM
-bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh stop
+bash <validation-artifacts>/vm/25.12/vm.sh stop
 ```
 
 ---
@@ -94,7 +94,7 @@ bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh stop
 
 ### Результаты повторной сборки и полного lifecycle-тестирования (`TASK6_ALL_LIFECYCLE_TESTS=PASS`)
 
-Логи: `/opt/routex-3.2.22-validation/logs/openwrt-install/task6_vm24_lifecycle.log`, `task6_vm25_lifecycle.log`, `task6_build.log`, `task6_sha256.log`.
+Логи: `<validation-artifacts>/logs/openwrt-install/task6_vm24_lifecycle.log`, `task6_vm25_lifecycle.log`, `task6_build.log`, `task6_sha256.log`.
 
 | Проверка | OpenWrt `24.10.6` (IPK) | OpenWrt `25.12.3` (APK) |
 | --- | :---: | :---: |
@@ -114,6 +114,4 @@ bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh stop
 
 - **OpenWrt `24.10.6` (IPK / `opkg`):** **PASS** (`uid=32768(routexbyedpi)`, `gid=32768(routexbyedpi)`, `vm24_REAL_SINGBOX_CHECK=PASS`, `vm24_LUCI_HTTP=403`, `vm24_LUCI_STATIC=200`, 5/5 ядер `dup_tags=0`, `dns_ip_leak=0`).
 - **OpenWrt `25.12.3` (APK / `apk`):** **PASS** (`uid=32768(routexbyedpi)`, `gid=32768(routexbyedpi)`, `vm25_REAL_SINGBOX_CHECK=PASS`, `vm25_LUCI_HTTP=403`, `vm25_LUCI_STATIC=200`, 5/5 ядер `dup_tags=0`, `dns_ip_leak=0`).
-- **Итог:** `TASK8_BOTH_VMS_RC_VALIDATION=PASS`. Подробный отчёт: `docs/routex-3.2.22-rc-task7-runtime-validation.md`, логи: `/opt/routex-3.2.22-validation/logs/openwrt-install/task7/`.
-
-
+- **Итог:** `TASK8_BOTH_VMS_RC_VALIDATION=PASS`. Подробный отчёт: `docs/routex-3.2.22-rc-task7-runtime-validation.md`, логи: `<validation-artifacts>/logs/openwrt-install/task7/`.

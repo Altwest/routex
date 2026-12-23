@@ -2,11 +2,11 @@
 
 ## 1. Проверяемый Release Candidate
 
-- **Архив:** `C:\Users\ПК\.t3\artifacts\routex-3.2.22-rc\routex-3.2.22-rc-task7.tar.gz`
+- **Архив:** `<validation-artifacts>/routex-3.2.22-rc-task7.tar.gz`
 - **SHA-256 архива:** `dcd4e317cbc0af047a3f658885317d540a0c270a516f6af4bb41b4d6ef75114a` (проверено перед распаковкой)
 - **Проверка `SHA256SUMS` внутри архива:** **8/8 OK** (`routex_3.2.22.ipk`, `routex_3.2.22.apk`, `luci-app-routex_3.2.22.ipk`, `luci-app-routex_3.2.22.apk`, `luci-i18n-routex-ru_3.2.22.ipk`, `luci-i18n-routex-ru_3.2.22.apk`, `install.sh`, `release.json`)
-- **Каталог логов:** `/opt/routex-3.2.22-validation/logs/openwrt-install/task7/`
-- **Изоляция:** исходный код проекта, `routex-test`, `routex-openwrt` и `C:\Users\ПК\Desktop\Ubuntu-24.04-backup.tar` не изменялись; публикация/commit/tag/push не выполнялись.
+- **Каталог логов:** `<validation-artifacts>/logs/openwrt-install/task7/`
+- **Изоляция:** исходный код проекта, `<test-env>`, `<test-stand>` и `<local-backup-archive>` не изменялись; публикация/commit/tag/push не выполнялись.
 
 ---
 
@@ -51,7 +51,7 @@
 
 ## 4. Логи проверок
 
-Все логи сохранены в `/opt/routex-3.2.22-validation/logs/openwrt-install/task7/`:
+Все логи сохранены в `<validation-artifacts>/logs/openwrt-install/task7/`:
 - `rc_packages_sha256.log` — проверка SHA-256 архива и всех 8 артефактов из `SHA256SUMS`
 - `vm24_rc_validation.log`, `vm24_extended_singbox.json`, `vm24_singbox_check.log`, `vm24_luci_check.log`
 - `vm25_rc_validation.log`, `vm25_extended_singbox.json`, `vm25_singbox_check.log`, `vm25_luci_check.log`
@@ -64,16 +64,16 @@
 
 ### OpenWrt `24.10.6` (IPK)
 ```sh
-bash /opt/routex-3.2.22-validation/vm/24.10.6/vm.sh start
-ssh -i /opt/routex-3.2.22-validation/vm/24.10.6/vm_id_ed25519 -p 2224 root@127.0.0.1
-# LuCI: http://127.0.0.1:8024/cgi-bin/luci (root / routex-test)
-bash /opt/routex-3.2.22-validation/vm/24.10.6/vm.sh stop
+bash <validation-artifacts>/vm/24.10.6/vm.sh start
+ssh -i <validation-artifacts>/vm/24.10.6/<vm-ssh-key> -p <ssh-port> <test-user>@<test-endpoint>
+# LuCI: http://<test-endpoint>/cgi-bin/luci (root / <test-env>)
+bash <validation-artifacts>/vm/24.10.6/vm.sh stop
 ```
 
 ### OpenWrt `25.12.3` (APK)
 ```sh
-bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh start
-ssh -i /opt/routex-3.2.22-validation/vm/25.12/vm_id_ed25519 -p 2225 root@127.0.0.1
-# LuCI: http://127.0.0.1:8025/cgi-bin/luci (root / routex-test)
-bash /opt/routex-3.2.22-validation/vm/25.12/vm.sh stop
+bash <validation-artifacts>/vm/25.12/vm.sh start
+ssh -i <validation-artifacts>/vm/25.12/<vm-ssh-key> -p <ssh-port> <test-user>@<test-endpoint>
+# LuCI: http://<test-endpoint>/cgi-bin/luci (root / <test-env>)
+bash <validation-artifacts>/vm/25.12/vm.sh stop
 ```
