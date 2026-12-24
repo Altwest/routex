@@ -146,10 +146,12 @@ jobs:
           (cd "$PWD/dist/ci-release" && sha256sum -c SHA256SUMS)
 
       - name: Verify package install (strict deps), upgrade, init/procd, kernel nftables & real sing-box check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Install sing-box >= 1.14 on runner for real `sing-box check`
-          SB_URL=$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=15" | jq -r '[ .[] | select(.tag_name | test("^v1\\.(1[4-9]|[2-9][0-9])\\.")) ] | .[0].assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url')
+          SB_URL=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=15" | jq -r '[ .[] | select(.tag_name | test("^v1\\.(1[4-9]|[2-9][0-9])\\.")) ] | .[0].assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url')
           mkdir -p "$RUNNER_TEMP/sb"
           curl -fsSL -o "$RUNNER_TEMP/sb/sb.tgz" "$SB_URL"
           tar -xzf "$RUNNER_TEMP/sb/sb.tgz" -C "$RUNNER_TEMP/sb"
