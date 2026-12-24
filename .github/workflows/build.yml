@@ -43,9 +43,9 @@ jobs:
             exit 1
           fi
           if [ "$REF_TYPE" = "tag" ]; then
-            readme_vers="$(sed -n 's/^VER="\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' README.md | sort -u)"
-            if [ "$readme_vers" != "$VERSION" ]; then
-              echo "::error::README.md pinned VER=\"...\" ($readme_vers) does not match release tag $VERSION"
+            if ! grep -Fq "releases/download/${VERSION}/SHA256SUMS" README.md || \
+               ! grep -Fq -- "--version ${VERSION}" README.md; then
+              echo "::error::README.md does not reference release version $VERSION"
               exit 1
             fi
           fi
