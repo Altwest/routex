@@ -159,13 +159,15 @@ jobs:
 
           # Run strict IPK dependency check, install, upgrade, procd/ubus init check, and kernel nftables streaming smoke in OpenWrt 24.10 container
           docker run --rm --privileged \
+            -e ROUTEX_PACKAGE_TEST_MODE=1 \
             -v "$PWD:/work" \
             -v "$SB_BIN:/usr/local/bin/sing-box:ro" \
             -w /work \
             "openwrt/rootfs:x86_64-openwrt-24.10@sha256:09c5ae5821feec7eb2d1200910afad388725b7a920e5e428e788fff3d4537d26" \
             sh -c '
               set -eu
-              mkdir -p /var/lock /var/run /tmp/sing-box/rulesets /tmp/sing-box/subscriptions
+              mkdir -p /var/lock /var/run /etc/config /tmp/sing-box/rulesets /tmp/sing-box/subscriptions
+              [ -f /etc/config/firewall ] || : > /etc/config/firewall
               # 1. Confirm opkg rejects install when dependencies are absent
               if opkg install /work/dist/ci-release/routex_3.2.22.ipk >/dev/null 2>&1; then
                 echo "FAIL: opkg accepted routex without required dependencies" >&2
