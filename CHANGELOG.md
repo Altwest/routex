@@ -29,6 +29,14 @@
 - проведён аудит безопасности (`docs/security-rulesets-audit.md`) и добавлены негативные тесты (`tests/test_rulesets_security.sh`, `tests/test_luci_security.mjs`): усилена защита от symlink traversal, DoS по глубине вложенных JSON-правил, управляющих символов, инъекций через имена секций и XSS в LuCI (`escapeHtmlText`), проверены маскирование секретов, права `0600` и разделение ACL;
 - исправлено создание пользователя и группы `routexbyedpi` при установке APK-пакета на OpenWrt `25.12.x` (`build.sh`, `routex/Makefile`): добавлена генерация `/lib/apk/packages/routex.rusers` и идемпотентный fallback через `/lib/functions.sh` (`group_exists`/`group_add_next`/`user_exists`/`user_add`/`group_add_user`) в `postinst`/`post-install`/`post-upgrade`, проверено на QEMU VM OpenWrt `24.10.6` (IPK) и `25.12.3` (APK) для clean install, reinstall, upgrade `3.2.21 -> 3.2.22` и uninstall.
 
+### Исправлено
+
+- исправлен downgrade RouteX через `opkg`;
+- добавлен обязательный `--force-downgrade` для понижения версии;
+- добавлена проверка фактически установленной версии всех пакетов после установки;
+- устранён ложный `exit 0`, когда `opkg` не выполнил downgrade;
+- добавлены регрессионные тесты upgrade, downgrade, reinstall и rollback.
+
 ---
 
 ## [3.2.21] — Исправления компонентов, очистки рантайма и rollback
