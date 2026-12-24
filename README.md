@@ -152,8 +152,6 @@ regex:^media[0-9]+\.example\.net$
 
 Основной интерфейс: **Сервисы → RouteX**.
 
-Быстрый переход в LuCI: [Блокировка рекламы](http://192.168.1.1/cgi-bin/luci/admin/services/routex#) · [Лаборатория DPI](http://192.168.1.1/cgi-bin/luci/admin/services/routex#)
-
 <details>
 <summary>Посмотреть интерфейс</summary>
 
