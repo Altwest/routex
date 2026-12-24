@@ -118,10 +118,10 @@ function run_args(args) {
 	return system(command_from_args(args)) == 0;
 }
 
-function nft_with_transaction(build) {
+function nft_with_transaction(build, limit) {
 	if (nft_transaction != null)
 		return build();
-	let transaction = require("nft.transaction").create();
+	let transaction = require("nft.transaction").create(limit);
 	nft_transaction = transaction;
 	let ok = false;
 	try { ok = build(); }
@@ -1331,21 +1331,18 @@ function nft_stream_file_to_set(path, table, set_name, chunk_size_text, family_f
 	if (!pipe)
 		return false;
 	let ok = true;
-	while (true) {
-		let data = pipe.read(65536);
-		if (data == null || data == "")
-			break;
+	// The loader emits one complete nft command per line. Reading fixed-size
+	// chunks can split a command; transaction.append() then terminates the
+	// partial chunk and produces an invalid nft script for large sets.
+	let data = pipe.read("all");
+	if (data != null && data != "") {
 		if (section_transaction_budget != null) {
 			section_transaction_budget -= length(data);
-			if (section_transaction_budget < 0) {
+			if (section_transaction_budget < 0)
 				ok = false;
-				break;
-			}
 		}
-		if (!nft_transaction.append(data)) {
+		if (ok && !nft_transaction.append(data))
 			ok = false;
-			break;
-		}
 	}
 	let status = pipe.close();
 	return ok && status == 0;
@@ -2073,7 +2070,11 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	if (directory == "")
 		return false;
 	let sets = section_priority_sets(section), ok = false, err_detail = "";
-	section_transaction_budget = 8388608;
+	// Large official subnet rule-sets (for example the Legiz RKN ASN list)
+	// can legitimately exceed the old 8 MiB aggregate transaction budget when
+	// combined in one section. Keep the replacement atomic, but allow the
+	// complete generated nft transaction to reach 64 MiB.
+	section_transaction_budget = 67108864;
 	try {
 		ok = nft_with_transaction(function() {
 			for (let name in [sets.subnets, sets.subnets6, sets.ip_ports, sets.ip6_ports])
@@ -2092,7 +2093,7 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 					return false;
 			}
 			return true;
-		});
+		}, 67108864);
 	} catch (e) {
 		err_detail = trim("" + e);
 	}
@@ -2101,7 +2102,7 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	unlink_file(directory + "/tuples");
 	fs.rmdir(directory);
 	if (!ok)
-		log_fatal("Section subnet replacement failed or exceeded the 8 MiB transaction limit; previous nft sets were kept" + (err_detail != "" ? (" (" + err_detail + ")") : ""));
+		log_fatal("Section subnet replacement failed or exceeded the 64 MiB transaction limit; previous nft sets were kept" + (err_detail != "" ? (" (" + err_detail + ")") : ""));
 	return ok;
 }
 

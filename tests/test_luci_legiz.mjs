@@ -198,17 +198,33 @@ assert.deepEqual(Array.from(main.REGIONAL_COMMUNITY_LISTS), [
 assert.ok(main.COMMUNITY_BUNDLE_INCLUDES.legiz_ru_bundle.includes("legiz_no_russia_hosts"));
 assert.ok(main.COMMUNITY_BUNDLE_INCLUDES.legiz_ru_bundle.includes("youtube"));
 
+// Saving an unchanged built-in selection must not erase intentional manual conditions.
+uciMock.set("routex", "sec_same", "community_lists", ["telegram"]);
+uciMock.set("routex", "sec_same", "domain", ["keep.example"]);
+secMod.writeBuiltInRulesetReferences("sec_same", ["telegram"]);
+assert.deepEqual(Array.from(uciMock.get("routex", "sec_same", "domain")), ["keep.example"]);
+
 // Set up section with russia_inside + legiz_no_russia_hosts + youtube + discord + custom rule_set
 uciMock.set("routex", "sec_reg", "action", "connection");
 uciMock.set("routex", "sec_reg", "community_lists", ["russia_inside", "legiz_no_russia_hosts", "youtube", "discord"]);
+uciMock.set("routex", "sec_reg", "domain", ["stale.example"]);
+uciMock.set("routex", "sec_reg", "ip_cidr", ["203.0.113.0/24"]);
+uciMock.set("routex", "sec_reg", "domain_ip_lists", ["https://example.com/stale.lst"]);
 uciMock.set("routex", "sec_reg", "rule_set", ["https://example.com/custom.srs"]);
+uciMock.set("routex", "sec_reg", "custom_rulesets", ["https://example.com/stale.json"]);
+uciMock.set("routex", "sec_reg", "custom_rulesets_enabled", "1");
 
 // Transition 1: russia_inside -> legiz_ru_bundle
 secMod.writeBuiltInRulesetReferences("sec_reg", ["russia_inside", "legiz_no_russia_hosts", "youtube", "discord", "legiz_ru_bundle"]);
 assert.deepEqual(Array.from(secMod.getBuiltInRulesetReferences("sec_reg")), ["discord", "legiz_ru_bundle"]);
 assert.deepEqual(Array.from(secMod.getBuiltInDisabledRulesetReferences("sec_reg")), ["russia_inside", "legiz_no_russia_hosts", "youtube"]);
 assert.equal(uciMock.get("routex", "sec_reg", "community_lists_disabled_by"), "legiz_ru_bundle");
-assert.deepEqual(Array.from(uciMock.get("routex", "sec_reg", "rule_set")), ["https://example.com/custom.srs"]);
+assert.equal(uciMock.get("routex", "sec_reg", "rule_set"), undefined,
+	"changing built-in lists must clear stale custom rule-set references");
+for (const key of ["domain", "ip_cidr", "domain_ip_lists", "custom_rulesets", "custom_rulesets_enabled"]) {
+	assert.equal(uciMock.get("routex", "sec_reg", key), undefined,
+		`changing built-in lists must clear stale ${key}`);
+}
 
 // Warning text includes disabled lists and reasons
 const warnRes = secMod.reconcileCommunityListsSelection(

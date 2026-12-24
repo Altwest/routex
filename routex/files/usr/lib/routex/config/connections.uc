@@ -716,6 +716,13 @@ function community_lists_disabled_by(section) {
 
 function community_lists(section) {
 	let raw = community_lists_raw(section);
+	let disabled = community_lists_disabled(section);
+	if (length(disabled) > 0) {
+		let disabled_set = {};
+		for (let item in disabled)
+			disabled_set[as_string(item)] = true;
+		raw = filter(raw, (item) => !disabled_set[as_string(item)]);
+	}
 	if (length(raw) <= 1)
 		return raw;
 	return require("singbox.rulesets").reconcile_community_lists(raw, [], null).active;

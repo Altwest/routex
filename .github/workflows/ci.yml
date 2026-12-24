@@ -142,7 +142,7 @@ jobs:
 
       - name: Build IPK and APK packages
         run: |
-          SOURCE_DATE_EPOCH=1766320000 bash build.sh 3.2.22 "$PWD/dist/ci-release"
+          SOURCE_DATE_EPOCH=1766320000 bash build.sh 3.2.23 "$PWD/dist/ci-release"
           (cd "$PWD/dist/ci-release" && sha256sum -c SHA256SUMS)
 
       - name: Verify package install (strict deps), upgrade, init/procd, kernel nftables & real sing-box check
@@ -171,13 +171,13 @@ jobs:
               mkdir -p /var/lock /var/run /etc/config /tmp/sing-box/rulesets /tmp/sing-box/subscriptions
               [ -f /etc/config/firewall ] || : > /etc/config/firewall
               # 1. Confirm opkg rejects install when dependencies are absent
-              if opkg install /work/dist/ci-release/routex_3.2.22.ipk >/dev/null 2>&1; then
+              if opkg install /work/dist/ci-release/routex_3.2.23.ipk >/dev/null 2>&1; then
                 echo "FAIL: opkg accepted routex without required dependencies" >&2
                 exit 1
               fi
               # 2. Install without --force-depends via opkg feeds (or fail clearly if offline)
               opkg update
-              opkg install /work/dist/ci-release/routex_3.2.22.ipk /work/dist/ci-release/luci-app-routex_3.2.22.ipk /work/dist/ci-release/luci-i18n-routex-ru_3.2.22.ipk
+              opkg install /work/dist/ci-release/routex_3.2.23.ipk /work/dist/ci-release/luci-app-routex_3.2.23.ipk /work/dist/ci-release/luci-i18n-routex-ru_3.2.23.ipk
               # 3. Verify postinst user/group, init enable/disable, ubusd/procd presence, and config check
               grep -q "^routexbyedpi:" /etc/passwd
               /etc/init.d/routex enable

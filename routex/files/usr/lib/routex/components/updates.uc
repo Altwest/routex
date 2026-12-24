@@ -2328,16 +2328,18 @@ function import_domain_ip_list_reference_into_rulesets(reference, section, setti
 }
 
 function rebuild_domain_ip_lists_from_rule(section, settings) {
-	if (!bool_option(section, "enabled", true))
-		return true;
-
+	let path = domain_ip_list_ruleset_path(section);
 	let references = list_option_values(section, "domain_ip_lists");
-	if (length(references) == 0)
+	if (!bool_option(section, "enabled", true) || length(references) == 0) {
+		// A removed/disabled list must not leave a usable materialized source
+		// behind. The running nft set is rebuilt from the current manifest, but
+		// the stale file could otherwise be picked up by a later config rebuild.
+		remove_file(path);
 		return true;
+	}
 
 	// Build the complete section beside its active file. Failed downloads and
 	// parsing must not discard the last usable generation or update live nft sets.
-	let path = domain_ip_list_ruleset_path(section);
 	let staged_path = path + ".stage." + owner_pid();
 	let subnet_chunks = [];
 	if (!reset_domain_ip_list_ruleset(section, staged_path)) {
@@ -2410,6 +2412,50 @@ function rebuild_domain_ip_lists_from_rule(section, settings) {
 		remove_file(previous_path);
 	if (subnets_path != "")
 		remove_file(subnets_path);
+	return ok;
+}
+
+function updates_decompile_core_bin() {
+	let variant = trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || ""));
+	if (variant == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	if (uci_core && trim(as_string(uci_core.get("routex.settings.core_engine"))) == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	if (fs.stat("/usr/bin/sing-box") == null && fs.stat("/usr/bin/tachyon-core") != null)
+		return "tachyon-core";
+	return "sing-box";
+}
+
+function import_custom_ruleset_subnets_from_remote(url, format, section, label, settings) {
+	let remote_tmpfile = temp_path();
+	let json_tmpfile = temp_path();
+	if (remote_tmpfile == "" || json_tmpfile == "") {
+		remove_files([ remote_tmpfile, json_tmpfile ]);
+		return false;
+	}
+
+	if (!download_to_file(url, remote_tmpfile, service_proxy_address(settings, "lists"), label) || !file_nonempty(remote_tmpfile)) {
+		log_message("Failed to download remote rule set " + label + "; skipping it until the next successful update", "error");
+		remove_files([ remote_tmpfile, json_tmpfile ]);
+		return false;
+	}
+
+	let ok = true;
+	if (as_string(format) == "binary") {
+		if (!command_success_from_args([ updates_decompile_core_bin(), "rule-set", "decompile", remote_tmpfile, "-o", json_tmpfile ])) {
+			log_message("Failed to decompile rule set " + label, "error");
+			ok = false;
+		}
+	}
+	else if (!copy_file(remote_tmpfile, json_tmpfile)) {
+		log_message("Failed to copy downloaded source rule set " + label, "error");
+		ok = false;
+	}
+
+	if (ok && !add_json_ruleset_subnets_to_nft_for_section(section, json_tmpfile, label))
+		ok = false;
+
+	remove_files([ remote_tmpfile, json_tmpfile ]);
 	return ok;
 }
 
@@ -2495,17 +2541,6 @@ function import_builtin_subnets_from_rule(section, settings) {
 	return ok;
 }
 
-function updates_decompile_core_bin() {
-	let variant = trim(as_string(fs.readfile("/etc/routex/sing-box-variant") || ""));
-	if (variant == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
-		return "tachyon-core";
-	if (uci_core && trim(as_string(uci_core.get("routex.settings.core_engine"))) == "tachyon-core" && fs.stat("/usr/bin/tachyon-core") != null)
-		return "tachyon-core";
-	if (fs.stat("/usr/bin/sing-box") == null && fs.stat("/usr/bin/tachyon-core") != null)
-		return "tachyon-core";
-	return "sing-box";
-}
-
 function import_custom_ruleset_subnets_from_local(path, format, section, label) {
 	if (!file_exists_value(path)) {
 		log_message("Local rule set file " + as_string(path) + " not found", "error");
@@ -2532,39 +2567,6 @@ function import_custom_ruleset_subnets_from_local(path, format, section, label) 
 		ok = false;
 
 	remove_file(json_tmpfile);
-	return ok;
-}
-
-function import_custom_ruleset_subnets_from_remote(url, format, section, label, settings) {
-	let remote_tmpfile = temp_path();
-	let json_tmpfile = temp_path();
-	if (remote_tmpfile == "" || json_tmpfile == "") {
-		remove_files([ remote_tmpfile, json_tmpfile ]);
-		return false;
-	}
-
-	if (!download_to_file(url, remote_tmpfile, service_proxy_address(settings, "lists"), label) || !file_nonempty(remote_tmpfile)) {
-		log_message("Failed to download remote rule set " + label + "; skipping it until the next successful update", "error");
-		remove_files([ remote_tmpfile, json_tmpfile ]);
-		return false;
-	}
-
-	let ok = true;
-	if (as_string(format) == "binary") {
-		if (!command_success_from_args([ updates_decompile_core_bin(), "rule-set", "decompile", remote_tmpfile, "-o", json_tmpfile ])) {
-			log_message("Failed to decompile rule set " + label, "error");
-			ok = false;
-		}
-	}
-	else if (!copy_file(remote_tmpfile, json_tmpfile)) {
-		log_message("Failed to copy downloaded source rule set " + label, "error");
-		ok = false;
-	}
-
-	if (ok && !add_json_ruleset_subnets_to_nft_for_section(section, json_tmpfile, label))
-		ok = false;
-
-	remove_files([ remote_tmpfile, json_tmpfile ]);
 	return ok;
 }
 

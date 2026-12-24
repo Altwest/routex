@@ -23,6 +23,7 @@ trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 ucode -L "$LIB" -e '
 let rule = require("config.rule");
 let rulesets = require("singbox.rulesets");
+let connections = require("config.connections");
 
 for (let name in ["legiz_rknasnblock", "legiz_discord_voice"]) {
 	if (!rulesets.is_community_subnets_only(name)) {
@@ -43,6 +44,16 @@ for (let name in ["legiz_rknasnblock", "legiz_discord_voice"]) {
 	}
 }
 print("B02_RULE_SUBNET_RECOGNITION=PASS\n");
+
+let selected = connections.community_lists({
+	community_lists: [ "telegram", "meta" ],
+	community_lists_disabled: [ "meta" ]
+});
+if (length(selected) != 1 || selected[0] != "telegram") {
+	warn("FAIL: disabled built-in list remained active\n");
+	exit(1);
+}
+print("COMMUNITY_LIST_DISABLE_FILTER=PASS\n");
 '
 
 # 2. Verify B-01 & B-02 in service/state.uc CLI: rule-has-nft-list-update-source
