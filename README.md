@@ -35,17 +35,15 @@
 RouteX устанавливается на OpenWrt `24.10+` через официальный GitHub Release. Установщик сам определит пакетный менеджер (`opkg` или `apk`) и предложит routing core.
 
 ```sh
-wget -qO /tmp/routex-install.sh \
-  https://github.com/Altwest/routex/releases/latest/download/install.sh
-sh /tmp/routex-install.sh
+wget -O /tmp/routex-install.sh 'https://github.com/Altwest/routex/releases/latest/download/install.sh' && \
+  test -s /tmp/routex-install.sh && sh /tmp/routex-install.sh
 ```
 
 Если на роутере нет `wget`, используйте `curl`:
 
 ```sh
-curl -fsSL -o /tmp/routex-install.sh \
-  https://github.com/Altwest/routex/releases/latest/download/install.sh
-sh /tmp/routex-install.sh
+curl -fsSL -o /tmp/routex-install.sh 'https://github.com/Altwest/routex/releases/latest/download/install.sh' && \
+  test -s /tmp/routex-install.sh && sh /tmp/routex-install.sh
 ```
 
 После установки откройте **Сервисы → RouteX** в LuCI.
