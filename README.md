@@ -52,8 +52,6 @@ curl -fsSL -o /tmp/routex-install.sh \
 
 После установки откройте **Сервисы → RouteX** в LuCI.
 
-Для следующего релиза замените `3.2.23` в URL tag и в параметре `--version` на новый номер версии.
-
 > [!IMPORTANT]
 > Перед запуском проверьте SHA-256 установщика и пакетов по [SHA256SUMS релиза 3.2.23](https://github.com/Altwest/routex/releases/download/3.2.23/SHA256SUMS). Установщик проверяет целостность пакетов до установки.
 
