@@ -30,6 +30,16 @@
 
 ---
 
+## Поддержка
+
+Если RouteX оказался полезен, вы можете поддержать проект:
+
+<p>
+  <a href="https://pay.cloudtips.ru/p/d3cf0002" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Поддержать_проект-CloudTips-ff5a5f?style=for-the-badge" alt="Поддержать проект">
+  </a>
+</p>
+
 ## Быстрый старт
 
 RouteX устанавливается на OpenWrt `24.10+` через официальный GitHub Release. Установщик сам определит пакетный менеджер (`opkg` или `apk`) и предложит routing core.
