@@ -30,7 +30,7 @@
 
 ---
 
-## Поддержка
+<h2 align="center" id="поддержка">Поддержка</h2>
 
 Если RouteX оказался полезен, вы можете поддержать проект:
 
@@ -40,7 +40,7 @@
   </a>
 </p>
 
-## Быстрый старт
+<h2 align="center" id="быстрый-старт">Быстрый старт</h2>
 
 RouteX устанавливается на OpenWrt `24.10+` через официальный GitHub Release. Установщик сам определит пакетный менеджер (`opkg` или `apk`) и предложит routing core.
 
@@ -65,7 +65,7 @@ curl -fsSL -o /tmp/routex-install.sh \
 > [!IMPORTANT]
 > Перед запуском проверьте SHA-256 установщика и пакетов по [SHA256SUMS релиза 3.2.23](https://github.com/Altwest/routex/releases/download/3.2.23/SHA256SUMS). Установщик проверяет целостность пакетов до установки.
 
-## Что входит в RouteX
+<h2 align="center" id="что-входит-в-routex">Что входит в RouteX</h2>
 
 | Направление | Возможности |
 | --- | --- |
@@ -77,7 +77,7 @@ curl -fsSL -o /tmp/routex-install.sh \
 | Сеть | DoH / DoT / UDP DNS, DNS failover, блокировка рекламы и RouteXGuard |
 | Управление | LuCI, CLI, диагностика, backup/restore, миграция и rollback |
 
-## Routing core
+<h2 align="center" id="routing-core">Routing core</h2>
 
 Установщик и LuCI поддерживают переключение между `Tachyon Core` и `sing-box` с сохранением конфигурации RouteX.
 
@@ -96,7 +96,7 @@ sh /tmp/routex-install.sh --version 3.2.23 --sing-box
 
 Если выбранное ядро не принимает текущую конфигурацию, установщик отклоняет переключение и восстанавливает рабочее ядро.
 
-## Возможности
+<h2 align="center" id="возможности">Возможности</h2>
 
 - **Секции маршрутизации** — домены, community lists, remote rule-set, подсети, порты и устройства.
 - **Подписки и туннели** — VLESS, Trojan, Shadowsocks, Hysteria2, TUIC, WireGuard, AmneziaWG, WARP и Tailscale.
@@ -109,9 +109,9 @@ sh /tmp/routex-install.sh --version 3.2.23 --sing-box
 - **RouteX Доктор** — диагностика службы, ядра, DNS, firewall и конфигурации с историей проверок.
 - **Rollback** — проверка checksum, резервирование конфигурации и автоматическое восстановление при сбое.
 
-## Rule-set и списки
+<h2 align="center" id="rule-set-и-списки">Rule-set и списки</h2>
 
-### Встроенные community lists
+<h3 align="center" id="встроенные-community-lists">Встроенные community lists</h3>
 
 RouteX включает списки из [`legiz-ru/sb-rule-sets`](https://github.com/legiz-ru/sb-rule-sets):
 
@@ -139,7 +139,7 @@ RouteX включает списки из [`legiz-ru/sb-rule-sets`](https://gith
 
 </details>
 
-### Custom rule-set URL
+<h3 align="center" id="custom-rule-set-url">Custom rule-set URL</h3>
 
 В секции маршрутизации включите `custom_rulesets_enabled` и добавьте URL. Формат определяется по содержимому:
 
@@ -159,41 +159,41 @@ regex:^media[0-9]+\.example\.net$
 2001:db8:abcd::/48
 ```
 
-## LuCI
+<h2 align="center" id="luci">LuCI</h2>
 
 Основной интерфейс: **Сервисы → RouteX**.
 
 <details>
 <summary>Посмотреть интерфейс</summary>
 
-### Подписки и туннели
+<h3 align="center" id="подписки-и-туннели">Подписки и туннели</h3>
 
 <img src="assets/screenshots/catalog-desktop.png" alt="Каталог подписок RouteX" width="720" />
 
-### Блокировка рекламы
+<h3 align="center" id="блокировка-рекламы">Блокировка рекламы</h3>
 
 <img src="assets/screenshots/adblock-desktop.png" alt="Блокировка рекламы RouteX" width="720" />
 
-### RouteX Доктор
+<h3 align="center" id="routex-доктор">RouteX Доктор</h3>
 
 <img src="assets/screenshots/doctor-desktop.png" alt="RouteX Доктор" width="720" />
 
-### Проверка сервисов
+<h3 align="center" id="проверка-сервисов">Проверка сервисов</h3>
 
 <img src="assets/screenshots/service-check-desktop.png" alt="Проверка сервисов RouteX" width="720" />
 
 </details>
 
-## Требования
+<h2 align="center" id="требования">Требования</h2>
 
 - OpenWrt `24.10+` (`opkg` или `apk`);
 - архитектура пакета должна совпадать с архитектурой роутера;
 - свободное место зависит от выбранного routing core;
 - для XHTTP и Tailscale используйте `Tachyon Core` или совместимую сборку `sing-box`.
 
-## Установка, обновление и удаление
+<h2 align="center" id="установка-обновление-и-удаление">Установка, обновление и удаление</h2>
 
-### Обновление
+<h3 align="center" id="обновление">Обновление</h3>
 
 Повторите команду установки или используйте **Компоненты → Проверить обновления** в LuCI:
 
@@ -203,7 +203,7 @@ sh /tmp/routex-install.sh --version 3.2.23
 
 При обновлении RouteX сохраняет пользовательскую UCI-конфигурацию, проверяет пакеты и подготавливает комплект rollback.
 
-### Офлайн-установка
+<h3 align="center" id="офлайн-установка">Офлайн-установка</h3>
 
 Скопируйте на роутер `install.sh`, пакеты нужной архитектуры, `SHA256SUMS` и при необходимости `SHA256SUMS.sig`:
 
@@ -215,7 +215,7 @@ sh /tmp/routex-install.sh \
 
 Подробности: [MIRRORS_AND_OFFLINE_INSTALL.md](docs/MIRRORS_AND_OFFLINE_INSTALL.md).
 
-### Удаление
+<h3 align="center" id="удаление">Удаление</h3>
 
 ```sh
 sh /tmp/routex-install.sh --uninstall
@@ -223,7 +223,7 @@ sh /tmp/routex-install.sh --uninstall
 
 Конфигурация сохраняется. Для полного удаления конфигурации используйте `--uninstall --purge`.
 
-### Переезд с Trafira или Forkop
+<h3 align="center" id="переезд-с-trafira-или-forkop">Переезд с Trafira или Forkop</h3>
 
 RouteX поддерживает миграцию с Trafira и Forkop 2.0.0 с предварительной проверкой и восстановлением исходного состояния при ошибке:
 
@@ -235,7 +235,7 @@ sh /tmp/routex-install.sh --version 3.2.23 --migrate-forkop
 - [Миграция с Trafira](docs/TASK-netshift-0.9.17-integration.md)
 - [Миграция с Forkop](docs/FORKOP_MIGRATION.md)
 
-## CLI
+<h2 align="center" id="cli">CLI</h2>
 
 ```sh
 routex start
@@ -263,7 +263,7 @@ routex check_logs
 | `--uninstall --purge` | Удалить пакеты и конфигурацию |
 | `--quiet` | Тихий режим для автоматизации |
 
-## Надёжность и безопасность
+<h2 align="center" id="надёжность-и-безопасность">Надёжность и безопасность</h2>
 
 - SHA-256-проверка пакетов обязательна;
 - при наличии доверенного ключа проверяется подпись `SHA256SUMS.sig`;
@@ -274,7 +274,7 @@ routex check_logs
 
 Подробнее: [RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md), [SECURITY.md](SECURITY.md), [security-rulesets-audit.md](docs/security-rulesets-audit.md).
 
-## Документация
+<h2 align="center" id="документация">Документация</h2>
 
 - [История изменений](CHANGELOG.md)
 - [Release checklist 3.2.22](docs/release-3.2.22-checklist.md)
@@ -303,7 +303,7 @@ RouteX построен на основе и при активном испол�
 
 </details>
 
-## Сборка
+<h2 align="center" id="сборка">Сборка</h2>
 
 На Linux с OpenWrt SDK:
 
@@ -313,14 +313,14 @@ RouteX построен на основе и при активном испол�
 
 В `dist/` будут собраны IPK/APK-пакеты RouteX и LuCI, `install.sh`, `release.json` и `SHA256SUMS`.
 
-## Поддержка
+<h2 align="center" id="поддержка-ссылки">Поддержка</h2>
 
 - [Issues](https://github.com/Altwest/routex/issues)
 - [Releases](https://github.com/Altwest/routex/releases)
 
 RouteX распространяется по лицензии [GPL-2.0-or-later](LICENSE).
 
-## Отказ от ответственности
+<h2 align="center" id="отказ-от-ответственности">Отказ от ответственности</h2>
 
 **Назначение программного обеспечения.** RouteX является универсальным техническим средством маршрутизации сетевого трафика, балансировки нагрузки, диагностики сетевых соединений, обеспечения информационной безопасности и построения защищённых корпоративных и личных каналов связи (VPN) для маршрутизаторов OpenWrt и Entware.
 
