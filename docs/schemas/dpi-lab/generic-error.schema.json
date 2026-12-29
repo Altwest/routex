@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/generic-error.schema.json",
+  "title": "DPI Lab Generic Error Response",
+  "type": "object",
+  "required": ["schema_version", "success", "error"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean", "const": false },
+    "error": { "type": "string", "minLength": 1 },
+    "message": { "type": ["string", "null"] },
+    "action": { "type": "string" },
+    "job": { "type": ["object", "null"] },
+    "result": { "type": ["object", "null"] }
+  },
+  "additionalProperties": true
+}

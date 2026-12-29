@@ -657,7 +657,7 @@ for (let tc in bad_cases) {
 		target_ips: [ "1.1.1.1" ]
 	});
 	if (!created.ok) {
-		warn("create_session failed for " + label + "\n");
+		warn("create_session failed for " + label + ": " + (created.error || "unknown") + " (" + (created.message || "") + ")\n");
 		exit(1);
 	}
 	let v = sandbox.validate_session(created.session);
@@ -769,10 +769,12 @@ if (sprintf("%J", std_lines) != sprintf("%J", expected_std)) {
 
 print("[PASS] DPI Lab sandbox.uc tokenization, metacharacter rejection, quoting isolation, and standard strategy launch verified\n");
 EOF
+printf '0.05 0.05 0.05 1/50 1000\n' >"$TMP_SUB/loadavg_low"
 PATH="$TMP_SUB/dpi_bin:$PATH" \
 ROUTEX_LIB="$LIB_DIR" \
 ROUTEX_DPI_LAB_RUN_DIR="$TMP_SUB/dpi_run" \
 ROUTEX_DPI_LAB_DATA_DIR="$TMP_SUB/dpi_data" \
+ROUTEX_DPI_LAB_PROC_LOADAVG="$TMP_SUB/loadavg_low" \
 ZAPRET_NFQWS_BIN="$TMP_SUB/dpi_bin/nfqws" \
 ZAPRET2_NFQWS2_BIN="$TMP_SUB/dpi_bin/nfqws2" \
 ROUTEX_TEST_TMP="$TMP_SUB" \

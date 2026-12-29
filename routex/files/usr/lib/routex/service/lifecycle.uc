@@ -1132,7 +1132,7 @@ function dns_failover_apply(candidate_state_path) {
 
 		if (status != 0) {
 			log_message("sing-box SIGHUP DNS reload did not become ready; trying service reload", "warn");
-			status = module_status(STATE_UC, [ "reload-sing-box-runtime", sing_box_pid_before, "dns-before", "dns-after" ]);
+			status = module_status(STATE_UC, [ "reload-sing-box-runtime", sing_box_pid_before, "dns-before", "dns-after", "1" ]);
 			if (status == 0)
 				status = wait_dns_failover_state(candidate_state_path, 8);
 		}
@@ -1145,7 +1145,7 @@ function dns_failover_apply(candidate_state_path) {
 		log_message("DNS failover apply failed; restoring the previous sing-box configuration", "error");
 		if (module_success(SINGBOX_UC, [ "restore-dns-config", backup_path ])) {
 			let sing_box_pid_before_restore = sing_box_runtime_pid();
-			module_success(STATE_UC, [ "reload-sing-box-runtime", sing_box_pid_before_restore, "dns-failed", "dns-restored" ]);
+			module_success(STATE_UC, [ "reload-sing-box-runtime", sing_box_pid_before_restore, "dns-failed", "dns-restored", "1" ]);
 		}
 	}
 

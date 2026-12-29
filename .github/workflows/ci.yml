@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ROUTEX_CI_VERSION: "3.2.24"
+
 jobs:
   lint-and-validate:
     name: Validate scripts, JSON, PO, and branding
@@ -48,6 +51,9 @@ jobs:
           node tests/test_luci_legiz.mjs
           node tests/test_luci_security.mjs
 
+      - name: Run LuCI DPI Lab tests
+        run: node tests/test_luci_dpi_lab.mjs
+
       - name: Validate JSON files
         run: |
           while IFS= read -r -d '' file; do
@@ -60,10 +66,12 @@ jobs:
       - name: Test installer, ACL, and streaming nftables loader
         run: |
           ROUTEX_TEST_SCOPE=all dash tests/test_install.sh
+          dash tests/test_list_update_lock.sh
           dash tests/test_forkop_install.sh
           dash tests/test_acl.sh
           dash tests/test_nft_streaming.sh
           dash tests/test_task7_regressions.sh
+          dash tests/test_dns_failover_reload.sh
 
       - name: Check branding consistency
         run: |
@@ -111,6 +119,24 @@ jobs:
               sh tests/test_install.sh
             ' 2>&1 | tee "$RUNNER_TEMP/openwrt-logs/openwrt-${{ matrix.openwrt }}.log"
 
+      - name: Run DPI Lab ucode & isolation tests (${{ matrix.openwrt }})
+        run: |
+          mkdir -p "$RUNNER_TEMP/openwrt-logs"
+          docker run --rm -e ROUTEX_TEST_SCOPE=openwrt -v "$PWD:/work" -w /work "${{ matrix.image }}" \
+            sh -c '
+              set -eu
+              sh tests/test_dpi_lab_foundation.sh
+              sh tests/test_dpi_lab_transport.sh
+              sh tests/test_dpi_lab_media_nodes.sh
+              sh tests/test_dpi_lab_audit_fixes.sh
+              sh tests/test_dpi_lab_chaos_fixes.sh
+              sh tests/test_dpi_lab_real_nfqueue.sh
+              sh tests/test_dpi_lab_tproxy_isolation.sh
+              sh tests/test_dpi_lab_contracts.sh
+              sh tests/test_dpi_lab_resilience.sh
+              sh tests/test_dpi_lab_export.sh
+            ' 2>&1 | tee "$RUNNER_TEMP/openwrt-logs/openwrt-${{ matrix.openwrt }}-dpi-lab.log"
+
       - name: Upload OpenWrt runtime failure logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -143,8 +169,9 @@ jobs:
 
       - name: Build IPK and APK packages
         run: |
-          SOURCE_DATE_EPOCH=1766320000 bash build.sh 3.2.23 "$PWD/dist/ci-release"
+          SOURCE_DATE_EPOCH=1766320000 bash build.sh "${ROUTEX_CI_VERSION}" "$PWD/dist/ci-release"
           (cd "$PWD/dist/ci-release" && sha256sum -c SHA256SUMS)
+          jq -e --arg v "${ROUTEX_CI_VERSION}" '.version == $v and .tag == $v' "$PWD/dist/ci-release/release.json" >/dev/null
 
       - name: Verify package install (strict deps), upgrade, init/procd, kernel nftables & real sing-box check
         env:
@@ -163,6 +190,7 @@ jobs:
           # Run strict IPK dependency check, install, upgrade, procd/ubus init check, and kernel nftables streaming smoke in OpenWrt 24.10 container
           docker run --rm --privileged \
             -e ROUTEX_PACKAGE_TEST_MODE=1 \
+            -e ROUTEX_CI_VERSION="${ROUTEX_CI_VERSION}" \
             -v "$PWD:/work" \
             -v "$SB_BIN:/usr/local/bin/sing-box:ro" \
             -w /work \
@@ -172,15 +200,20 @@ jobs:
               mkdir -p /var/lock /var/run /etc/config /tmp/sing-box/rulesets /tmp/sing-box/subscriptions
               [ -f /etc/config/firewall ] || : > /etc/config/firewall
               # 1. Confirm opkg rejects install when dependencies are absent
-              if opkg install /work/dist/ci-release/routex_3.2.23.ipk >/dev/null 2>&1; then
+              if opkg install "/work/dist/ci-release/routex_${ROUTEX_CI_VERSION}.ipk" >/dev/null 2>&1; then
                 echo "FAIL: opkg accepted routex without required dependencies" >&2
                 exit 1
               fi
               # 2. Install without --force-depends via opkg feeds (or fail clearly if offline)
               opkg update
-              opkg install /work/dist/ci-release/routex_3.2.23.ipk /work/dist/ci-release/luci-app-routex_3.2.23.ipk /work/dist/ci-release/luci-i18n-routex-ru_3.2.23.ipk
-              # 3. Verify postinst user/group, init enable/disable, ubusd/procd presence, and config check
+              opkg install \
+                "/work/dist/ci-release/routex_${ROUTEX_CI_VERSION}.ipk" \
+                "/work/dist/ci-release/luci-app-routex_${ROUTEX_CI_VERSION}.ipk" \
+                "/work/dist/ci-release/luci-i18n-routex-ru_${ROUTEX_CI_VERSION}.ipk"
+              # 3. Verify postinst user/group, runtime version, init enable/disable, ubusd/procd presence, and config check
               grep -q "^routexbyedpi:" /etc/passwd
+              [ "$(/usr/bin/routex show_version)" = "${ROUTEX_CI_VERSION}" ]
+              grep -Fq "var \$=\"routex\",ns=\"${ROUTEX_CI_VERSION}\"" /www/luci-static/resources/view/routex/main.js
               /etc/init.d/routex enable
               /etc/init.d/routex enabled
               /etc/init.d/routex disable

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/job-status.schema.json",
+  "title": "DPI Lab Job Status Response",
+  "type": "object",
+  "required": ["schema_version", "success", "job"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean", "const": true },
+    "job": {
+      "type": ["object", "null"],
+      "required": ["job_id", "job_kind", "status"],
+      "properties": {
+        "job_id": { "type": "string", "minLength": 1 },
+        "job_kind": {
+          "type": "string",
+          "enum": ["strategy_test", "transport_diagnostic", "media_probe", "node_discovery"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "running", "cancelling", "completed", "failed", "cancelled", "timeout", "stopped_resource_limit"]
+        },
+        "cancel_requested": { "type": "boolean" },
+        "watchdog_triggered": { "type": "boolean" },
+        "watchdog_reason": { "type": ["string", "null"] },
+        "total_steps": { "type": "integer", "minimum": 0 },
+        "completed_steps": { "type": "integer", "minimum": 0 },
+        "current_step": { "type": "string" },
+        "created_at": { "type": "integer" },
+        "updated_at": { "type": "integer" },
+        "heartbeat_at": { "type": "integer" },
+        "started_at": { "type": ["integer", "null"] },
+        "finished_at": { "type": ["integer", "null"] },
+        "error": { "type": ["string", "null"] },
+        "results": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  },
+  "additionalProperties": false
+}

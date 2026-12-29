@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/node-discovery.schema.json",
+  "title": "DPI Lab Node Discovery Result Payload",
+  "type": "object",
+  "required": ["schema_version", "type", "success", "source", "nodes", "filtered", "warnings"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "type": { "type": "string", "const": "node_discovery_result" },
+    "success": { "type": "boolean" },
+    "job_id": { "type": ["string", "null"] },
+    "source": { "type": "array", "items": { "type": "string" } },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ips", "family", "kind", "tcp443"],
+        "properties": {
+          "hostname": { "type": ["string", "null"] },
+          "ips": { "type": "array", "items": { "type": "string" } },
+          "family": { "type": "string", "enum": ["ipv4", "ipv6"] },
+          "kind": { "type": "string", "enum": ["google", "ggc", "unknown", "fake_ip", "local_forbidden"] },
+          "fake_ip": { "type": "boolean" },
+          "tcp443": { "type": "string", "enum": ["reachable", "unreachable", "not_tested"] },
+          "bytes_seen": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "filtered": { "type": "array", "items": { "type": "object" } },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": true
+}

@@ -4,6 +4,8 @@
 // Reuses existing RouteX service_check_probe for DNS/TCP/TLS/HTTP without duplication.
 
 let common = require("dpi_lab.common");
+let ipv6 = require("dpi_lab.ipv6");
+let utls = require("dpi_lab.utls");
 let sc_probe = require("service_check.service_check_probe");
 
 const DEFAULT_REPEAT_COUNT = 3;
@@ -21,35 +23,134 @@ function check_internet_connectivity() {
 	};
 }
 
-// Resolve all target IPs for a service (used to scope isolated nftables sandbox)
-function resolve_service_ips(service) {
+// Resolve AAAA records for a domain (IPv6)
+function probe_dns_aaaa(host, resolver) {
+	if (ipv6.is_ipv6(host)) {
+		return { ok: true, ms: 0, ips: [ host ], error_code: null };
+	}
+	let srv = resolver || "127.0.0.1";
+	let t0 = common.now_ms();
 	let ips = [];
 	let seen = {};
+
+	if (common.cmd_exists("dig")) {
+		let r = common.capture_cmd("dig @" + common.shell_quote(srv) + " " + common.shell_quote(host) + " AAAA +short +time=3 +tries=1");
+		for (let line in split(common.trim_str(r.out), /\r?\n/)) {
+			let l = common.trim_str(line);
+			if (ipv6.is_ipv6(l) && !seen[l]) {
+				seen[l] = true;
+				push(ips, l);
+			}
+		}
+	} else if (common.cmd_exists("nslookup")) {
+		let r = common.capture_cmd("nslookup -type=AAAA " + common.shell_quote(host) + " " + common.shell_quote(srv));
+		let past_name = false;
+		for (let line in split(common.as_string(r.out), /\r?\n/)) {
+			if (match(line, /^Name:/)) { past_name = true; continue; }
+			if (!past_name) continue;
+			let m = match(line, /Address(\s+[0-9]+)?:[ \t]*([0-9A-Fa-f:]+)/);
+			if (m && m[2] && ipv6.is_ipv6(m[2]) && !seen[m[2]]) {
+				seen[m[2]] = true;
+				push(ips, m[2]);
+			}
+		}
+	}
+
+	return {
+		ok: length(ips) > 0,
+		ms: common.now_ms() - t0,
+		ips,
+		error_code: length(ips) > 0 ? null : "no_aaaa"
+	};
+}
+
+// Resolve all target IPs (IPv4 and IPv6, separated by family) for a service
+function resolve_service_ips(service, opts) {
+	let o = type(opts) == "object" ? opts : {};
+	let ipv6_cap = o.ipv6_capability || ipv6.detect_capability();
+	let ipv4_ips = [];
+	let ipv6_ips = [];
+	let seen4 = {};
+	let seen6 = {};
 	let dns_results = [];
 	for (let domain in (service.domains || [])) {
 		let d = sc_probe.probe_dns(domain, "router", null);
-		push(dns_results, { domain, ok: d.ok, ms: d.ms, ip: d.ip, error_code: d.error_code });
+		let d6 = probe_dns_aaaa(domain, null);
+		push(dns_results, {
+			domain,
+			ok: d.ok,
+			ms: d.ms,
+			ip: d.ip,
+			ipv6_ips: d6.ips,
+			error_code: d.error_code
+		});
 		if (d.ok && type(d.ips) == "array") {
 			for (let ip in d.ips) {
-				if (!seen[ip]) {
-					seen[ip] = true;
-					push(ips, ip);
+				if (ipv6.is_ipv4(ip) && !seen4[ip]) {
+					seen4[ip] = true;
+					push(ipv4_ips, ip);
+				}
+			}
+		}
+		if (d6.ok && type(d6.ips) == "array") {
+			for (let ip6 in d6.ips) {
+				if (ipv6.is_ipv6(ip6) && !seen6[ip6]) {
+					seen6[ip6] = true;
+					push(ipv6_ips, ip6);
 				}
 			}
 		}
 	}
 	return {
-		ok: length(ips) > 0,
-		ips,
+		ok: length(ipv4_ips) > 0 || (ipv6_cap.supported === true && length(ipv6_ips) > 0),
+		ips: ipv4_ips,
+		ipv4_ips,
+		ipv6_ips,
+		ipv6_capability: ipv6_cap,
 		dns_results
 	};
 }
 
-// Single HTTP/HTTPS probe with timing and throughput (KB/s)
-function probe_http_throughput(url, timeout_sec) {
+// Single HTTP/HTTPS probe with timing, throughput (KB/s), explicit address family, and optional uTLS fallback
+function probe_http_throughput(url, timeout_sec, opts) {
+	let o = type(opts) == "object" ? opts : {};
 	let to = int(timeout_sec || 6);
+	let fam = (o.family == "ipv6") ? "ipv6" : "ipv4";
+	let fam_flag = (fam == "ipv6") ? "-6" : "-4";
+
+	let client = {
+		ok: true,
+		engine: "curl",
+		binary: "curl",
+		profile: null,
+		hello: null,
+		fallback_used: false
+	};
+	if (o.utls_profile != null && o.utls_profile != "") {
+		client = utls.resolve_client(o.utls_profile);
+		if (!client.ok) {
+			return {
+				ok: false,
+				family: fam,
+				client_engine: "invalid",
+				utls_profile: common.as_string(o.utls_profile),
+				fallback_used: false,
+				http_code: 0,
+				connect_ms: 0,
+				tls_ms: 0,
+				total_ms: 0,
+				speed_kbps: 0,
+				size_bytes: 0,
+				error: client.error || "invalid_utls_profile"
+			};
+		}
+	}
+
 	let t0 = common.now_ms();
-	let cmd = "curl -sS -o /dev/null --max-time " + to + " --connect-timeout 4 " +
+	let prefix = client.engine == "utls"
+		? ("UTLS_HELLO=" + common.shell_quote(client.hello) + " " + common.shell_quote(client.binary))
+		: "curl";
+	let cmd = prefix + " " + fam_flag + " -sS -o /dev/null --max-time " + to + " --connect-timeout 4 " +
 		"-w '\\nLAB_METRICS:%{http_code} %{time_connect} %{time_appconnect} %{time_total} %{speed_download} %{size_download}\\n' " +
 		common.shell_quote(url);
 	let r = common.capture_cmd(cmd);
@@ -65,6 +166,10 @@ function probe_http_throughput(url, timeout_sec) {
 		let parsed_code = (length(parts) >= 1 && match(parts[0], /^[0-9]+$/)) ? int(parts[0]) : 0;
 		return {
 			ok: false,
+			family: fam,
+			client_engine: client.engine,
+			utls_profile: client.profile,
+			fallback_used: client.fallback_used === true,
 			http_code: parsed_code,
 			connect_ms: elapsed,
 			tls_ms: 0,
@@ -84,6 +189,10 @@ function probe_http_throughput(url, timeout_sec) {
 
 	return {
 		ok: http_code >= 200 && http_code < 400,
+		family: fam,
+		client_engine: client.engine,
+		utls_profile: client.profile,
+		fallback_used: client.fallback_used === true,
 		http_code,
 		connect_ms: connect_ms > 0 ? connect_ms : elapsed,
 		tls_ms,
@@ -104,6 +213,17 @@ function measure_service(service, opts) {
 	let res_before = common.get_system_resources();
 	let primary_domain = service.domains[0];
 	let port = int(service.port || 443);
+	let ipv6_cap = o.ipv6_capability || ipv6.detect_capability();
+
+	function build_ipv6_not_tested(reason) {
+		return {
+			family: "ipv6",
+			status: "not_tested",
+			available: false,
+			capability_status: ipv6_cap.status,
+			reason: common.as_string(reason || ipv6_cap.reason || "IPv6 not tested")
+		};
+	}
 
 	// 1. DNS check
 	let dns = sc_probe.probe_dns(primary_domain, "router", null);
@@ -111,6 +231,11 @@ function measure_service(service, opts) {
 		return {
 			timestamp: time(),
 			timestamp_iso: common.now_iso(),
+			family: "ipv4",
+			families: {
+				ipv4: { family: "ipv4", status: "tested", available: false, reason: "DNS resolution failed" },
+				ipv6: build_ipv6_not_tested(ipv6_cap.supported ? "Skipped after DNS failure" : ipv6_cap.reason)
+			},
 			indeterminate: false,
 			available: false,
 			dns,
@@ -149,7 +274,7 @@ function measure_service(service, opts) {
 	let last_error = "";
 
 	for (let i = 0; i < repeats; i++) {
-		let p = probe_http_throughput(service.probe_url, 6);
+		let p = probe_http_throughput(service.probe_url, 6, { family: "ipv4", utls_profile: o.utls_profile });
 		let expected = service.expected_codes || [ 200, 204, 301, 302 ];
 		let code_ok = p.ok || index(expected, p.http_code) >= 0;
 		p.ok = code_ok;
@@ -177,11 +302,37 @@ function measure_service(service, opts) {
 
 	// Optional dedicated speed sample if speed_url differs and service is reachable
 	if (ok_count > 0 && service.speed_url && service.speed_url != service.probe_url) {
-		let sp = probe_http_throughput(service.speed_url, 6);
+		let sp = probe_http_throughput(service.speed_url, 6, { family: "ipv4", utls_profile: o.utls_profile });
 		if (sp.ok && sp.speed_kbps > 0) {
 			total_speed += sp.speed_kbps;
 			speed_samples++;
 		}
+	}
+
+	// 4. Optional IPv6 probe ONLY when capability is supported AND IPv6 sandbox set is active
+	let ipv6_res;
+	if (!ipv6_cap.supported) {
+		ipv6_res = build_ipv6_not_tested(ipv6_cap.reason);
+	} else if (o.sandbox_ipv6_active !== true) {
+		ipv6_res = build_ipv6_not_tested("IPv6 sandbox set is not active; refusing to mark IPv6 as tested outside sandbox");
+	} else if (type(o.target_ipv6_ips) != "array" || length(o.target_ipv6_ips) == 0) {
+		ipv6_res = build_ipv6_not_tested("No AAAA records resolved for target service");
+	} else {
+		let p6 = probe_http_throughput(service.probe_url, 6, { family: "ipv6", utls_profile: o.utls_profile });
+		let expected6 = service.expected_codes || [ 200, 204, 301, 302 ];
+		let ok6 = p6.ok || index(expected6, p6.http_code) >= 0;
+		ipv6_res = {
+			family: "ipv6",
+			status: "tested",
+			available: ok6,
+			capability_status: ipv6_cap.status,
+			http_code: p6.http_code,
+			connect_ms: p6.connect_ms,
+			tls_ms: p6.tls_ms,
+			speed_kbps: p6.speed_kbps,
+			client_engine: p6.client_engine,
+			error: ok6 ? null : (p6.error || ("HTTP " + p6.http_code))
+		};
 	}
 
 	let res_after = common.get_system_resources();
@@ -217,6 +368,22 @@ function measure_service(service, opts) {
 	return {
 		timestamp: time(),
 		timestamp_iso: common.now_iso(),
+		family: ipv6_res.status == "tested" ? "dual" : "ipv4",
+		families: {
+			ipv4: {
+				family: "ipv4",
+				status: "tested",
+				available,
+				dns_ok: dns.ok,
+				tcp_ok: tcp.ok,
+				tls_ok: tls.ok,
+				http_passed: ok_count,
+				http_total: repeats,
+				avg_latency_ms,
+				avg_speed_kbps
+			},
+			ipv6: ipv6_res
+		},
 		indeterminate: false,
 		available,
 		dns,
@@ -243,6 +410,7 @@ function measure_service(service, opts) {
 
 return {
 	check_internet_connectivity,
+	probe_dns_aaaa,
 	resolve_service_ips,
 	probe_http_throughput,
 	measure_service

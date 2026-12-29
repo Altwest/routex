@@ -18,18 +18,73 @@ const DEFAULT_SETTINGS = {
 	auto_apply: false
 };
 
+function sanitize_settings(raw, base) {
+	let cfg = {};
+	let src_base = type(base) == "object" ? base : DEFAULT_SETTINGS;
+	for (let k in DEFAULT_SETTINGS)
+		cfg[k] = src_base[k] != null ? src_base[k] : DEFAULT_SETTINGS[k];
+
+	if (type(raw) != "object")
+		return cfg;
+
+	if (raw.mode == "manual" || raw.mode == "automatic" || raw.mode == "observer")
+		cfg.mode = raw.mode;
+	if (type(raw.scheduler_enabled) == "bool")
+		cfg.scheduler_enabled = raw.scheduler_enabled;
+	else if (raw.scheduler_enabled === 0 || raw.scheduler_enabled === 1)
+		cfg.scheduler_enabled = raw.scheduler_enabled === 1;
+
+	if (type(raw.interval_hours) == "int" || (type(raw.interval_hours) == "string" && match(raw.interval_hours, /^[0-9]+$/))) {
+		let h = int(raw.interval_hours);
+		if (h >= 1 && h <= 168) cfg.interval_hours = h;
+	}
+	if (type(raw.start_hour) == "int" || (type(raw.start_hour) == "string" && match(raw.start_hour, /^[0-9]+$/))) {
+		let sh = int(raw.start_hour);
+		if (sh >= 0 && sh <= 23) cfg.start_hour = sh;
+	}
+	if (raw.test_mode == "quick" || raw.test_mode == "full" || raw.test_mode == "smart")
+		cfg.test_mode = raw.test_mode;
+	if (type(raw.components) == "array") {
+		let comps = [];
+		for (let c in raw.components) {
+			if ((c == "zapret" || c == "zapret2") && index(comps, c) < 0)
+				push(comps, c);
+		}
+		if (length(comps) > 0) cfg.components = comps;
+	}
+	if (type(raw.services) == "array") {
+		let svcs = [];
+		for (let s in raw.services) {
+			if (type(s) == "string" && common.valid_id(s) && index(svcs, s) < 0)
+				push(svcs, s);
+		}
+		if (length(svcs) > 0) cfg.services = svcs;
+	}
+	if (type(raw.max_cpu_pct) == "int" || (type(raw.max_cpu_pct) == "string" && match(raw.max_cpu_pct, /^[0-9]+$/))) {
+		let cpu = int(raw.max_cpu_pct);
+		if (cpu >= 30 && cpu <= 100) cfg.max_cpu_pct = cpu;
+	}
+	if (type(raw.min_free_ram_mb) == "int" || (type(raw.min_free_ram_mb) == "string" && match(raw.min_free_ram_mb, /^[0-9]+$/))) {
+		let ram = int(raw.min_free_ram_mb);
+		if (ram >= 8 && ram <= 256) cfg.min_free_ram_mb = ram;
+	}
+	if (type(raw.repeats) == "int" || (type(raw.repeats) == "string" && match(raw.repeats, /^[0-9]+$/))) {
+		let rep = int(raw.repeats);
+		if (rep >= 1 && rep <= 5) cfg.repeats = rep;
+	}
+	if (type(raw.auto_apply) == "bool")
+		cfg.auto_apply = (cfg.mode == "automatic") ? raw.auto_apply : false;
+	else if (raw.auto_apply === 0 || raw.auto_apply === 1)
+		cfg.auto_apply = (cfg.mode == "automatic") ? (raw.auto_apply === 1) : false;
+	else if (cfg.mode != "automatic")
+		cfg.auto_apply = false;
+
+	return cfg;
+}
+
 function load_settings() {
 	let saved = common.read_json_file(common.SETTINGS_FILE);
-	let cfg = {};
-	for (let k in DEFAULT_SETTINGS)
-		cfg[k] = DEFAULT_SETTINGS[k];
-	if (type(saved) == "object") {
-		for (let k in saved) {
-			if (DEFAULT_SETTINGS[k] != null)
-				cfg[k] = saved[k];
-		}
-	}
-	return cfg;
+	return sanitize_settings(saved, DEFAULT_SETTINGS);
 }
 
 function save_settings(input) {
@@ -37,47 +92,12 @@ function save_settings(input) {
 	if (type(input) != "object")
 		return { ok: false, error: "invalid_settings" };
 
-	if (input.mode == "manual" || input.mode == "automatic" || input.mode == "observer")
-		cur.mode = input.mode;
-	if (input.scheduler_enabled != null)
-		cur.scheduler_enabled = !!input.scheduler_enabled;
-	if (input.interval_hours != null) {
-		let h = int(input.interval_hours);
-		if (h >= 1 && h <= 168) cur.interval_hours = h;
-	}
-	if (input.start_hour != null) {
-		let sh = int(input.start_hour);
-		if (sh >= 0 && sh <= 23) cur.start_hour = sh;
-	}
-	if (input.test_mode == "quick" || input.test_mode == "full" || input.test_mode == "smart")
-		cur.test_mode = input.test_mode;
-	if (type(input.components) == "array") {
-		let comps = [];
-		for (let c in input.components) {
-			if (c == "zapret" || c == "zapret2") push(comps, c);
-		}
-		if (length(comps) > 0) cur.components = comps;
-	}
-	if (type(input.services) == "array")
-		cur.services = input.services;
-	if (input.max_cpu_pct != null) {
-		let cpu = int(input.max_cpu_pct);
-		if (cpu >= 30 && cpu <= 100) cur.max_cpu_pct = cpu;
-	}
-	if (input.min_free_ram_mb != null) {
-		let ram = int(input.min_free_ram_mb);
-		if (ram >= 8 && ram <= 256) cur.min_free_ram_mb = ram;
-	}
-	if (input.repeats != null) {
-		let rep = int(input.repeats);
-		if (rep >= 1 && rep <= 5) cur.repeats = rep;
-	}
-	if (input.auto_apply != null)
-		cur.auto_apply = (cur.mode == "automatic") ? !!input.auto_apply : false;
+	let next = sanitize_settings(input, cur);
 
 	common.ensure_lab_dirs();
-	common.write_json_atomic(common.SETTINGS_FILE, cur);
-	return { ok: true, settings: cur };
+	if (!common.write_json_atomic(common.SETTINGS_FILE, next))
+		return { ok: false, error: "storage_write_failed" };
+	return { ok: true, settings: next };
 }
 
 function load_scheduler_state() {

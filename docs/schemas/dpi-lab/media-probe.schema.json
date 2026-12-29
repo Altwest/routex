@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/media-probe.schema.json",
+  "title": "DPI Lab Media Probe Result Payload",
+  "type": "object",
+  "required": ["schema_version", "type", "success", "url_status", "data_phase", "stall"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "type": { "type": "string", "const": "media_probe_result" },
+    "success": { "type": "boolean" },
+    "job_id": { "type": ["string", "null"] },
+    "domain": { "type": ["string", "null"] },
+    "url_status": { "type": "string", "enum": ["valid", "expired_url", "invalid"] },
+    "status": { "type": "string" },
+    "data_phase": {
+      "type": "string",
+      "enum": ["complete", "partial", "data_stall", "sabr_ump_control_response", "expired_url", "tls_failure", "tcp_failure", "unsupported", "inconclusive"]
+    },
+    "media_interpretation": { "type": ["string", "null"] },
+    "family": { "type": "string", "enum": ["ipv4", "ipv6"] },
+    "http_code": { "type": "integer", "minimum": 0 },
+    "content_type": { "type": ["string", "null"] },
+    "ttfb_ms": { "type": "integer", "minimum": 0 },
+    "bytes_received": { "type": "integer", "minimum": 0 },
+    "speed_kbps": { "type": "number", "minimum": 0 },
+    "stall": { "type": "boolean" },
+    "retryable": { "type": "boolean" }
+  },
+  "additionalProperties": true
+}

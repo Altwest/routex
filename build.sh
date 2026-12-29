@@ -39,6 +39,21 @@ if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
+DEFAULT_RELEASE_EPOCH="1798243200"
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH="$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || printf '%s' "$DEFAULT_RELEASE_EPOCH")"
+  else
+    SOURCE_DATE_EPOCH="$DEFAULT_RELEASE_EPOCH"
+  fi
+fi
+if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+  echo "Expected SOURCE_DATE_EPOCH to be an unsigned integer Unix timestamp" >&2
+  exit 2
+fi
+export SOURCE_DATE_EPOCH
+export TZ=UTC
+
 if [[ -z "${BUILD_DIR+x}" ]]; then
   BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/routex/build"
 fi
@@ -813,6 +828,12 @@ EOF
   chmod 0755 "$control_dir/postinst" "$control_dir/prerm"
 }
 
+normalize_package_timestamps() {
+  local target_dir="$1"
+  [[ -d "$target_dir" ]] || return 0
+  find "$target_dir" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+}
+
 build_ipk_package() {
   local ipkg_build_bin="$1" package_name="$2" data_root="$3" control_root="$4" output_file="$5"
   local build_dir="$BUILD_DIR/manual/ipk-${package_name}"
@@ -823,10 +844,11 @@ build_ipk_package() {
   make_dir "$package_root/CONTROL"
   cp -a "$data_root/." "$package_root/"
   cp -a "$control_root/." "$package_root/CONTROL/"
+  normalize_package_timestamps "$package_root"
 
   rm -f "$output_file"
   # shellcheck disable=SC2016
-  fakeroot sh -c '
+  LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" fakeroot sh -c '
     chown -R 0:0 "$1"
     exec "$2" "$1" "$3"
   ' sh "$package_root" "$ipkg_build_bin" "$build_dir" >/dev/null
@@ -996,14 +1018,17 @@ build_apk_package() {
   local depends="$5" files_root="$6" scripts_dir="$7" script_prefix="$8" output_file="$9"
   local temp_root="$BUILD_DIR/manual/${package_name}.apk-root"
   local temp_scripts="$BUILD_DIR/manual/${package_name}.apk-scripts"
+  local build_epoch="$SOURCE_DATE_EPOCH"
 
   safe_rm_rf_under "$temp_root" "$BUILD_DIR/manual"
   safe_rm_rf_under "$temp_scripts" "$BUILD_DIR/manual"
   cp -a "$files_root" "$temp_root"
   cp -a "$scripts_dir" "$temp_scripts"
+  normalize_package_timestamps "$temp_root"
+  normalize_package_timestamps "$temp_scripts"
 
   # shellcheck disable=SC2016
-  unshare -r sh -c '
+  LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH="$build_epoch" unshare -r sh -c '
     chown -R 0:0 "$1" "$2"
     shift 2
     exec "$@"
@@ -1013,6 +1038,7 @@ build_apk_package() {
     --output "$output_file" \
     -I "name:${package_name}" \
     -I "version:${package_version}" \
+    -I "build-time:${build_epoch}" \
     -I "description:${description}" \
     -I "arch:noarch" \
     -I "license:GPL-2.0-or-later" \

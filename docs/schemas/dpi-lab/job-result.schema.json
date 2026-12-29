@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/job-result.schema.json",
+  "title": "DPI Lab Job Result Wrapper Response",
+  "type": "object",
+  "required": ["schema_version", "success", "result"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean", "const": true },
+    "job_id": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["queued", "running", "cancelling", "completed", "failed", "cancelled", "timeout", "stopped_resource_limit"]
+    },
+    "result": { "type": ["object", "null"] }
+  },
+  "additionalProperties": false
+}

@@ -2,7 +2,33 @@
 
 Все заметные изменения проекта **RouteX** документируются в этом файле.
 
-## Unreleased
+## [3.2.24] — 2026-12-26 — Smart DPI Lab: диагностика ТСПУ и транспорта
+
+### Добавлено
+
+- **Smart DPI Lab — диагностика ТСПУ и транспорта** ([ADR](docs/dpi-lab-tspu-diagnostics-adr.md), [сводный отчёт релиза](docs/dpi-lab-tspu-diagnostics-release-final-report.md)):
+  - модуль `dpi_lab/ipv6.uc` — точная детекция глобального IPv6 (`supported` / `not_configured` / `unsupported` / `error`) с фильтрацией ULA `fc00::/7`, link-local и loopback; раздельные `nftables` sets `lab_targets_v4` / `lab_targets_v6` в `sandbox.uc` и явное разделение IPv4/IPv6 (`not_tested`) в `measurement.uc`;
+  - модуль `dpi_lab/utls.uc` — фиксированный allowlist профилей (`chrome`, `android`, `ios`, `safari`, `firefox`, `edge`) и прозрачный fallback на `curl` при отсутствии `/usr/bin/utlscurl`;
+  - модуль `dpi_lab/transport.uc` — read-only транспортная диагностика (baseline, правильный/чужой SNI, изолированная `strategy_probe`, 2-кратная объёмная проба `freeze`, DNS RouteX + DoH bypass, таксономия `open` / `sni` / `freeze` / `ipdrop` / `tlsstall` / `inconclusive`, SSRF- и redirect-защита) без смешивания с числовым `score` стратегий;
+  - модули `dpi_lab/media_probe.uc` (Range `0-262143` для `videoplayback`, честная трактовка SABR/UMP `sabr_ump_control_response`, проверка `expire`, SSRF-allowlist и запрет `curl -L`) и `dpi_lab/nodes.uc` (ручной список/импорт, DNS A/AAAA, прямое чтение `/proc/net/nf_conntrack`, классификация `google` / `ggc` / `unknown` / `fake_ip` / `local_forbidden`, дедупликация, TCP 443);
+  - расширение job-модели в `dpi_lab/lab.uc` (`job_kind`: `strategy_test`, `transport_diagnostic`, `media_probe`, `node_discovery`, watchdog с очисткой песочницы, атомарный `job_start.lock`, защита от параллельных jobs) и read-only whitelist в `routex-read`;
+  - изоляция песочницы `RouteXLabSandbox` от `sing-box` TPROXY (`SANDBOX_BYPASS_MARK = 0x10000000`), неисполняющая ELF-проверка совместимости архитектуры бинарников `nfqws`/`nfqws2` (`sandbox.uc`), усиленный `safe_apply`/`rollback` с проверкой целостности backup и атомарным lock (`recovery.uc`), строгая санитизация и отказоустойчивость JSON-хранилищ `settings.json`/`history.json`/`services.json`;
+  - вкладка **«ТСПУ и Транспорт»** в LuCI (`dpi_lab.js`) с адаптивной desktop/mobile разметкой, клиентской валидацией, polling/cancel/reload и секцией возможностей окружения;
+  - детерминированная сборка `.ipk` и `.apk` с поддержкой `SOURCE_DATE_EPOCH` в `build.sh`;
+  - добавлены тесты `tests/test_dpi_lab_foundation.sh`, `tests/test_dpi_lab_transport.sh`, `tests/test_dpi_lab_media_nodes.sh`, `tests/test_dpi_lab_audit_fixes.sh`, `tests/test_dpi_lab_chaos_fixes.sh`, `tests/test_dpi_lab_real_nfqueue.sh`, `tests/test_dpi_lab_tproxy_isolation.sh`, `tests/test_luci_dpi_lab.mjs` (проверены в OpenWrt 24.10.6/25.12.3 QEMU/chroot на `x86_64`, `aarch64`, `mipsel`; физические роутеры, ByeDPI, kernel OOM и живой `videoplayback` не тестировались — см. матрицу ограничений в отчёте релиза).
+
+### Исправлено
+
+- устранена гонка между cron-обновлением подписок и списков: публикация subnet-наборов теперь ожидает освобождения общего reload-lock и не оставляет устаревшие nft-наборы при параллельном обновлении;
+- исправлена APK-миграция с Trafira: перед установкой RouteX удаляется `luci-i18n-trafira-ru`, который через зависимость удерживал `luci-app-trafira` и `trafira` и вызывал отказ разрешения конфликтов; добавлен регрессионный тест для полного набора пакетов Trafira;
+- усилена безопасность и откат миграции **Forkop → RouteX** (`install.sh`, `config/forkop_migration.uc`):
+  - добавлена защита от повторной перезаписи `/etc/config/routex` при повторном `--migrate-forkop` на уже установленном RouteX (безопасный отказ с `exit 2` без потери пользовательских настроек);
+  - добавлен отдельный явный флаг `--force-migrate-forkop` с предупреждением и предварительным сохранением rollback-бэкапа;
+  - синхронизировано сохранение и восстановление rollback backup (`/etc/routex/forkop-migration-rollback`) между `install.sh --migrate-forkop` и `routex migrate_forkop rollback`;
+  - обеспечена обратная совместимость `routex migrate_forkop rollback` со старыми Forkop backup в `/etc/routex/forkop-rollback`;
+  - исправлена проверка целостности backup и возврат ненулевого exit code при отсутствии или повреждении rollback backup;
+  - добавлена поддержка пользовательского `TMPDIR` в `install.sh` (`${TMPDIR:-/tmp}/routex-install.XXXXXX`) с проверкой доступности и безопасной очисткой;
+  - добавлены регрессионные тесты `tests/test_forkop_p1_p2_p3.sh` (34 проверки) и подключены в CI.
 
 ---
 

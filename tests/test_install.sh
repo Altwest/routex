@@ -544,7 +544,22 @@ assert_eq "$rc" "0" "Happy-path apk update succeeds after SHA256 verification"
 assert_file_contains "$SB_EVENTS" "--allow-untrusted" "apk retries with --allow-untrusted only after SHA256 check"
 
 # ------------------------------------------------------------------------------
-# Test 12: Active lock PID blocks concurrent installer; stale lock PID is recovered
+# Test 12: APK Trafira migration removes the translation package before RouteX
+#          so its dependency cannot keep luci-app-trafira/trafira selected
+# ------------------------------------------------------------------------------
+setup_sandbox "t12_apk_trafira_i18n_conflict" "apk"
+printf 'P:routex\nV:3.2.6\n\nP:luci-app-routex\nV:3.2.6\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'P:luci-i18n-trafira-ru\nV:3.2.2\n\nP:luci-app-trafira\nV:3.2.2\n\nP:trafira\nV:3.2.2\n\n' >>"$SB_ROOT/lib/apk/db/installed"
+printf 'config main trafira_apk_i18n_conflict\n' >"$SB_ROOT/etc/config/trafira"
+rc=0
+MOCK_APK_TRACK_STATUS=1 MOCK_ROUTEX_STATUS=0 run_installer >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "APK Trafira migration succeeds when translation package is installed"
+assert_file_contains "$SB_EVENTS" "apk_del:luci-i18n-trafira-ru" "APK migration removes Trafira translation package first"
+assert_file_contains "$SB_EVENTS" "apk_del:luci-app-trafira" "APK migration removes Trafira LuCI package"
+assert_file_contains "$SB_EVENTS" "apk_del:trafira" "APK migration removes base Trafira package"
+
+# ------------------------------------------------------------------------------
+# Test 13: Active lock PID blocks concurrent installer; stale lock PID is recovered
 # ------------------------------------------------------------------------------
 setup_sandbox "t12_locks" "opkg"
 mkdir -p "$SB_ROOT/var/lock/routex-install.lock"

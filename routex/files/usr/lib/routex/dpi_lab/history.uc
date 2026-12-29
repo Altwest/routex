@@ -7,20 +7,33 @@ const MAX_HISTORY_ENTRIES = 200;
 
 function load_history() {
 	let data = common.read_json_file(common.HISTORY_FILE);
-	if (type(data) == "array")
-		return data;
-	return [];
+	if (type(data) != "array")
+		return [];
+	let out = [];
+	for (let item in data) {
+		if (type(item) == "object")
+			push(out, item);
+	}
+	return out;
 }
 
 function save_history(entries) {
 	common.ensure_lab_dirs();
-	let list = type(entries) == "array" ? entries : [];
+	let list = [];
+	if (type(entries) == "array") {
+		for (let item in entries) {
+			if (type(item) == "object")
+				push(list, item);
+		}
+	}
 	if (length(list) > MAX_HISTORY_ENTRIES)
 		list = slice(list, 0, MAX_HISTORY_ENTRIES);
 	return common.write_json_atomic(common.HISTORY_FILE, list);
 }
 
 function append_entry(entry) {
+	if (type(entry) != "object")
+		return { ok: false, error: "invalid_history_entry" };
 	let list = load_history();
 	let clean = common.scrub_object(entry);
 	if (!clean.id) {
@@ -33,7 +46,8 @@ function append_entry(entry) {
 			return { ok: true, deduplicated: true, id: clean.id };
 	}
 	unshift(list, clean);
-	save_history(list);
+	if (!save_history(list))
+		return { ok: false, error: "storage_write_failed", id: clean.id };
 	return { ok: true, id: clean.id };
 }
 

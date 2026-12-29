@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/diagnostics-export.schema.json",
+  "title": "DPI Lab Redacted Diagnostics Export Response",
+  "type": "object",
+  "required": ["schema_version", "success", "redacted", "kind", "exported_at", "data", "json_report", "text_report"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean", "const": true },
+    "redacted": { "type": "boolean", "const": true },
+    "kind": { "type": "string", "enum": ["all", "overview", "transport", "media_probe", "node_discovery"] },
+    "exported_at": { "type": "string", "minLength": 1 },
+    "data": { "type": ["object", "null"] },
+    "json_report": { "type": "string" },
+    "text_report": { "type": "string" }
+  },
+  "additionalProperties": false
+}

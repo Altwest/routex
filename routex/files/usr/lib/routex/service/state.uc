@@ -512,7 +512,7 @@ function sing_box_runtime_reload_needed(config_hash_before, config_hash_after, f
 	return arg_bool(force) || as_string(config_hash_before) != as_string(config_hash_after);
 }
 
-function reload_sing_box_runtime(previous_pid, config_hash_before, config_hash_after, force) {
+function reload_sing_box_runtime(previous_pid, config_hash_before, config_hash_after, force, allow_same_pid) {
 	if (!sing_box_runtime_reload_needed(config_hash_before, config_hash_after, force)) {
 		command_success_from_args([ "logger", "-t", "routex", "[info] sing-box reload skipped: configuration is unchanged" ]);
 		return;
@@ -526,7 +526,8 @@ function reload_sing_box_runtime(previous_pid, config_hash_before, config_hash_a
 	}
 
 	let timeout = getenv("ROUTEX_SING_BOX_RELOAD_PID_TIMEOUT") || "15";
-	if (previous_pid > 0 && !wait_sing_box_pid_replacement(previous_pid, timeout)) {
+	if (previous_pid > 0 && !wait_sing_box_pid_replacement(previous_pid, timeout) &&
+		!sing_box_reload_same_pid_allowed(allow_same_pid)) {
 		command_success_from_args([ "logger", "-t", "routex", "[fatal] sing-box reload did not replace the running process. Aborted." ]);
 		exit(1);
 	}
@@ -535,6 +536,14 @@ function reload_sing_box_runtime(previous_pid, config_hash_before, config_hash_a
 function sing_box_service_running() {
 	let pid = sing_box_service_pid_runtime();
 	return pid > 0 && pid_is_sing_box(pid);
+}
+
+function sing_box_reload_same_pid_allowed_value(allow_same_pid, service_running) {
+	return arg_bool(allow_same_pid) && arg_bool(service_running);
+}
+
+function sing_box_reload_same_pid_allowed(allow_same_pid) {
+	return sing_box_reload_same_pid_allowed_value(allow_same_pid, sing_box_service_running());
 }
 
 function sing_box_service_stable(min_age) {
@@ -1849,7 +1858,7 @@ else if (mode == "acquire-runtime-dir-lock-wait")
 else if (mode == "release-runtime-dir-lock")
 	release_runtime_dir_lock(ARGV[1]);
 else if (mode == "reload-sing-box-runtime")
-	reload_sing_box_runtime(ARGV[1], ARGV[2], ARGV[3], ARGV[4]);
+	reload_sing_box_runtime(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]);
 else if (mode == "hup-sing-box-runtime")
 	hup_sing_box_runtime();
 else if (mode == "clear-reload-state")
@@ -1894,6 +1903,8 @@ else if (mode == "process-age-seconds-fixture") {
 }
 else if (mode == "sing-box-pid-replaced-fixture")
 	exit(sing_box_pid_replaced(ARGV[1], ARGV[2], ARGV[3]) ? 0 : 1);
+else if (mode == "sing-box-reload-same-pid-allowed-fixture")
+	exit(sing_box_reload_same_pid_allowed_value(ARGV[1], ARGV[2]) ? 0 : 1);
 else if (mode == "sing-box-reload-previous-pid-fixture")
 	print(sing_box_reload_previous_pid(ARGV[1], ARGV[2], ARGV[3]), "\n");
 else if (mode == "sing-box-runtime-reload-needed-fixture")

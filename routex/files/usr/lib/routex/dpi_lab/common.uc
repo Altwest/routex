@@ -23,6 +23,7 @@ const SANDBOX_QUEUE_ZAPRET = 4900;
 const SANDBOX_QUEUE_ZAPRET2 = 4950;
 const SANDBOX_FWMARK_ZAPRET = "0x40000000";
 const SANDBOX_FWMARK_ZAPRET2 = "0x40000000";
+const SANDBOX_BYPASS_MARK = "0x10000000";
 
 function as_string(v) {
 	return v == null ? "" : "" + v;
@@ -287,7 +288,8 @@ function get_system_resources() {
 	let mem_total_kb = 0;
 	let mem_avail_kb = 0;
 
-	let load_raw = fs.readfile("/proc/loadavg");
+	let load_path = getenv("ROUTEX_DPI_LAB_PROC_LOADAVG") || "/proc/loadavg";
+	let load_raw = fs.readfile(load_path);
 	if (load_raw) {
 		let parts = split(trim_str(load_raw), /\s+/);
 		if (length(parts) >= 1)
@@ -390,6 +392,7 @@ return {
 	SANDBOX_QUEUE_ZAPRET2,
 	SANDBOX_FWMARK_ZAPRET,
 	SANDBOX_FWMARK_ZAPRET2,
+	SANDBOX_BYPASS_MARK,
 	as_string,
 	trim_str,
 	shell_quote,

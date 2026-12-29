@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/transport.schema.json",
+  "title": "DPI Lab Transport Diagnostic Result Payload",
+  "type": "object",
+  "required": ["schema_version", "type", "success", "domain", "class", "confidence", "recommendation", "evidence"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "type": { "type": "string", "const": "transport_result" },
+    "success": { "type": "boolean" },
+    "job_id": { "type": ["string", "null"] },
+    "domain": { "type": "string" },
+    "ip": { "type": ["string", "null"] },
+    "family": { "type": "string", "enum": ["ipv4", "ipv6"] },
+    "class": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["open", "sni", "freeze", "ipdrop", "tlsstall", "inconclusive"] }
+    },
+    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "recommendation": {
+      "type": "string",
+      "enum": ["none", "strategy", "change_node", "strategy_or_change_node", "tunnel", "retry_later"]
+    },
+    "baseline": { "type": ["object", "null"] },
+    "sni_probe": { "type": ["object", "null"] },
+    "volume_probe": { "type": ["object", "null"] },
+    "families": { "type": ["object", "null"] },
+    "evidence": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": true
+}

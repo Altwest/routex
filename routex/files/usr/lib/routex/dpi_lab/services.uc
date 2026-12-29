@@ -90,10 +90,69 @@ const DEFAULT_SERVICES = [
 	}
 ];
 
+function sanitize_services_list(services) {
+	if (type(services) != "array")
+		return [];
+	let cleaned = [];
+	let seen = {};
+	for (let svc in services) {
+		if (type(svc) != "object" || type(svc.id) != "string" || !common.valid_id(svc.id))
+			continue;
+		if (seen[svc.id])
+			continue;
+		let domains = [];
+		if (type(svc.domains) == "array") {
+			for (let d in svc.domains) {
+				if (type(d) != "string")
+					continue;
+				let ds = common.trim_str(d);
+				if (length(ds) > 0 && match(ds, /^[A-Za-z0-9._-]+$/))
+					push(domains, ds);
+			}
+		}
+		if (length(domains) == 0)
+			continue;
+		let p_url = type(svc.probe_url) == "string" ? common.trim_str(svc.probe_url) : ("https://" + domains[0] + "/");
+		if (!match(p_url, /^https?:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$/))
+			p_url = "https://" + domains[0] + "/";
+		let s_url = type(svc.speed_url) == "string" ? common.trim_str(svc.speed_url) : p_url;
+		if (!match(s_url, /^https?:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$/))
+			s_url = p_url;
+		let port = int(svc.port || 443);
+		if (port < 1 || port > 65535)
+			port = 443;
+		let exp = [];
+		if (type(svc.expected_codes) == "array") {
+			for (let c in svc.expected_codes) {
+				let ci = int(c);
+				if (ci >= 100 && ci <= 599)
+					push(exp, ci);
+			}
+		}
+		if (length(exp) == 0)
+			exp = [ 200, 204, 301, 302 ];
+		seen[svc.id] = true;
+		push(cleaned, {
+			id: svc.id,
+			name: type(svc.name) == "string" && length(common.trim_str(svc.name)) > 0 ? common.trim_str(svc.name) : svc.id,
+			group: type(svc.group) == "string" && length(common.trim_str(svc.group)) > 0 ? common.trim_str(svc.group) : "custom",
+			enabled: svc.enabled !== false,
+			builtin: svc.builtin === true,
+			domains,
+			probe_url: p_url,
+			speed_url: s_url,
+			port,
+			expected_codes: exp
+		});
+	}
+	return cleaned;
+}
+
 function load_services() {
 	let saved = common.read_json_file(common.SERVICES_FILE);
-	if (type(saved) == "array" && length(saved) > 0)
-		return saved;
+	let cleaned = sanitize_services_list(saved);
+	if (length(cleaned) > 0)
+		return cleaned;
 	common.ensure_lab_dirs();
 	common.write_json_atomic(common.SERVICES_FILE, DEFAULT_SERVICES);
 	return DEFAULT_SERVICES;
@@ -102,42 +161,12 @@ function load_services() {
 function save_services(services) {
 	if (type(services) != "array")
 		return { ok: false, error: "invalid_services_list" };
-	let cleaned = [];
-	for (let svc in services) {
-		if (type(svc) != "object" || !common.valid_id(svc.id))
-			continue;
-		let domains = [];
-		if (type(svc.domains) == "array") {
-			for (let d in svc.domains) {
-				let ds = common.trim_str(d);
-				if (length(ds) > 0 && match(ds, /^[A-Za-z0-9._-]+$/))
-					push(domains, ds);
-			}
-		}
-		if (length(domains) == 0)
-			continue;
-		let p_url = common.trim_str(svc.probe_url || ("https://" + domains[0] + "/"));
-		if (!match(p_url, /^https?:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$/))
-			p_url = "https://" + domains[0] + "/";
-		let s_url = common.trim_str(svc.speed_url || p_url);
-		if (!match(s_url, /^https?:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$/))
-			s_url = p_url;
-		push(cleaned, {
-			id: svc.id,
-			name: common.trim_str(svc.name || svc.id),
-			group: common.trim_str(svc.group || "custom"),
-			enabled: svc.enabled !== false,
-			builtin: svc.builtin === true,
-			domains,
-			probe_url: p_url,
-			speed_url: s_url,
-			port: int(svc.port || 443),
-			expected_codes: type(svc.expected_codes) == "array" ? svc.expected_codes : [ 200, 204, 301, 302 ]
-		});
-	}
+	let cleaned = sanitize_services_list(services);
 	if (length(cleaned) == 0)
 		return { ok: false, error: "empty_services_list" };
-	common.write_json_atomic(common.SERVICES_FILE, cleaned);
+	common.ensure_lab_dirs();
+	if (!common.write_json_atomic(common.SERVICES_FILE, cleaned))
+		return { ok: false, error: "storage_write_failed" };
 	return { ok: true, services: cleaned };
 }
 

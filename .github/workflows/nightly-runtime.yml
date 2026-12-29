@@ -1,0 +1,133 @@
+name: Nightly Multi-Arch Runtime
+
+on:
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'RouteX version to build and validate (x.y.z)'
+        required: false
+        default: '3.2.24'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ROUTEX_NIGHTLY_VERSION: ${{ inputs.version || '3.2.24' }}
+
+jobs:
+  build-packages:
+    name: Build reproducible IPK & APK packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl fakeroot file gawk git jq patch perl tar unzip util-linux xz-utils zstd
+
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/routex/openwrt-sdk
+          key: openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3
+          restore-keys: |
+            openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
+
+      - name: Build packages for nightly runtime validation
+        run: |
+          SOURCE_DATE_EPOCH=1798243200 bash build.sh "${ROUTEX_NIGHTLY_VERSION}" "$PWD/dist/nightly-release"
+          (cd "$PWD/dist/nightly-release" && sha256sum -c SHA256SUMS)
+          jq -e --arg v "${ROUTEX_NIGHTLY_VERSION}" '.version == $v and .tag == $v' "$PWD/dist/nightly-release/release.json" >/dev/null
+
+      - name: Upload temporary nightly package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: routex-nightly-packages-${{ env.ROUTEX_NIGHTLY_VERSION }}
+          path: dist/nightly-release/*
+          retention-days: 7
+          if-no-files-found: error
+
+  multiarch-runtime:
+    name: Runtime (${{ matrix.arch }} / OpenWrt ${{ matrix.openwrt }})
+    runs-on: ubuntu-24.04
+    needs: [build-packages]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64_generic
+            openwrt: "24.10.6"
+            pkg_mgr: opkg
+            runtime_mode: full-system-qemu
+            target: armsr/armv8
+          - arch: aarch64_generic
+            openwrt: "25.12.3"
+            pkg_mgr: apk
+            runtime_mode: full-system-qemu
+            target: armsr/armv8
+          - arch: mipsel_24kc
+            openwrt: "24.10.6"
+            pkg_mgr: opkg
+            runtime_mode: full-system-qemu
+            target: malta/le
+          - arch: mipsel_24kc
+            openwrt: "25.12.3"
+            pkg_mgr: apk
+            runtime_mode: full-system-qemu
+            target: malta/le
+          - arch: aarch64_cortex-a53
+            openwrt: "24.10.6"
+            pkg_mgr: opkg
+            runtime_mode: qemu-user-chroot
+            target: bcm27xx/bcm2710
+          - arch: aarch64_cortex-a53
+            openwrt: "25.12.3"
+            pkg_mgr: apk
+            runtime_mode: qemu-user-chroot
+            target: bcm27xx/bcm2710
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built nightly packages
+        uses: actions/download-artifact@v4
+        with:
+          name: routex-nightly-packages-${{ env.ROUTEX_NIGHTLY_VERSION }}
+          path: ${{ runner.temp }}/nightly-packages
+
+      - name: Install QEMU and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl e2fsprogs fdisk gzip qemu-system-arm qemu-system-mips qemu-user-static
+
+      - name: Run multi-architecture OpenWrt runtime validation
+        run: |
+          mkdir -p "$RUNNER_TEMP/nightly-logs" "$RUNNER_TEMP/nightly-work"
+          bash scripts/nightly-multiarch-smoke.sh \
+            --arch "${{ matrix.arch }}" \
+            --openwrt "${{ matrix.openwrt }}" \
+            --pkg-mgr "${{ matrix.pkg_mgr }}" \
+            --runtime-mode "${{ matrix.runtime_mode }}" \
+            --target "${{ matrix.target }}" \
+            --release-dir "$RUNNER_TEMP/nightly-packages" \
+            --version "${ROUTEX_NIGHTLY_VERSION}" \
+            --log-dir "$RUNNER_TEMP/nightly-logs" \
+            --work-dir "$RUNNER_TEMP/nightly-work" \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload nightly runtime logs and summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-runtime-logs-${{ matrix.arch }}-openwrt-${{ matrix.openwrt }}
+          path: ${{ runner.temp }}/nightly-logs/
+          retention-days: 14
+          if-no-files-found: ignore

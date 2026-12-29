@@ -5,6 +5,7 @@
 
 let fs = require("fs");
 let common = require("dpi_lab.common");
+let ipv6 = require("dpi_lab.ipv6");
 let zapret_common = require("providers.zapret.common");
 let zapret2_common = require("providers.zapret2.common");
 
@@ -26,17 +27,74 @@ const TRANSITIONS = {
 	archived: []
 };
 
+let _host_arch_cache = null;
+
+function get_host_arch() {
+	if (_host_arch_cache != null)
+		return _host_arch_cache;
+	let r = common.capture_cmd("uname -m");
+	_host_arch_cache = common.trim_str(r.out || "");
+	return _host_arch_cache;
+}
+
+function expected_elf_machine(arch) {
+	if (arch == "x86_64" || arch == "amd64") return 62;       // EM_X86_64
+	if (arch == "aarch64" || arch == "arm64") return 183;     // EM_AARCH64
+	if (match(arch, /^arm/)) return 40;                       // EM_ARM
+	if (match(arch, /^mips/)) return 8;                       // EM_MIPS
+	if (arch == "riscv64" || arch == "riscv32") return 243;   // EM_RISCV
+	if (arch == "i386" || arch == "i686") return 3;           // EM_386
+	return null;
+}
+
+function check_binary_runnable(bin) {
+	if (!bin || fs.stat(bin) == null)
+		return { ok: false, incompatible: false, reason: "Binary not installed" };
+	let st = fs.stat(bin);
+	if (!st || st.type != "file")
+		return { ok: false, incompatible: true, reason: "Binary path is not a regular file" };
+	if ((st.perm && (st.perm.user_exec || st.perm.group_exec || st.perm.other_exec)) == false)
+		return { ok: false, incompatible: true, reason: "Binary is not executable" };
+
+	// Inspect ELF header without executing the binary (zero fork overhead, prevents running wrong-arch ELF)
+	let f = fs.open(bin, "r");
+	if (f) {
+		let hdr = f.read(20);
+		f.close();
+		if (hdr && length(hdr) >= 20 &&
+		    ord(hdr, 0) == 0x7f && ord(hdr, 1) == 0x45 && ord(hdr, 2) == 0x4c && ord(hdr, 3) == 0x46) {
+			let ei_data = ord(hdr, 5); // 1 = little-endian, 2 = big-endian
+			let e_machine = ei_data == 2
+				? ((ord(hdr, 18) << 8) | ord(hdr, 19))
+				: (ord(hdr, 18) | (ord(hdr, 19) << 8));
+			let host_arch = get_host_arch();
+			let exp = expected_elf_machine(host_arch);
+			if (exp != null && e_machine != exp) {
+				return {
+					ok: false,
+					incompatible: true,
+					reason: sprintf("Incompatible ELF architecture (e_machine=%d, expected %d for %s)", e_machine, exp, host_arch)
+				};
+			}
+		}
+	}
+	return { ok: true, incompatible: false, reason: null };
+}
+
 function get_component_info(component) {
 	if (component == "zapret") {
 		let cfg = zapret_common.config();
-		let installed = fs.stat(cfg.binary) != null || fs.stat(cfg.provider_bin) != null;
-		let bin = fs.stat(cfg.binary) != null ? cfg.binary : cfg.provider_bin;
+		let bin = fs.stat(cfg.binary) != null ? cfg.binary : (fs.stat(cfg.provider_bin) != null ? cfg.provider_bin : null);
+		let chk = check_binary_runnable(bin);
 		return {
 			component: "zapret",
 			binary_name: "nfqws",
 			validator_kind: "nfqws",
-			binary: bin,
-			installed,
+			binary: bin || cfg.binary,
+			installed: chk.ok,
+			runnable: chk.ok,
+			arch_incompatible: chk.incompatible,
+			reason: chk.reason,
 			queue_num: common.SANDBOX_QUEUE_ZAPRET,
 			fwmark: common.SANDBOX_FWMARK_ZAPRET,
 			base_args: cfg.base_args || [ "--dpi-desync-fwmark=" + common.SANDBOX_FWMARK_ZAPRET ],
@@ -45,14 +103,17 @@ function get_component_info(component) {
 	}
 	if (component == "zapret2") {
 		let cfg = zapret2_common.config();
-		let installed = fs.stat(cfg.binary) != null || fs.stat(cfg.provider_bin) != null;
-		let bin = fs.stat(cfg.binary) != null ? cfg.binary : cfg.provider_bin;
+		let bin = fs.stat(cfg.binary) != null ? cfg.binary : (fs.stat(cfg.provider_bin) != null ? cfg.provider_bin : null);
+		let chk = check_binary_runnable(bin);
 		return {
 			component: "zapret2",
 			binary_name: "nfqws2",
 			validator_kind: "nfqws2",
-			binary: bin,
-			installed,
+			binary: bin || cfg.binary,
+			installed: chk.ok,
+			runnable: chk.ok,
+			arch_incompatible: chk.incompatible,
+			reason: chk.reason,
 			queue_num: common.SANDBOX_QUEUE_ZAPRET2,
 			fwmark: common.SANDBOX_FWMARK_ZAPRET2,
 			base_args: cfg.base_args || [ "--fwmark=" + common.SANDBOX_FWMARK_ZAPRET2 ],
@@ -70,7 +131,13 @@ function session_state_path(session_id) {
 	return session_dir(session_id) + "/state.json";
 }
 
+function is_valid_session(session) {
+	return type(session) == "object" && common.valid_id(session.id) && type(session.state) == "string";
+}
+
 function transition(session, next_state, reason) {
+	if (!is_valid_session(session))
+		return false;
 	let allowed = TRANSITIONS[session.state] || [];
 	if (index(allowed, next_state) < 0 && next_state != "cleaning") {
 		common.append_lab_log(session.id, sprintf("Invalid state transition %s -> %s", session.state, next_state));
@@ -127,37 +194,55 @@ function teardown_nft_sandbox() {
 	return { ok: del.code == 0, error: del.code == 0 ? null : common.trim_str(del.out) };
 }
 
-// Install isolated nftables table targeting ONLY specific test IPs
-function setup_nft_sandbox(target_ips, queue_num, fwmark) {
+// Install isolated nftables table targeting ONLY specific test IPs (separate IPv4 and IPv6 sets)
+function setup_nft_sandbox(target_ips, queue_num, fwmark, opts) {
 	if (!common.cmd_exists("nft"))
 		return { ok: false, error: "nftables (nft) is not available" };
 
 	teardown_nft_sandbox();
 
-	let valid_ips = [];
-	for (let ip in (target_ips || [])) {
-		let s = common.trim_str(ip);
-		if (match(s, /^(\d{1,3}\.){3}\d{1,3}$/))
-			push(valid_ips, s);
-	}
-	if (length(valid_ips) == 0)
-		return { ok: false, error: "No valid IPv4 target addresses for isolated sandbox" };
+	let o = type(opts) == "object" ? opts : {};
+	let all_input = [];
+	for (let ip in (target_ips || []))
+		push(all_input, ip);
+	for (let ip in (o.target_ipv6_ips || []))
+		push(all_input, ip);
 
-	let ip_list = join(", ", valid_ips);
-	let rules = [
-		"table inet " + common.NFT_SANDBOX_TABLE + " {",
-		"\tset lab_targets {",
-		"\t\ttype ipv4_addr",
-		"\t\telements = { " + ip_list + " }",
-		"\t}",
-		"\tchain output {",
-		"\t\ttype filter hook output priority mangle - 5; policy accept;",
-		"\t\tmark and " + fwmark + " == " + fwmark + " return",
-		"\t\tip daddr @lab_targets tcp dport { 80, 443, 2053, 2083, 2087, 2096, 8443 } queue num " + queue_num + " bypass",
-		"\t\tip daddr @lab_targets udp dport 443 queue num " + queue_num + " bypass",
-		"\t}",
-		"}"
-	];
+	let split_res = ipv6.split_ips_by_family(all_input);
+	let valid_v4 = split_res.ipv4;
+	let ipv6_cap = o.ipv6_capability || ipv6.detect_capability();
+	let valid_v6 = (ipv6_cap && ipv6_cap.supported === true) ? split_res.ipv6 : [];
+
+	if (length(valid_v4) == 0 && length(valid_v6) == 0)
+		return { ok: false, error: "No valid target addresses for isolated sandbox" };
+
+	let rules = [ "table inet " + common.NFT_SANDBOX_TABLE + " {" ];
+	if (length(valid_v4) > 0) {
+		push(rules, "\tset lab_targets_v4 {");
+		push(rules, "\t\ttype ipv4_addr");
+		push(rules, "\t\telements = { " + join(", ", valid_v4) + " }");
+		push(rules, "\t}");
+	}
+	if (length(valid_v6) > 0) {
+		push(rules, "\tset lab_targets_v6 {");
+		push(rules, "\t\ttype ipv6_addr");
+		push(rules, "\t\telements = { " + join(", ", valid_v6) + " }");
+		push(rules, "\t}");
+	}
+	push(rules, "\tchain output {");
+	push(rules, "\t\ttype filter hook output priority mangle - 5; policy accept;");
+	push(rules, "\t\tmark and " + fwmark + " == " + fwmark + " return");
+	if (length(valid_v4) > 0) {
+		push(rules, "\t\tip daddr @lab_targets_v4 tcp dport { 80, 443, 2053, 2083, 2087, 2096, 8443 } meta mark set mark or " + common.SANDBOX_BYPASS_MARK + " queue num " + queue_num + " bypass");
+		push(rules, "\t\tip daddr @lab_targets_v4 udp dport 443 meta mark set mark or " + common.SANDBOX_BYPASS_MARK + " queue num " + queue_num + " bypass");
+	}
+	if (length(valid_v6) > 0) {
+		push(rules, "\t\tip6 daddr @lab_targets_v6 tcp dport { 80, 443, 2053, 2083, 2087, 2096, 8443 } meta mark set mark or " + common.SANDBOX_BYPASS_MARK + " queue num " + queue_num + " bypass");
+		push(rules, "\t\tip6 daddr @lab_targets_v6 udp dport 443 meta mark set mark or " + common.SANDBOX_BYPASS_MARK + " queue num " + queue_num + " bypass");
+	}
+	push(rules, "\t}");
+	push(rules, "}");
+
 	let script_path = common.SANDBOX_ROOT + "/nft_sandbox." + common.current_pid() + ".nft";
 	fs.writefile(script_path, join("\n", rules) + "\n");
 	let res = common.capture_cmd("nft -f " + common.shell_quote(script_path));
@@ -166,7 +251,16 @@ function setup_nft_sandbox(target_ips, queue_num, fwmark) {
 		teardown_nft_sandbox();
 		return { ok: false, error: "Failed to apply isolated nftables sandbox: " + common.trim_str(res.out) };
 	}
-	return { ok: true, table: common.NFT_SANDBOX_TABLE, queue_num, targets: valid_ips };
+	return {
+		ok: true,
+		table: common.NFT_SANDBOX_TABLE,
+		queue_num,
+		targets: valid_v4,
+		targets_v4: valid_v4,
+		targets_v6: valid_v6,
+		ipv4_active: length(valid_v4) > 0,
+		ipv6_active: length(valid_v6) > 0
+	};
 }
 
 function kill_process_safe(pid, expected) {
@@ -230,13 +324,22 @@ function create_session(opts) {
 	let owner_pid = common.current_pid();
 	let owner_starttime = common.get_pid_starttime(owner_pid);
 
+	let all_targets = [];
+	for (let ip in (opts.target_ips || []))
+		push(all_targets, ip);
+	for (let ip in (opts.target_ipv6_ips || []))
+		push(all_targets, ip);
+	let split_targets = ipv6.split_ips_by_family(all_targets);
+
 	let session = {
 		id: sid,
 		component: common.as_string(opts.component),
 		service: common.as_string(opts.service),
 		strategy_id: common.as_string(opts.strategy_id),
 		strategy_opt: common.as_string(opts.strategy_opt),
-		target_ips: opts.target_ips || [],
+		target_ips: split_targets.ipv4,
+		target_ipv4_ips: split_targets.ipv4,
+		target_ipv6_ips: split_targets.ipv6,
 		timeout_sec: int(opts.timeout_sec || DEFAULT_TIMEOUT_SEC),
 		state: "created",
 		owner_pid,
@@ -245,20 +348,28 @@ function create_session(opts) {
 		child_starttime: null,
 		queue_num: 0,
 		nft_active: false,
+		ipv4_active: false,
+		ipv6_active: false,
 		created_at: time(),
 		updated_at: time(),
 		reason: "",
 		history: [ { state: "created", ts: time(), reason: "" } ]
 	};
 
-	common.write_json_atomic(session_state_path(sid), session);
-	common.write_json_atomic(ACTIVE_LOCK_FILE, {
-		id: sid,
-		owner_pid,
-		owner_starttime,
-		component: session.component,
-		started_at: time()
-	});
+	if (!common.write_json_atomic(session_state_path(sid), session) ||
+		!common.write_json_atomic(ACTIVE_LOCK_FILE, {
+			id: sid,
+			owner_pid,
+			owner_starttime,
+			component: session.component,
+			started_at: time()
+		})) {
+		return {
+			ok: false,
+			error: "storage_write_failed",
+			message: "Failed to persist sandbox state (filesystem full or read-only)."
+		};
+	}
 	common.append_lab_log(sid, sprintf("Session created: component=%s service=%s strategy=%s", session.component, session.service, session.strategy_id));
 	return { ok: true, session };
 }
@@ -271,8 +382,21 @@ function strategy_words(value) {
 	return value == "" ? [] : split(value, " ");
 }
 
+function validate_strategy_opt_input(opt) {
+	let s = common.trim_str(opt);
+	if (s == "")
+		return { ok: true, value: "" };
+	if (length(s) > 512)
+		return { ok: false, error: "invalid_strategy", message: "Strategy options exceed maximum length (512)" };
+	if (match(s, /[;&|`$<>()#"'\\\n\r]/))
+		return { ok: false, error: "invalid_strategy", message: "Strategy options contain disallowed shell characters" };
+	return { ok: true, value: s };
+}
+
 // Validate component availability and strategy syntax
 function validate_session(session) {
+	if (!is_valid_session(session))
+		return { ok: false, error: "invalid_session", message: "Invalid or missing sandbox session" };
 	transition(session, "validating");
 
 	let comp = get_component_info(session.component);
@@ -286,10 +410,11 @@ function validate_session(session) {
 		return { ok: false, error: "component_not_installed", message: session.reason };
 	}
 
-	// Defense-in-depth: reject shell metacharacters before passing to command line
-	if (match(session.strategy_opt, /[;&|`$<>()#"'\\\n\r]/)) {
-		transition(session, "rejected", "Strategy options contain disallowed shell characters");
-		return { ok: false, error: "invalid_strategy", message: session.reason };
+	// Defense-in-depth: reject oversized strategy options and shell metacharacters before command line
+	let sopt_chk = validate_strategy_opt_input(session.strategy_opt);
+	if (!sopt_chk.ok) {
+		transition(session, "rejected", sopt_chk.message);
+		return { ok: false, error: sopt_chk.error, message: sopt_chk.message };
 	}
 
 	// Validate strategy using existing RouteX validator (no duplication!)
@@ -308,15 +433,21 @@ function validate_session(session) {
 
 // Start isolated nfqws / nfqws2 instance + isolated nftables rules
 function start_session(session, comp) {
+	if (!is_valid_session(session))
+		return { ok: false, error: "invalid_session", message: "Invalid or missing sandbox session" };
 	if (session.state != "prepared")
 		return { ok: false, error: "invalid_state", message: "Session must be prepared before starting" };
 
-	let nft_res = setup_nft_sandbox(session.target_ips, comp.queue_num, comp.fwmark);
+	let nft_res = setup_nft_sandbox(session.target_ips, comp.queue_num, comp.fwmark, {
+		target_ipv6_ips: session.target_ipv6_ips
+	});
 	if (!nft_res.ok) {
 		transition(session, "failed", nft_res.error);
 		return { ok: false, error: "nft_setup_failed", message: nft_res.error };
 	}
 	session.nft_active = true;
+	session.ipv4_active = nft_res.ipv4_active === true;
+	session.ipv6_active = nft_res.ipv6_active === true;
 
 	let sdir = session_dir(session.id);
 	let pid_file = sdir + "/child.pid";
@@ -377,6 +508,8 @@ function mark_cancelled(session, reason) {
 
 // Guaranteed cleanup of a single sandbox session
 function cleanup_session(session) {
+	if (!is_valid_session(session))
+		return { ok: false, error: "invalid_session", message: "Invalid or missing sandbox session" };
 	transition(session, "cleaning");
 	let clean_ok = true;
 
@@ -422,17 +555,56 @@ function cleanup_session(session) {
 	transition(session, "archived");
 	common.append_lab_log(session.id, "Sandbox session cleaned and archived");
 
-	// Prune archived sandbox dirs older than 1 hour to keep /var/run tmpfs lean
+	// Prune archived sandbox dirs (keep last 10 and remove older than 1 hour) to keep /var/run tmpfs O(1)
 	let old_cutoff = time() - 3600;
+	let archived_dirs = [];
 	for (let name in (fs.lsdir(common.SANDBOX_ROOT) || [])) {
 		if (!match(name, /^sbx_/) || name == session.id) continue;
 		let dpath = common.SANDBOX_ROOT + "/" + name;
 		let dst = fs.stat(dpath);
-		if (dst && dst.mtime && dst.mtime < old_cutoff)
-			common.capture_cmd("rm -rf " + common.shell_quote(dpath));
+		push(archived_dirs, { path: dpath, mtime: dst && dst.mtime ? int(dst.mtime) : 0 });
+	}
+	sort(archived_dirs, function(a, b) { return b.mtime - a.mtime; });
+	for (let i = 0; i < length(archived_dirs); i++) {
+		if (i >= 9 || (archived_dirs[i].mtime > 0 && archived_dirs[i].mtime < old_cutoff))
+			common.capture_cmd("rm -rf " + common.shell_quote(archived_dirs[i].path));
 	}
 
+	// Prune archived sandbox logs (keep last 20) to prevent unbounded /var/run/routex/dpi-lab/logs growth
+	let log_files = [];
+	for (let name in (fs.lsdir(common.LOG_DIR) || [])) {
+		if (!match(name, /^sbx_.*\.log$/)) continue;
+		let lpath = common.LOG_DIR + "/" + name;
+		let lst = fs.stat(lpath);
+		push(log_files, { path: lpath, mtime: lst && lst.mtime ? int(lst.mtime) : 0 });
+	}
+	sort(log_files, function(a, b) { return b.mtime - a.mtime; });
+	for (let i = 20; i < length(log_files); i++)
+		fs.unlink(log_files[i].path);
+
 	return { ok: true };
+}
+
+// Safe cleanup of DPI Lab diagnostic temp files (tr_err_*.tmp, mp_hdr_*.tmp, mp_err_*.tmp)
+// Strictly limited to regular files inside common.RUN_DIR matching exact DPI Lab naming pattern.
+function cleanup_diagnostic_temp_files() {
+	let removed = 0;
+	if (fs.stat(common.RUN_DIR) == null)
+		return removed;
+	let entries = fs.lsdir(common.RUN_DIR);
+	if (!entries)
+		return removed;
+	for (let name in entries) {
+		if (!match(name, /^(tr_err|mp_hdr|mp_err)_[0-9]+_[0-9]+\.tmp$/))
+			continue;
+		let full = common.RUN_DIR + "/" + name;
+		let st = fs.lstat(full);
+		if (st && st.type == "file") {
+			if (fs.unlink(full))
+				removed++;
+		}
+	}
+	return removed;
 }
 
 // Emergency stop & stale resource cleanup (also called on router boot and RouteX stop)
@@ -440,6 +612,7 @@ function cleanup_all_stale() {
 	let cleaned_pids = 0;
 	let skipped_reused_pids = 0;
 	let cleaned_dirs = 0;
+	let cleaned_tmp_files = cleanup_diagnostic_temp_files();
 	let all_killed = true;
 
 	let entries = fs.stat(common.SANDBOX_ROOT) != null ? fs.lsdir(common.SANDBOX_ROOT) : null;
@@ -506,6 +679,7 @@ function cleanup_all_stale() {
 		cleaned_pids,
 		skipped_reused_pids,
 		cleaned_dirs,
+		cleaned_tmp_files,
 		nft_cleaned: nft_res.ok
 	};
 }
@@ -520,13 +694,15 @@ function get_sandbox_status() {
 		cleanup_dirty: is_cleanup_dirty(),
 		resources: common.get_system_resources(),
 		components: {
-			zapret: { installed: zapret.installed, binary: zapret.binary },
-			zapret2: { installed: zapret2.installed, binary: zapret2.binary }
+			zapret: { installed: zapret.installed, binary: zapret.binary, arch_incompatible: zapret.arch_incompatible, reason: zapret.reason },
+			zapret2: { installed: zapret2.installed, binary: zapret2.binary, arch_incompatible: zapret2.arch_incompatible, reason: zapret2.reason }
 		}
 	};
 }
 
 return {
+	check_binary_runnable,
+	validate_strategy_opt_input,
 	get_component_info,
 	get_active_session,
 	is_cleanup_dirty,
@@ -538,6 +714,7 @@ return {
 	mark_failed,
 	mark_cancelled,
 	cleanup_session,
+	cleanup_diagnostic_temp_files,
 	cleanup_all_stale,
 	get_sandbox_status
 };

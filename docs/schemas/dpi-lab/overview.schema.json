@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/overview.schema.json",
+  "title": "DPI Lab Overview Response",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "success",
+    "status",
+    "active_job",
+    "last_job",
+    "sandbox",
+    "ipv6",
+    "utls",
+    "capabilities",
+    "capabilities_cached",
+    "settings",
+    "scheduler_state",
+    "counts",
+    "top_strategy",
+    "overall_score",
+    "services_count",
+    "comparison",
+    "restore_points"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean", "const": true },
+    "status": { "type": "string", "enum": ["idle", "running", "cleanup_required"] },
+    "active_job": { "type": ["object", "null"] },
+    "last_job": { "type": ["object", "null"] },
+    "sandbox": { "type": "object" },
+    "ipv6": {
+      "type": "object",
+      "required": ["supported", "status"],
+      "properties": {
+        "supported": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["supported", "not_configured", "unsupported", "error"] }
+      }
+    },
+    "utls": {
+      "type": "object",
+      "required": ["available", "status", "profiles", "fallback"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["supported", "unsupported"] },
+        "profiles": { "type": "array", "items": { "type": "string" } },
+        "fallback": { "type": "string" }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "required": ["nft", "nf_conntrack"],
+      "properties": {
+        "nft": { "type": "boolean" },
+        "nf_conntrack": { "type": "boolean" }
+      }
+    },
+    "capabilities_cached": { "type": "boolean" },
+    "settings": { "type": "object" },
+    "scheduler_state": { "type": "object" },
+    "counts": {
+      "type": "object",
+      "required": ["total", "successful"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "successful": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "top_strategy": { "type": ["object", "null"] },
+    "overall_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "services_count": { "type": "integer", "minimum": 0 },
+    "comparison": { "type": "array", "items": { "type": "object" } },
+    "restore_points": { "type": "array", "items": { "type": "object" } }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://routex.local/schemas/dpi-lab/management.schema.json",
+  "title": "DPI Lab Services, Catalog, Settings, History & Restore Points Responses",
+  "type": "object",
+  "required": ["schema_version", "success"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "success": { "type": "boolean" },
+    "error": { "type": ["string", "null"] },
+    "services": { "type": "array", "items": { "type": "object" } },
+    "catalog": {
+      "type": "object",
+      "required": ["zapret", "zapret2"],
+      "properties": {
+        "zapret": { "type": "array", "items": { "type": "object" } },
+        "zapret2": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "comparison": { "type": "array", "items": { "type": "object" } },
+    "history": { "type": "array", "items": { "type": "object" } },
+    "entry": { "type": ["object", "null"] },
+    "settings": { "type": "object" },
+    "scheduler_state": { "type": "object" },
+    "restore_points": { "type": "array", "items": { "type": "object" } },
+    "removed_data_tmp": { "type": "integer", "minimum": 0 },
+    "cleanup": { "type": "object" },
+    "stopped_jobs": { "type": "array", "items": { "type": "string" } },
+    "skipped_reused_pids": { "type": "integer", "minimum": 0 },
+    "result": { "type": ["object", "null"] },
+    "ran": { "type": "boolean" },
+    "reason": { "type": ["string", "null"] }
+  },
+  "additionalProperties": true
+}

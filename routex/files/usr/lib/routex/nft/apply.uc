@@ -980,7 +980,10 @@ function nft_create_runtime_base(table, localv4_set, common_set, port_set, ip_po
 		!nft_add_rule(table, "mangle_output", [ "ip", "daddr", "@" + as_string(localv4_set), "return" ]) ||
 		!nft_add_rule(table, "mangle_output", [ "ip6", "daddr", "@" + as_string(localv6_set), "ip6", "daddr", "!=", fakeip6_range, "return" ]) ||
 		!nft_add_byedpi_runtime_owner_rule(table, outbound_mark) ||
-		!nft_add_rule(table, "mangle_output", [ "meta", "mark", outbound_mark, "counter", "return" ]))
+		!nft_add_rule(table, "mangle_output", [ "meta", "mark", outbound_mark, "counter", "return" ]) ||
+		!nft_add_rule(table, "mangle_output", [ "meta", "mark", "&", "0x40000000", "==", "0x40000000", "return" ]) ||
+		!nft_add_rule(table, "mangle_output", [ "meta", "mark", "&", "0x20000000", "==", "0x20000000", "return" ]) ||
+		!nft_add_rule(table, "mangle_output", [ "meta", "mark", "&", "0x10000000", "==", "0x10000000", "return" ]))
 		return false;
 
 	if (arg_bool(exclude_ntp) && !nft_insert_rule(table, "mangle", [ "udp", "dport", "123", "return" ]))
