@@ -26,12 +26,14 @@ const TARGET_APPLIED_MIGRATIONS = [
 	"catalog_subscriptions_and_tunnels"
 ];
 
-const DEFAULT_FORKOP_CONFIG = "/etc/config/forkop";
-const DEFAULT_ROUTEX_CONFIG = "/etc/config/routex";
-const DEFAULT_ROUTEX_CERTS_DIR = "/etc/routex/server-certs";
-const DEFAULT_FORKOP_TAILSCALE_DIR = "/etc/forkop/tailscale";
-const DEFAULT_ROUTEX_TAILSCALE_DIR = "/etc/routex/tailscale";
-const DEFAULT_CONFIG_ROLLBACK_DIR = "/etc/routex/forkop-migration-rollback";
+const ROUTEX_ROOT_PREFIX = getenv("ROUTEX_ROOT") || "";
+const DEFAULT_FORKOP_CONFIG = ROUTEX_ROOT_PREFIX + "/etc/config/forkop";
+const DEFAULT_ROUTEX_CONFIG = ROUTEX_ROOT_PREFIX + "/etc/config/routex";
+const DEFAULT_ROUTEX_CERTS_DIR = ROUTEX_ROOT_PREFIX + "/etc/routex/server-certs";
+const DEFAULT_FORKOP_TAILSCALE_DIR = ROUTEX_ROOT_PREFIX + "/etc/forkop/tailscale";
+const DEFAULT_ROUTEX_TAILSCALE_DIR = ROUTEX_ROOT_PREFIX + "/etc/routex/tailscale";
+const DEFAULT_CONFIG_ROLLBACK_DIR = ROUTEX_ROOT_PREFIX + "/etc/routex/forkop-migration-rollback";
+const LEGACY_CONFIG_ROLLBACK_DIR = ROUTEX_ROOT_PREFIX + "/etc/routex/forkop-rollback";
 const FORKOP_LISTS_BASE_URL = "https://github.com/ushan0v/forkop-lists/releases/latest/download";
 
 // Forkop 2.0.0 community_lists -> RouteX native community_lists (17 direct equivalents)
@@ -2782,39 +2784,145 @@ function apply_config_file(source_path, target_path, rollback_dir, lang) {
 	return { ...converted, applied: true, rollback_dir };
 }
 
+function atomic_write_config(path, content) {
+	let dir_idx = rindex(path, "/");
+	if (dir_idx > 0)
+		ensure_dir(substr(path, 0, dir_idx));
+	let tmp_path = path + ".forkop-rb.tmp";
+	if (!fs.writefile(tmp_path, content)) {
+		fs.unlink(tmp_path);
+		return false;
+	}
+	if (!fs.rename(tmp_path, path)) {
+		fs.unlink(tmp_path);
+		return false;
+	}
+	system("chmod 0600 " + shell_quote(path) + " >/dev/null 2>&1");
+	return true;
+}
+
 function rollback_config_file(rollback_dir, lang) {
-	let meta = common.read_json_file(rollback_dir + "/meta.json");
+	let active_dir = rollback_dir;
+	let meta = common.read_json_file(active_dir + "/meta.json");
+	let legacy_mode = false;
+
+	if (type(meta) != "object" && active_dir == DEFAULT_CONFIG_ROLLBACK_DIR) {
+		let leg_meta = common.read_json_file(LEGACY_CONFIG_ROLLBACK_DIR + "/meta.json");
+		if (type(leg_meta) == "object") {
+			active_dir = LEGACY_CONFIG_ROLLBACK_DIR;
+			meta = leg_meta;
+		}
+		else if (fs.stat(LEGACY_CONFIG_ROLLBACK_DIR + "/forkop.config.bak") != null) {
+			active_dir = LEGACY_CONFIG_ROLLBACK_DIR;
+			legacy_mode = true;
+			meta = {
+				had_target: fs.stat(LEGACY_CONFIG_ROLLBACK_DIR + "/routex.preexisting.config") != null,
+				target_path: "/etc/config/routex",
+				had_forkop: true,
+				forkop_path: "/etc/config/forkop",
+				written_files: []
+			};
+		}
+	}
+
 	if (type(meta) != "object") {
+		let has_file = fs.stat(active_dir + "/meta.json") != null;
 		return {
 			ok: false,
-			message: tr(lang,
-				"No Forkop config migration backup found in " + rollback_dir,
-				"Резервная копия миграции Forkop не найдена в " + rollback_dir)
+			code: has_file ? "corrupted_backup" : "backup_not_found",
+			message: has_file
+				? tr(lang,
+					"Forkop migration rollback metadata is corrupted in " + active_dir,
+					"Метаданные резервной копии миграции Forkop повреждены в " + active_dir)
+				: tr(lang,
+					"No Forkop config migration backup found in " + active_dir,
+					"Резервная копия миграции Forkop не найдена в " + active_dir)
 		};
 	}
 
-	let target_path = as_string(meta.target_path || DEFAULT_ROUTEX_CONFIG);
+	let raw_target = as_string(meta.target_path || "/etc/config/routex");
+	let target_path = (ROUTEX_ROOT_PREFIX != "" && substr(raw_target, 0, length(ROUTEX_ROOT_PREFIX)) != ROUTEX_ROOT_PREFIX)
+		? (ROUTEX_ROOT_PREFIX + raw_target)
+		: raw_target;
+	let raw_forkop = as_string(meta.forkop_path || meta.source_path || "/etc/config/forkop");
+	let forkop_path = (ROUTEX_ROOT_PREFIX != "" && substr(raw_forkop, 0, length(ROUTEX_ROOT_PREFIX)) != ROUTEX_ROOT_PREFIX)
+		? (ROUTEX_ROOT_PREFIX + raw_forkop)
+		: raw_forkop;
+
+	let prev_routex_file = legacy_mode ? (active_dir + "/routex.preexisting.config") : (active_dir + "/routex.prev");
+	let prev_forkop_file = legacy_mode ? (active_dir + "/forkop.config.bak") : (active_dir + "/forkop.orig");
+
+	let prev_routex_data = null;
 	if (meta.had_target) {
-		let prev = fs.readfile(rollback_dir + "/routex.prev");
-		if (prev == null || !fs.writefile(target_path, prev)) {
-			return { ok: false, message: "Failed to restore previous " + target_path };
+		prev_routex_data = fs.readfile(prev_routex_file);
+		if (prev_routex_data == null) {
+			return {
+				ok: false,
+				code: "corrupted_backup",
+				message: tr(lang,
+					"Rollback backup is incomplete or corrupted: missing " + prev_routex_file,
+					"Резервная копия отката неполна или повреждена: отсутствует " + prev_routex_file)
+			};
 		}
-		system("chmod 0600 " + shell_quote(target_path) + " >/dev/null 2>&1");
 	}
-	else {
+
+	let prev_forkop_data = null;
+	if (meta.had_forkop) {
+		prev_forkop_data = fs.readfile(prev_forkop_file);
+		if (prev_forkop_data == null) {
+			return {
+				ok: false,
+				code: "corrupted_backup",
+				message: tr(lang,
+					"Rollback backup is incomplete or corrupted: missing " + prev_forkop_file,
+					"Резервная копия отката неполна или повреждена: отсутствует " + prev_forkop_file)
+			};
+		}
+	}
+
+	// Stop RouteX service cleanly before restoring configs on live system
+	let routex_init = ROUTEX_ROOT_PREFIX + "/etc/init.d/routex";
+	if (ROUTEX_ROOT_PREFIX == "" && fs.stat(routex_init) != null) {
+		system(shell_quote(routex_init) + " stop >/dev/null 2>&1 || true");
+	}
+
+	if (meta.had_target) {
+		if (!atomic_write_config(target_path, prev_routex_data)) {
+			return { ok: false, code: "restore_failed", message: "Failed to restore previous " + target_path };
+		}
+	}
+	else if (fs.stat(target_path) != null) {
 		fs.unlink(target_path);
 	}
 
+	if (meta.had_forkop) {
+		if (!atomic_write_config(forkop_path, prev_forkop_data)) {
+			return { ok: false, code: "restore_failed", message: "Failed to restore previous " + forkop_path };
+		}
+	}
+
 	for (let p in array_or_empty(meta.written_files)) {
+		let full_p = (ROUTEX_ROOT_PREFIX != "" && substr(p, 0, length(ROUTEX_ROOT_PREFIX)) != ROUTEX_ROOT_PREFIX)
+			? (ROUTEX_ROOT_PREFIX + p)
+			: p;
 		if (substr(p, 0, length("/etc/routex/")) == "/etc/routex/")
-			system("rm -rf " + shell_quote(p) + " >/dev/null 2>&1");
+			system("rm -rf " + shell_quote(full_p) + " >/dev/null 2>&1");
+	}
+
+	if (ROUTEX_ROOT_PREFIX == "" && meta.forkop_was_enabled) {
+		let forkop_init = "/etc/init.d/forkop";
+		if (fs.stat(forkop_init) != null)
+			system(shell_quote(forkop_init) + " enable >/dev/null 2>&1 || true");
 	}
 
 	return {
 		ok: true,
+		rollback_dir: active_dir,
+		restored_target: !!meta.had_target,
+		restored_forkop: !!meta.had_forkop,
 		message: tr(lang,
-			"Restored previous RouteX configuration from " + rollback_dir,
-			"Восстановлена прежняя конфигурация RouteX из " + rollback_dir)
+			"Restored previous configuration from " + active_dir,
+			"Восстановлена прежняя конфигурация из " + active_dir)
 	};
 }
 

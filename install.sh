@@ -84,6 +84,7 @@ RU=0
 LOCKED=0
 STATE_LOCKED=0
 WORK=""
+WORK_BASE=""
 
 RECOVER_ROLLBACK=0
 ROLLBACK_PACKAGES_RESTORED=0
@@ -102,6 +103,7 @@ TRAFIRA_MIGRATION_ACTIVE=0
 
 FORKOP_PREVIEW_ONLY=0
 FORKOP_MIGRATE_EXPLICIT=0
+FORKOP_MIGRATE_FORCE=0
 FORKOP_CONFIG_PATH=""
 ASSUME_YES=0
 FORKOP_PRESENT=0
@@ -222,11 +224,12 @@ fail() {
 }
 
 cleanup() {
-	local lock_pid=""
+	local lock_pid="" clean_base=""
 	if [ -n "$WORK" ]; then
+		clean_base="${WORK_BASE:-/tmp}"
 		case "$WORK" in
-		/tmp/routex-install.*)
-			safe_rm_rf_under "$WORK" "/tmp" 2>/dev/null || true
+		"$clean_base"/routex-install.*)
+			safe_rm_rf_under "$WORK" "$clean_base" 2>/dev/null || true
 			;;
 		*)
 			warn "$(t 'Refusing unsafe cleanup of work directory %s' 'Отказ от небезопасной очистки рабочего каталога %s' "$WORK")"
@@ -816,6 +819,11 @@ parse_args() {
 			FORKOP_MIGRATE_EXPLICIT=1
 			shift
 			;;
+		--force-migrate-forkop)
+			FORKOP_MIGRATE_EXPLICIT=1
+			FORKOP_MIGRATE_FORCE=1
+			shift
+			;;
 		--forkop-config)
 			[ $# -ge 2 ] || fail 2 "$(t 'Option --forkop-config requires a file path' 'Параметру --forkop-config нужен путь к файлу')"
 			FORKOP_CONFIG_PATH="$2"
@@ -845,6 +853,7 @@ Options:
   --preview-forkop        Preview Forkop UCI 2.0.0 -> RouteX migration without modifying system
   --dry-run               Alias for --preview-forkop
   --migrate-forkop        Migrate Forkop UCI 2.0.0 installation to RouteX
+  --force-migrate-forkop  Force re-migration from Forkop even if RouteX config already exists (overwrites /etc/config/routex)
   --forkop-config <path>  Path to Forkop UCI config file (default: /etc/config/forkop)
   -y, --yes               Proceed without interactive confirmation prompt after preview
   --recover-rollback      Retry service recovery after fixing configuration in rollback state
@@ -1415,9 +1424,11 @@ prepare_trafira_migration() {
 		fi
 	fi
 
-	# Remove conflicting Trafira packages before installing RouteX (routex declares Conflicts: trafira)
-	# Order: LuCI packages first, then base trafira package.
-	for pkg in luci-app-trafira-warp luci-app-trafira trafira; do
+	# Remove conflicting Trafira packages before installing RouteX (routex declares Conflicts: trafira).
+	# Remove the translation package first: its dependency keeps luci-app-trafira and
+	# trafira selected in apk's dependency solver if it is left installed.
+	# Order: optional LuCI variant, translation, LuCI app, then base trafira package.
+	for pkg in luci-app-trafira-warp $TRAFIRA_PACKAGES; do
 		if [ -n "$(pkg_installed_version "$pkg")" ]; then
 			if ! pkg_remove "$pkg"; then
 				rollback_trafira_migration
@@ -2254,6 +2265,45 @@ prepare_forkop_migration() {
 	if [ -f "$cfg" ]; then
 		cp -f "$cfg" "$ROUTEX_ROOT/etc/config/forkop.routex-backup" 2>/dev/null || true
 	fi
+
+	# Persist post-migration rollback snapshot in /etc/routex/forkop-migration-rollback
+	# so `routex migrate_forkop rollback` works after `install.sh --migrate-forkop`.
+	local mig_rb_dir="$ROUTEX_ROOT/etc/routex/forkop-migration-rollback"
+	local mig_had_target="false" mig_had_forkop="false" mig_forkop_enabled="false"
+	mkdir -p "$mig_rb_dir" 2>/dev/null || true
+	if [ -d "$mig_rb_dir" ]; then
+		if [ -f "$cfg" ]; then
+			if cp -p "$cfg" "$mig_rb_dir/forkop.orig" 2>/dev/null || cp -f "$cfg" "$mig_rb_dir/forkop.orig" 2>/dev/null; then
+				chmod 0600 "$mig_rb_dir/forkop.orig" 2>/dev/null || true
+				mig_had_forkop="true"
+			fi
+		fi
+		if [ "$FORKOP_CREATED_ROUTEX_CFG" = 0 ] && [ -n "$FORKOP_PREV_ROUTEX_CFG" ] && [ -f "$FORKOP_PREV_ROUTEX_CFG" ]; then
+			if cp -p "$FORKOP_PREV_ROUTEX_CFG" "$mig_rb_dir/routex.prev" 2>/dev/null || cp -f "$FORKOP_PREV_ROUTEX_CFG" "$mig_rb_dir/routex.prev" 2>/dev/null; then
+				chmod 0600 "$mig_rb_dir/routex.prev" 2>/dev/null || true
+				mig_had_target="true"
+			fi
+		else
+			rm -f "$mig_rb_dir/routex.prev" 2>/dev/null || true
+		fi
+		[ "$FORKOP_WAS_ENABLED" = 1 ] && mig_forkop_enabled="true"
+		cat >"$mig_rb_dir/meta.json.tmp" <<EOF
+{
+  "had_target": $mig_had_target,
+  "target_path": "/etc/config/routex",
+  "source_path": "/etc/config/forkop",
+  "had_forkop": $mig_had_forkop,
+  "forkop_path": "/etc/config/forkop",
+  "forkop_was_enabled": $mig_forkop_enabled,
+  "written_files": []
+}
+EOF
+		if [ -s "$mig_rb_dir/meta.json.tmp" ]; then
+			chmod 0600 "$mig_rb_dir/meta.json.tmp" 2>/dev/null || true
+			mv -f "$mig_rb_dir/meta.json.tmp" "$mig_rb_dir/meta.json" 2>/dev/null || rm -f "$mig_rb_dir/meta.json.tmp" 2>/dev/null || true
+		fi
+	fi
+
 	mkdir -p "$ROUTEX_ROOT/etc/config"
 	if ! cp -f "$FORKOP_CONVERTED_CFG" "$ROUTEX_ROOT/etc/config/routex" 2>/dev/null; then
 		rollback_forkop_migration
@@ -5132,6 +5182,13 @@ do_install_or_update() {
 	old_ver=$(pkg_installed_version "routex")
 	old_app_ver=$(pkg_installed_version "luci-app-routex")
 	old_i18n_ver=$(pkg_installed_version "luci-i18n-routex-ru")
+	if [ "$FORKOP_MIGRATE_EXPLICIT" = 1 ] && [ -n "$old_ver" ] && [ -f "$ROUTEX_ROOT/etc/config/routex" ]; then
+		if [ "$FORKOP_MIGRATE_FORCE" != 1 ]; then
+			fail 2 "$(t 'RouteX is already installed and /etc/config/routex already exists; refusing to overwrite existing RouteX configuration with Forkop data' 'RouteX уже установлен и /etc/config/routex уже существует; повторная миграция Forkop отклонена для защиты текущих настроек RouteX')" \
+				"$(t 'Pass --force-migrate-forkop only if you explicitly want to replace /etc/config/routex (a backup will be saved in /etc/routex/forkop-migration-rollback)' 'Передайте --force-migrate-forkop только если нужно явно перезаписать /etc/config/routex (резервная копия будет сохранена в /etc/routex/forkop-migration-rollback)')"
+		fi
+		warn "$(t 'Force re-migration enabled (--force-migrate-forkop): existing /etc/config/routex will be replaced after saving a rollback backup' 'Включена принудительная повторная миграция (--force-migrate-forkop): текущий /etc/config/routex будет перезаписан после сохранения резервной копии')"
+	fi
 	check_conflicts
 	select_core_engine
 	resolve_release
@@ -5413,7 +5470,12 @@ main() {
 
 	detect_package_manager
 	lock
-	WORK=$(mktemp -d /tmp/routex-install.XXXXXX) || fail 1 "$(t 'Failed to create temporary directory' 'Не удалось создать временный каталог')"
+	WORK_BASE=$(strip_trailing_slashes "${TMPDIR:-/tmp}")
+	[ -n "$WORK_BASE" ] || WORK_BASE="/tmp"
+	if [ ! -d "$WORK_BASE" ] || [ ! -w "$WORK_BASE" ]; then
+		fail 1 "$(t 'Temporary directory %s is not writable' 'Временный каталог %s недоступен для записи' "$WORK_BASE")"
+	fi
+	WORK=$(mktemp -d "$WORK_BASE/routex-install.XXXXXX") || fail 1 "$(t 'Failed to create temporary directory in %s' 'Не удалось создать временный каталог в %s' "$WORK_BASE")"
 
 	printf '%sRouteX%s · %s\n\n' "$C_BOLD" "$C_OFF" "$PM ($EXT)"
 

@@ -97,6 +97,7 @@ jobs:
               sh tests/test_rulesets_end_to_end.sh
               sh tests/test_rulesets_security.sh
               sh tests/test_forkop_migration.sh
+              sh tests/test_forkop_p1_p2_p3.sh
               sh tests/test_adblock.sh
               sh tests/test_mirrors_and_offline.sh
               sh tests/test_b01_b02_regressions.sh
