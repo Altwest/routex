@@ -1,10 +1,10 @@
-# RouteX Update Pipeline
+# Конвейер обновлений RouteX
 
-> **Scope:** Generation-based list and subscription update lifecycle implemented in `components/updates.uc`, `components/list_update.uc`, `components/subscription_update.uc`, `service/list_generation.uc`, and `service/list_diagnostics.uc`.
+> **Область:** жизненный цикл обновления списков и подписок на основе поколений, реализованный в `components/updates.uc`, `components/list_update.uc`, `components/subscription_update.uc`, `service/list_generation.uc` и `service/list_diagnostics.uc`.
 
-## 1. Generation State Machine
+## 1. Машина состояний поколения
 
-Every update operation tracks explicit generations in `/etc/routex/list-generation-state.json`:
+Каждая операция обновления отслеживает явные поколения в `/etc/routex/list-generation-state.json`:
 
 ```text
 desired
@@ -15,28 +15,28 @@ desired
   → applied
 ```
 
-Failure branch at any stage:
+Ветка ошибки на любом этапе:
 
 ```text
 failed
   → rollback
-  → previous generation remains active
+  → предыдущее поколение остаётся активным
 ```
 
-## 2. Stage Responsibilities
+## 2. Ответственность этапов
 
-| Stage | Responsibility | On Failure |
+| Этап | Ответственность | При ошибке |
 |---|---|---|
-| `desired` | Assigns unique `generation_id`, computes deterministic `config_hash` over sanitized sections/sources/rulesets, records `previous_generation_id` | Operation aborted before any mutation |
-| `staged` | Pre-checks disk space and available RAM (`resource_manager.uc`), downloads outside locks into per-operation staging files, checks size limits and encoding | Marks `failed`, cleans temp/stage files; `applied` unchanged |
-| `validated` | Parses and validates ruleset/subscription syntax, schemas, and core compatibility | Marks `failed` (`validation_failed` / `parse_failed`); `applied` unchanged |
-| `published` (`nft_published`) | Acquires lock, publishes new nft sets via shadow generation (`nft/shadow_publish.uc`) | Deletes shadow sets, preserves live sets, marks `failed` with `rollback=success` |
-| `reloaded` (`service_reloaded`) | Reloads routing service under procd and verifies runtime health | Rolls back to previous working state, marks `failed` |
-| `applied` | Promotes generation to `applied` **only** if `validation_result == "ok"` and `nft_result == "ok"` (and reload `ok`/`skipped`) | Promotion invariant rejects incomplete generations |
+| `desired` | Назначает уникальный `generation_id`, вычисляет детерминированный `config_hash` по очищенным секциям/источникам/rule-set и сохраняет `previous_generation_id` | Операция прерывается до изменения состояния |
+| `staged` | Проверяет место на диске и доступную RAM (`resource_manager.uc`), загружает данные вне блокировок во временные файлы операции, проверяет размер и кодировку | Помечает `failed`, удаляет временные/stage-файлы; `applied` не меняется |
+| `validated` | Разбирает и проверяет синтаксис, схемы rule-set/подписок и совместимость routing core | Помечает `failed` (`validation_failed` / `parse_failed`); `applied` не меняется |
+| `published` (`nft_published`) | Захватывает блокировку и публикует новые nft-наборы через shadow-поколение (`nft/shadow_publish.uc`) | Удаляет shadow-наборы, сохраняет live-наборы, помечает `failed` с `rollback=success` |
+| `reloaded` (`service_reloaded`) | Перезагружает сервис маршрутизации через procd и проверяет состояние runtime | Возвращает предыдущее рабочее состояние и помечает `failed` |
+| `applied` | Переводит поколение в `applied` **только** при `validation_result == "ok"` и `nft_result == "ok"` (а reload равен `ok` или `skipped`) | Инвариант публикации отклоняет неполные поколения |
 
-## 3. Structured Diagnostics Format
+## 3. Формат структурированной диагностики
 
-Every failure records a sanitized, secret-free record in `/etc/routex/list-diagnostics.json` and `logread`:
+Каждая ошибка записывает очищенную от секретов запись в `/etc/routex/list-diagnostics.json` и `logread`:
 
 ```text
 operation_id=<component>-<epoch>-<seq>
@@ -50,8 +50,8 @@ rollback=success|failed|not_needed
 generation_id=<gen-id>
 ```
 
-## 4. Retry & Backoff Policy
+## 4. Политика повторных попыток и backoff
 
-- Transient download/network/timeout errors retry with bounded attempts and backoff (`components/update_retry.uc`) while preserving the same `operation_id` and incrementing `attempt`.
-- Deterministic client/validation errors (`400`/`401`/`403`/`404`, `oversize`, `insufficient_space`, `insufficient_memory`) fail fast without wasting retries.
-- Partial downloads and failed staging artifacts are deleted immediately and never promoted to active.
+- Временные ошибки загрузки, сети и timeout повторяются ограниченное число раз с backoff (`components/update_retry.uc`), при этом сохраняется тот же `operation_id`, а `attempt` увеличивается.
+- Детерминированные ошибки клиента и валидации (`400`/`401`/`403`/`404`, `oversize`, `insufficient_space`, `insufficient_memory`) завершаются сразу, без бесполезных повторов.
+- Неполные загрузки и неудачные staging-артефакты удаляются немедленно и никогда не переводятся в активное состояние.

@@ -1,58 +1,58 @@
-# RouteX Core Compatibility & Capability Registry
+# Совместимость ядер RouteX и реестр возможностей
 
-> **Scope:** Unified routing core probing, capability matrix, and pre-switch compatibility checks implemented in `singbox/core_probe.uc`, `singbox/core_registry.uc`, `singbox/core_capabilities.uc`, and `components/core_switch.uc`.
+> **Область:** единое определение routing core, матрица возможностей и проверки совместимости перед переключением, реализованные в `singbox/core_probe.uc`, `singbox/core_registry.uc`, `singbox/core_capabilities.uc` и `components/core_switch.uc`.
 
-## 1. Unified Capability Registry
+## 1. Единый реестр возможностей
 
-All backend modules (`singbox/generator.uc`, `singbox/config_verify.uc`, `components/core_switch.uc`, `config/validator.uc`, `diagnostics/runtime.uc`) consume a single registry (`singbox/core_registry.uc`).
+Все backend-модули (`singbox/generator.uc`, `singbox/config_verify.uc`, `components/core_switch.uc`, `config/validator.uc`, `diagnostics/runtime.uc`) используют единый реестр (`singbox/core_registry.uc`).
 
-### Registry Schema (`schema_version: 1`)
+### Схема реестра (`schema_version: 1`)
 
-- **Identity & runtime:** `core_name`, `engine`, `variant`, `binary_path`, `package_name`, `version`, `package_version`, `architecture`, `config_check_command`, `tags`, `ok`, `error`, `error_message`, `cache_hit`.
-- **Capability flags:** `supports_xhttp`, `supports_grpc`, `supports_websocket`, `supports_reality`, `supports_wireguard`, `supports_amneziawg`, `supports_hysteria2`, `supports_tuic`, `supports_warp`, `supports_tailscale`, `supports_rule_set`, `supports_fakeip`, `supports_dns_failover`, `supports_vless_encryption`, `legacy_independent_cache`.
+- **Идентификация и runtime:** `core_name`, `engine`, `variant`, `binary_path`, `package_name`, `version`, `package_version`, `architecture`, `config_check_command`, `tags`, `ok`, `error`, `error_message`, `cache_hit`.
+- **Флаги возможностей:** `supports_xhttp`, `supports_grpc`, `supports_websocket`, `supports_reality`, `supports_wireguard`, `supports_amneziawg`, `supports_hysteria2`, `supports_tuic`, `supports_warp`, `supports_tailscale`, `supports_rule_set`, `supports_fakeip`, `supports_dns_failover`, `supports_vless_encryption`, `legacy_independent_cache`.
 
-### Caching & Invalidation
+### Кэширование и инвалидация
 
-- Probe results are cached in `/var/run/routex/core-capabilities.json` (non-sensitive metadata only; zero secrets or UCI content).
-- Every lookup validates the live binary fingerprint (`binary_path`, `size`, `mtime`, `sha256`, `variant_marker`, `package_version`). Any binary upgrade, variant switch, or deletion automatically invalidates the cache.
-- `components/action.uc` and `components/core_switch.uc` also explicitly call `invalidate_cache()` on every core install, switch, or rollback.
+- Результаты проверки кэшируются в `/var/run/routex/core-capabilities.json` (только нечувствительные метаданные; секреты и содержимое UCI не сохраняются).
+- При каждом обращении проверяется fingerprint активного бинарника (`binary_path`, `size`, `mtime`, `sha256`, `variant_marker`, `package_version`). Любое обновление бинарника, смена варианта или удаление автоматически инвалидирует кэш.
+- `components/action.uc` и `components/core_switch.uc` также явно вызывают `invalidate_cache()` при каждой установке, смене или откате ядра.
 
-## 2. Supported Cores & Capability Matrix
+## 2. Поддерживаемые ядра и матрица возможностей
 
-| Feature | `tachyon-core` (`0.7.7`) | `sing-box-extended` | Stock `sing-box` (`>= 1.12`) | `sing-box-tiny` (`>= 1.12`) |
+| Возможность | `tachyon-core` (`0.7.7`) | `sing-box-extended` | Стандартный `sing-box` (`>= 1.12`) | `sing-box-tiny` (`>= 1.12`) |
 |---|---|---|---|---|
-| `xhttp` transport | Yes | Yes | No | No |
-| VLESS PQ encryption | Yes | Yes | No | No |
-| `grpc` / `websocket` | Yes | Yes | Yes | Yes |
-| TLS `reality` | Yes | Yes | Yes (with `with_utls`) | Tag-dependent |
-| `wireguard` / `warp` | Yes | Yes | Yes | No |
-| `amneziawg` | Yes | Yes | No | No |
-| `hysteria2` / `tuic` | Yes | Yes | Yes (with `with_quic`) | No (unless `with_quic`) |
-| `tailscale` | Yes | Yes | Only if `with_tailscale` tag | No |
-| `rule_set` / `FakeIP` / `DNS failover` | Yes | Yes | Yes | Yes |
+| Транспорт `xhttp` | Да | Да | Нет | Нет |
+| Шифрование VLESS PQ | Да | Да | Нет | Нет |
+| `grpc` / `websocket` | Да | Да | Да | Да |
+| TLS `reality` | Да | Да | Да (с `with_utls`) | Зависит от tag |
+| `wireguard` / `warp` | Да | Да | Да | Нет |
+| `amneziawg` | Да | Да | Нет | Нет |
+| `hysteria2` / `tuic` | Да | Да | Да (с `with_quic`) | Нет (если нет `with_quic`) |
+| `tailscale` | Да | Да | Только с tag `with_tailscale` | Нет |
+| `rule_set` / `FakeIP` / `DNS failover` | Да | Да | Да | Да |
 
-*Note: Actual capability detection for `sing-box` inspects real build `Tags:` from `<binary> version` rather than assuming static defaults.*
+*Примечание: фактическое определение возможностей `sing-box` анализирует реальные `Tags:` из вывода `<binary> version`, а не полагается на статические значения по умолчанию.*
 
-## 3. Probe Error Classification
+## 3. Классификация ошибок проверки
 
-- `missing_core` — binary not found.
-- `corrupt_binary` — empty file, non-executable, or non-zero exit from `<binary> version`.
-- `unsupported_arch` — unrecognized architecture or host/candidate mismatch.
-- `unknown_version` — binary output does not contain a parseable version.
+- `missing_core` — бинарник не найден.
+- `corrupt_binary` — пустой файл, отсутствие права на выполнение или ненулевой код возврата `<binary> version`.
+- `unsupported_arch` — неизвестная архитектура или несовпадение host/candidate.
+- `unknown_version` — в выводе бинарника нет разбираемой версии.
 
-## 4. Pre-Switch Gate and Automatic Rollback
+## 4. Предварительная проверка и автоматический откат
 
-When switching cores, `core_registry.guard_core_switch(target_opts, active_config, current_caps)` evaluates the candidate core against the active configuration **before stopping the running core**:
+При смене ядра `core_registry.guard_core_switch(target_opts, active_config, current_caps)__ проверяет кандидат относительно активной конфигурации **до остановки работающего ядра**:
 
-1. If the active configuration uses a feature unsupported by the target core (e.g., `xhttp` when switching from `tachyon-core` to stock `sing-box`), the switch is rejected with `allow_switch=false`, `stop_active_core=false`, `active_preserved=true`.
-2. If a package install or post-switch `<binary> check -c` fails, `components/action.uc` restores the backed-up binary, variant marker, and configuration automatically.
+1. Если активная конфигурация использует возможность, которой нет у целевого ядра (например, `xhttp` при переходе с `tachyon-core` на стандартный `sing-box`), переключение отклоняется с `allow_switch=false`, `stop_active_core=false`, `active_preserved=true`.
+2. Если установка пакета или проверка `<binary> check -c` после переключения завершается ошибкой, `components/action.uc` автоматически восстанавливает сохранённые бинарник, маркер варианта и конфигурацию.
 
-## 5. Verification
+## 5. Проверка
 
-CLI inspection:
+Проверка через CLI:
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/diagnostics/runtime.uc get-core-capabilities
 ```
 
-Automated test suite: `tests/test_core_compatibility.sh` (verified on Ubuntu host and OpenWrt `24.10.6` / `25.12.3` QEMU VMs).
+Автоматический набор: `tests/test_core_compatibility.sh` (проверен на Ubuntu и в QEMU VM OpenWrt `24.10.6` / `25.12.3`).

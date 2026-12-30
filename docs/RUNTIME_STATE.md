@@ -1,44 +1,44 @@
-# RouteX Runtime State & Resource Management
+# Состояние RouteX во время работы и управление ресурсами
 
-> **Scope:** Persistent and volatile state files, resource limits, and cleanup policies implemented in `service/list_generation.uc`, `service/list_diagnostics.uc`, `service/resource_manager.uc`, and `subscription/cache_store.uc`.
+> **Область:** постоянные и временные файлы состояния, лимиты ресурсов и политика очистки, реализованные в `service/list_generation.uc`, `service/list_diagnostics.uc`, `service/resource_manager.uc` и `subscription/cache_store.uc`.
 
-## 1. State Directories and Files
+## 1. Каталоги и файлы состояния
 
-| Path | Persistence | Owner Module | Purpose |
+| Путь | Хранение | Модуль-владелец | Назначение |
 |---|---|---|---|
-| `/etc/config/routex` | Persistent (UCI) | User / LuCI / CLI | User configuration (never deleted by runtime cleanup) |
-| `/etc/routex/list-generation-state.json` | Persistent | `service/list_generation.uc` | Active (`applied`), `desired`, `staged`, `validated`, and `failed` list generations |
-| `/etc/routex/list-diagnostics.json` | Persistent | `service/list_diagnostics.uc` | Last structured error, last success, and bounded error history (`MAX_HISTORY = 10`) |
-| `/etc/routex/subscription-cache/` | Persistent | `subscription/cache_store.uc` | Active `<id>.json`, rollback `<id>.prev.json`, state `<id>.state.json`, staging `.stage/` |
-| `/etc/routex/sing-box-variant`, `/etc/routex/sing-box-version` | Persistent | `components/action.uc` | Active routing core variant and version markers |
-| `/var/run/routex/` | Volatile (tmpfs) | `service/state.uc`, `service/runtime_dir_lock.uc` | Runtime mirrors, lock directories/files, capability cache (`core-capabilities.json`) |
-| `/tmp/sing-box/` | Volatile (tmpfs) | `singbox/generator.uc`, `service/resource_manager.uc` | Rendered runtime configs, rulesets, per-operation `op-*` temp directories |
+| `/etc/config/routex` | Постоянное (UCI) | Пользователь / LuCI / CLI | Пользовательская конфигурация (runtime-очистка её не удаляет) |
+| `/etc/routex/list-generation-state.json` | Постоянное | `service/list_generation.uc` | Поколения списков: `active` (`applied`), `desired`, `staged`, `validated` и `failed` |
+| `/etc/routex/list-diagnostics.json` | Постоянное | `service/list_diagnostics.uc` | Последняя структурированная ошибка, последний успех и ограниченная история ошибок (`MAX_HISTORY = 10`) |
+| `/etc/routex/subscription-cache/` | Постоянное | `subscription/cache_store.uc` | Активный `<id>.json`, откатный `<id>.prev.json`, состояние `<id>.state.json`, staging `.stage/` |
+| `/etc/routex/sing-box-variant`, `/etc/routex/sing-box-version` | Постоянное | `components/action.uc` | Маркеры активного варианта и версии routing core |
+| `/var/run/routex/` | Временное (tmpfs) | `service/state.uc`, `service/runtime_dir_lock.uc` | Runtime-копии, каталоги/файлы блокировок, кэш возможностей (`core-capabilities.json`) |
+| `/tmp/sing-box/` | Временное (tmpfs) | `singbox/generator.uc`, `service/resource_manager.uc` | Сгенерированные runtime-конфигурации, rule-set и временные каталоги операций `op-*` |
 
-## 2. Resource Limits (Actual Defaults)
+## 2. Лимиты ресурсов (фактические значения по умолчанию)
 
-Managed centrally by `service/resource_manager.uc` (overridable via environment variables):
+Лимиты централизованно управляются `service/resource_manager.uc` и могут быть переопределены переменными окружения:
 
-| Limit | Default | Env Override |
+| Лимит | По умолчанию | Переопределение |
 |---|---|---|
-| Subscription payload max size | `8 MiB` | `ROUTEX_SUBSCRIPTION_LIMIT_BYTES` |
-| Ruleset payload max size | `16 MiB` | `ROUTEX_RULESET_LIMIT_BYTES` |
-| Total subscription cache budget | `32 MiB` | `ROUTEX_CACHE_TOTAL_LIMIT_BYTES` |
-| Max stored generations | `3` (`active` + `previous` + 1) | `ROUTEX_MAX_GENERATIONS` |
-| Old generation TTL | `7 days` (`604800 s`) | `ROUTEX_GENERATION_TTL_SEC` |
-| Pre-staging free disk reserve | `2 MiB` + payload margin | `ROUTEX_MIN_FREE_SPACE_BYTES` |
-| Pre-staging available RAM reserve | `8 MiB` + payload margin | `ROUTEX_MIN_FREE_MEMORY_BYTES` |
-| Diagnostic log budget / TTL | `512 KiB` / `7 days` | `ROUTEX_DIAG_LOG_MAX_BYTES`, `ROUTEX_DIAG_LOG_TTL_SEC` |
-| Orphan lock TTL | `5 min` (`300 s`) | `ROUTEX_ORPHAN_LOCK_TTL_SEC` |
+| Максимальный размер payload подписки | `8 MiB` | `ROUTEX_SUBSCRIPTION_LIMIT_BYTES` |
+| Максимальный размер payload rule-set | `16 MiB` | `ROUTEX_RULESET_LIMIT_BYTES` |
+| Общий бюджет кэша подписок | `32 MiB` | `ROUTEX_CACHE_TOTAL_LIMIT_BYTES` |
+| Максимум сохранённых поколений | `3` (`active` + `previous` + 1) | `ROUTEX_MAX_GENERATIONS` |
+| TTL старого поколения | `7 дней` (`604800 s`) | `ROUTEX_GENERATION_TTL_SEC` |
+| Резерв свободного места перед staging | `2 MiB` + запас на payload | `ROUTEX_MIN_FREE_SPACE_BYTES` |
+| Резерв доступной RAM перед staging | `8 MiB` + запас на payload | `ROUTEX_MIN_FREE_MEMORY_BYTES` |
+| Бюджет/TTL диагностических логов | `512 KiB` / `7 дней` | `ROUTEX_DIAG_LOG_MAX_BYTES`, `ROUTEX_DIAG_LOG_TTL_SEC` |
+| TTL осиротевшей блокировки | `5 мин` (`300 s`) | `ROUTEX_ORPHAN_LOCK_TTL_SEC` |
 
-## 3. Protection and Recovery Guarantees
+## 3. Гарантии защиты и восстановления
 
-- **Active & rollback preservation:** Cleanup and cache budget enforcement sort protected generations (`active`, `previous`) first and never delete `<id>.json`, `<id>.prev.json`, or `/etc/config/*`.
-- **Safe cleanup path guard:** `is_safe_cleanup_path()` rejects `/`, `/tmp`, `/etc`, `/etc/config/*`, `/var`, `/usr`, `/root`, `..` traversal, and deletion of the allowed root itself.
-- **Corrupt state recovery:** Both `list_generation.uc`, `list_diagnostics.uc`, and `cache_store.uc` recover cleanly from truncated or invalid JSON without crashing startup or deleting active data.
-- **Reboot during staging/cleanup:** Volatile `/var/run/routex` and `/tmp/sing-box` reset on reboot; persistent `.stage/*` orphans and `.cleanup-in-progress` markers are cleared by `cleanup_all()` while active and previous generations remain intact.
-- **Secret redaction:** State files, capability cache, and diagnostics never store raw share links, passwords, tokens, UUIDs, or private keys.
+- **Сохранение active и rollback:** очистка и контроль бюджета кэша сначала сортируют защищённые поколения (`active`, `previous`) и никогда не удаляют `<id>.json`, `<id>.prev.json` или `/etc/config/*`.
+- **Безопасная проверка пути очистки:** `is_safe_cleanup_path()` отклоняет `/`, `/tmp`, `/etc`, `/etc/config/*`, `/var`, `/usr`, `/root`, переходы через `..` и удаление самого разрешённого корня.
+- **Восстановление повреждённого состояния:** `list_generation.uc`, `list_diagnostics.uc` и `cache_store.uc` корректно восстанавливаются после усечённого или невалидного JSON, не ломая запуск и не удаляя активные данные.
+- **Перезагрузка во время staging/cleanup:** временные `/var/run/routex` и `/tmp/sing-box` сбрасываются после reboot; оставшиеся `.stage/*` и маркеры `.cleanup-in-progress` удаляются через `cleanup_all()`, а active и previous сохраняются.
+- **Скрытие секретов:** файлы состояния, кэш возможностей и диагностика не хранят исходные share-ссылки, пароли, токены, UUID или закрытые ключи.
 
-## 4. Runtime Metrics
+## 4. Runtime-метрики
 
-Collected via `ucode -L /usr/lib/routex /usr/lib/routex/service/state.uc resource-metrics`:
+Собираются командой `ucode -L /usr/lib/routex /usr/lib/routex/service/state.uc resource-metrics`:
 `free_space_bytes`, `available_memory_bytes`, `cache_bytes`, `cache_files`, `generation_count`, `temp_file_count`, `lock_file_count`, `log_bytes`, `routex_process_count`.

@@ -1,23 +1,23 @@
-# RouteX Release Checklist
+# Контрольный список релиза RouteX
 
-> **Scope:** Release readiness gate for RouteX `3.2.24` and subsequent releases. Supersedes legacy per-version checklists (such as `docs/release-3.2.22-checklist.md`).
+> **Область:** контроль готовности к релизу RouteX `3.2.24` и последующих версий. Документ заменяет старые отдельные checklist по версиям (например, `docs/release-3.2.22-checklist.md`).
 
-## 1. Version & Metadata Consistency
+## 1. Согласованность версии и метаданных
 
-- [ ] Target version (`<version>`, e.g., `3.2.24`) matches across:
+- [ ] Целевая версия (`<version>`, например `3.2.24`) совпадает в:
   - `CHANGELOG.md`
-  - `routex/Makefile` and `luci-app-routex/Makefile`
+  - `routex/Makefile` и `luci-app-routex/Makefile`
   - `install.sh` / `install/version.sh`
-  - `README.md` (updated when the GitHub Release is published)
-- [ ] No hardcoded stale version strings in `.github/workflows/ci.yml` or `.github/workflows/build.yml` (`scripts/ci-version.sh` resolves tag / `workflow_dispatch` input dynamically).
+  - `README.md` (обновляется при публикации GitHub Release)
+- [ ] В `.github/workflows/ci.yml` и `.github/workflows/build.yml` нет устаревших зашитых версий (`scripts/ci-version.sh` динамически определяет tag / вход `workflow_dispatch`).
 
-## 2. Static & Host Verification
+## 2. Статическая и host-проверка
 
-- [ ] `git diff --check` passes with 0 errors.
-- [ ] `sh -n` and `shellcheck -s dash` pass for `install.sh`, `install/*.sh`, `build.sh`, and `tests/*.sh`.
-- [ ] `ucode -c -o /dev/null` passes for all `routex/files/usr/lib/routex/**/*.uc` modules.
-- [ ] LuCI bundle check passes (`node luci-app-routex/scripts/build-luci-main.mjs --check`) and all `tests/test_luci_*.mjs` pass.
-- [ ] Host regression suites pass:
+- [ ] `git diff --check` завершается без ошибок.
+- [ ] `sh -n` и `shellcheck -s dash` проходят для `install.sh`, `install/*.sh`, `build.sh` и `tests/*.sh`.
+- [ ] `ucode -c -o /dev/null` проходит для всех модулей `routex/files/usr/lib/routex/**/*.uc`.
+- [ ] Проверка LuCI bundle проходит (`node luci-app-routex/scripts/build-luci-main.mjs --check`) и все `tests/test_luci_*.mjs` завершаются успешно.
+- [ ] Host-регрессионные наборы проходят:
   - `test_install.sh`, `test_install_modules.sh`, `test_mirrors_and_offline.sh`
   - `test_forkop_migration.sh`, `test_forkop_install.sh`, `test_forkop_p1_p2_p3.sh`
   - `test_list_update_lock.sh`, `test_list_generation_state.sh`, `test_list_diagnostics.sh`, `test_lock_concurrency.sh`
@@ -27,25 +27,25 @@
   - `test_action_modules.sh`, `test_resource_management.sh`, `test_harness_self.sh`
   - `test_dpi_lab_*.sh`, `test_rulesets_security.sh`, `test_ci_version_propagation.sh`
 
-## 3. Reproducible Build & Signing
+## 3. Воспроизводимая сборка и подпись
 
-- [ ] Two independent builds with the same `SOURCE_DATE_EPOCH` produce byte-identical `.ipk`, `.apk`, `SHA256SUMS`, and `release.json` (`scripts/verify-reproducible-build.sh`).
-- [ ] `sha256sum -c SHA256SUMS` passes.
-- [ ] Release manifest signing and tamper tests pass (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
+- [ ] Две независимые сборки с одинаковым `SOURCE_DATE_EPOCH` дают побайтно идентичные `.ipk`, `.apk`, `SHA256SUMS` и `release.json` (`scripts/verify-reproducible-build.sh`).
+- [ ] `sha256sum -c SHA256SUMS` завершается успешно.
+- [ ] Проверки подписи manifest релиза и защиты от подмены проходят (см. [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
 
-## 4. Runtime & Multi-Arch Verification
+## 4. Runtime и проверка нескольких архитектур
 
-- [ ] OpenWrt `24.10.6` (`opkg`) and `25.12.3` (`apk`) disposable QEMU VMs pass install, upgrade/downgrade, `reload`/`restart`/`enable`, cold reboot, and soak tests (`tests/test_soak_runtime.sh`).
-- [ ] Nightly multi-arch smoke (`scripts/nightly-multiarch-smoke.sh`) passes across all 6 environments (`aarch64_generic`, `mipsel_24kc`, `aarch64_cortex-a53` on `24.10.6` and `25.12.3`).
-- [ ] GitHub Actions CI (`ci.yml`) and nightly workflow (`nightly-runtime.yml`) are green on the release commit.
+- [ ] Одноразовые QEMU VM OpenWrt `24.10.6` (`opkg`) и `25.12.3` (`apk`) проходят install, upgrade/downgrade, `reload`/`restart`/`enable`, cold reboot и soak-тесты (`tests/test_soak_runtime.sh`).
+- [ ] Nightly smoke нескольких архитектур (`scripts/nightly-multiarch-smoke.sh`) проходит во всех 6 окружениях (`aarch64_generic`, `mipsel_24kc`, `aarch64_cortex-a53` на `24.10.6` и `25.12.3`).
+- [ ] GitHub Actions CI (`ci.yml`) и nightly workflow (`nightly-runtime.yml`) зелёные на release commit.
 
-## 5. Security & Clean Tree Gate
+## 5. Проверка безопасности и чистоты дерева
 
-- [ ] No secrets, tokens, private keys, passwords, internal IPs, or local user paths in tracked files or docs.
-- [ ] Security boundary (LuCI ACL, `routex-read` allowlist, firewall/nft invariants, SHA-256 verification) verified intact.
-- [ ] Working tree is clean (no untracked previews, temporary builds, or stray artifacts) before tagging and publishing.
+- [ ] В отслеживаемых файлах и документации нет секретов, токенов, закрытых ключей, паролей, внутренних IP и локальных путей пользователя.
+- [ ] Граница безопасности (LuCI ACL, allowlist `routex-read`, инварианты firewall/nft и проверка SHA-256) подтверждена без изменений.
+- [ ] Рабочее дерево чистое (нет untracked preview, временных сборок и посторонних артефактов) до создания tag и публикации.
 
-## 6. Explicit Release Limitations (Documented Honestly)
+## 6. Явные ограничения релиза (документировать честно)
 
-- Physical router testing with live ISP DPI traffic is separate from automated QEMU CI; untested hardware/ISP combinations must not be claimed as verified.
-- `qemu-user-chroot` validates userspace only (`procd`/`ubus`/`NFQUEUE` are `NOT_APPLICABLE` in chroot and verified in full-system QEMU).
+- Тестирование на физическом роутере с реальным DPI-трафиком провайдера проводится отдельно от автоматического CI QEMU; непроверенные сочетания hardware/ISP нельзя выдавать за проверенные.
+- `qemu-user-chroot` проверяет только userspace (`procd`/`ubus`/`NFQUEUE` имеют статус `NOT_APPLICABLE` в chroot и проверяются в full-system QEMU).

@@ -1,35 +1,35 @@
-# RouteX Lock Policy
+# Политика блокировок RouteX
 
-> **Scope:** Concurrency control, lock ordering, and stale-lock recovery implemented in `service/runtime_dir_lock.uc`, `components/update_lock.uc`, `service/resource_manager.uc`, and `nft/apply.uc`.
+> **Область:** управление конкурентным доступом, порядок блокировок и восстановление осиротевших блокировок, реализованные в `service/runtime_dir_lock.uc`, `components/update_lock.uc`, `service/resource_manager.uc` и `nft/apply.uc`.
 
-## 1. Lock Implementation
+## 1. Реализация блокировок
 
-RouteX uses BusyBox-compatible atomic `mkdir` directory locks (avoiding non-portable `flock -w` dependencies on OpenWrt). Each lock records structured owner metadata (`pid`, `owner`, `operation`, `created_at`, `ticks`/`start_time`, `ttl`) to detect dead processes, zombies, and PID reuse.
+RouteX использует совместимые с BusyBox атомарные блокировки через каталоги `mkdir`, избегая непереносимых зависимостей `flock -w` в OpenWrt. В каждой блокировке записываются структурированные метаданные владельца (`pid`, `owner`, `operation`, `created_at`, `ticks`/`start_time`, `ttl`) для обнаружения завершённых процессов, zombie и повторного использования PID.
 
-## 2. Lock Map and Acquiring Order (Acyclic DAG)
+## 2. Карта блокировок и порядок захвата (ациклический DAG)
 
-To prevent deadlocks across concurrent CLI, LuCI, cron, and procd operations, nested locks must be acquired strictly in ascending level order:
+Чтобы не допускать deadlock между CLI, LuCI, cron и procd, вложенные блокировки должны захватываться строго по возрастанию уровня:
 
-| Level | Lock | Location | Owner / Operations |
+| Уровень | Блокировка | Расположение | Владелец / операции |
 |---|---|---|---|
-| `L1` | Update orchestration lock | `/var/run/routex/updates.lock` | `components/update_lock.uc` (cron/CLI list & subscription updates) |
-| `L2` | Subscription source lock | `/etc/routex/subscription-cache/.lock.<id>` | `subscription/cache.uc` (per-source publish/rollback) |
-| `L3` | Service reload / lifecycle lock | `/var/run/routex/reload.lock` | `service/lifecycle.uc`, `service/runtime_dir_lock.uc` (reload, restart, LuCI Apply) |
-| `L4` | nftables publication lock | `/var/run/routex/nft.lock` | `nft/apply.uc` (atomic `RouteXTable` publication) |
+| `L1` | Блокировка оркестрации обновлений | `/var/run/routex/updates.lock` | `components/update_lock.uc` (cron/CLI обновления списков и подписок) |
+| `L2` | Блокировка источника подписки | `/etc/routex/subscription-cache/.lock.<id>` | `subscription/cache.uc` (публикация/откат отдельного источника) |
+| `L3` | Блокировка reload / жизненного цикла | `/var/run/routex/reload.lock` | `service/lifecycle.uc`, `service/runtime_dir_lock.uc` (reload, restart, LuCI Apply) |
+| `L4` | Блокировка публикации nftables | `/var/run/routex/nft.lock` | `nft/apply.uc` (атомарная публикация `RouteXTable`) |
 
-Valid nesting paths: `L1 → L3 → L4`, `L2 → L3`, `L3 → L4`. Acquiring a lower-numbered lock while holding a higher-numbered lock is prohibited.
+Допустимые цепочки вложения: `L1 → L3 → L4`, `L2 → L3`, `L3 → L4`. Захватывать блокировку с меньшим номером, удерживая блокировку с большим номером, запрещено.
 
-## 3. Rules for Concurrent Operations
+## 3. Правила конкурентных операций
 
-- **No network I/O under locks:** Remote downloads (`curl`/`uclient-fetch`) and subscription parsing/staging run **outside** `L3`/`L4` locks. Locks are held only for atomic publish, nft switch, and service reload.
-- **Same-section serialization:** Two concurrent updates targeting the same section serialize cleanly without corrupting state or nft sets.
-- **Cross-section isolation:** Independent subscription sources use distinct per-source locks (`L2`) and per-operation temp directories (`op-*`).
-- **Timeout behavior:** If a lock cannot be acquired within its configured timeout, the operation exits cleanly with `reason=lock_timeout` and logs the current owner and wait duration without breaking the active state.
+- **Сетевой I/O вне блокировок:** удалённые загрузки (`curl`/`uclient-fetch`) и разбор/staging подписок выполняются вне блокировок `L3`/`L4`. Блокировки удерживаются только для атомарной публикации, переключения nft и reload сервиса.
+- **Сериализация одной секции:** два одновременных обновления одной секции корректно сериализуются без повреждения состояния или nft-наборов.
+- **Изоляция разных секций:** независимые источники подписок используют отдельные блокировки источников (`L2`) и временные каталоги операций (`op-*`).
+- **Timeout:** если блокировку не удаётся захватить за заданное время, операция завершается с `reason=lock_timeout`, записывает текущего владельца и длительность ожидания и не повреждает активное состояние.
 
-## 4. Stale-Lock Recovery
+## 4. Восстановление осиротевших блокировок
 
-- Before reclaiming a lock, RouteX checks:
-  1. Owner PID liveness (`/proc/<pid>` existence and zombie/start-time verification).
-  2. Lock age against TTL (`ROUTEX_ORPHAN_LOCK_TTL_SEC`, default `300 s`) when PID metadata is missing or incomplete.
-- A live owner's lock is never stolen or released by a non-owner.
-- After `SIGKILL` or unexpected reboot, dead-PID locks are reclaimed automatically with `reason=dead_pid` diagnostics (verified by `tests/test_lock_concurrency.sh` and `tests/test_resource_management.sh`).
+- Перед возвратом блокировки RouteX проверяет:
+  1. Жив ли PID владельца (наличие `/proc/<pid>`, проверка zombie и времени запуска).
+  2. Возраст блокировки относительно TTL (`ROUTEX_ORPHAN_LOCK_TTL_SEC`, по умолчанию `300 s`), если метаданные PID отсутствуют или неполны.
+- Блокировка живого владельца никогда не перехватывается и не освобождается другим владельцем.
+- После `SIGKILL` или неожиданной перезагрузки блокировки мёртвых PID автоматически возвращаются с диагностикой `reason=dead_pid` (проверяется в `tests/test_lock_concurrency.sh` и `tests/test_resource_management.sh`).

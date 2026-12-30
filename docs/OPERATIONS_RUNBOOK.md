@@ -1,101 +1,101 @@
-# RouteX Operations Runbook
+# Операционное руководство RouteX
 
-> **Scope:** Practical operator procedures for diagnosing update failures, inspecting generations and locks, recovering from crashes/reboots, and performing safe downgrade/reinstall on OpenWrt routers (`<router-ip>`).
+> **Область:** практические процедуры диагностики ошибок обновления, проверки поколений и блокировок, восстановления после сбоев/перезагрузок и безопасного downgrade/reinstall на роутерах OpenWrt (`<router-ip>`).
 
-## 1. Inspect Active / Applied Generation
+## 1. Проверка активного / применённого поколения
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/service/list_generation.uc status
-# Machine-readable JSON:
+# Машиночитаемый JSON:
 ucode -L /usr/lib/routex /usr/lib/routex/service/list_generation.uc status-json
 ```
 
-Verify `in_sync: yes` and confirm `applied` has `validation=ok` and `nft=ok`.
+Проверьте `in_sync: yes` и убедитесь, что у `applied` указаны `validation=ok` и `nft=ok`.
 
-## 2. View Last Structured Update Error
+## 2. Просмотр последней структурированной ошибки обновления
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/service/list_diagnostics.uc last-error
-# Machine-readable JSON:
+# Машиночитаемый JSON:
 ucode -L /usr/lib/routex /usr/lib/routex/service/list_diagnostics.uc last-error --json
 ```
 
-Check `operation_id`, `stage`, `reason`, `attempt`, `exit_code`, and `rollback`:
-- `rollback=success` confirms the previous working generation and `RouteXTable` sets remain active.
-- `reason=insufficient_space` or `insufficient_memory`: free space in `/tmp` or `/overlay` and run cleanup (Section 5) before retrying.
-- `reason=lock_timeout`: inspect active locks (Section 4).
+Проверьте `operation_id`, `stage`, `reason`, `attempt`, `exit_code` и `rollback`:
+- `rollback=success` подтверждает, что предыдущее рабочее поколение и наборы `RouteXTable` остаются активными.
+- `reason=insufficient_space` или `insufficient_memory`: освободите место в `/tmp` или `/overlay` и выполните очистку (раздел 5), затем повторите операцию.
+- `reason=lock_timeout`: проверьте активные блокировки (раздел 4).
 
-## 3. Safe Retry After Fixing Root Cause
+## 3. Безопасный повтор после устранения причины
 
 ```sh
 routex list_update
 ```
 
-Or reload configuration after verifying UCI syntax:
+Или перезагрузите конфигурацию после проверки синтаксиса UCI:
 
 ```sh
 routex global_check
 /etc/init.d/routex reload
 ```
 
-## 4. Check Locks and Orphan Recovery
+## 4. Проверка блокировок и восстановление осиротевших блокировок
 
-Inspect active locks in `/var/run/routex/` and `/etc/routex/subscription-cache/`:
+Проверьте активные блокировки в `/var/run/routex/` и `/etc/routex/subscription-cache/`:
 
 ```sh
 ls -la /var/run/routex/*.lock /etc/routex/subscription-cache/.lock.* 2>/dev/null || true
 ```
 
-*Recommendation:* Do not manually `rm -rf` a lock held by a running PID. Use the built-in resource cleanup, which verifies PID liveness before removing dead-PID orphan locks:
+*Рекомендация:* не удаляйте вручную `rm -rf` блокировку, которую удерживает работающий PID. Используйте встроенную очистку ресурсов: она проверяет состояние PID перед удалением блокировки мёртвого процесса:
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/service/state.uc resource-cleanup
 ```
 
-## 5. Check Resource Metrics & Disk/RAM Usage
+## 5. Проверка метрик ресурсов и использования диска/RAM
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/service/state.uc resource-metrics
 ```
 
-Review `free_space_bytes`, `available_memory_bytes`, `cache_bytes`, `generation_count`, `temp_file_count`, `lock_file_count`, `log_bytes`, and `routex_process_count`.
+Проверьте `free_space_bytes`, `available_memory_bytes`, `cache_bytes`, `generation_count`, `temp_file_count`, `lock_file_count`, `log_bytes` и `routex_process_count`.
 
-## 6. Inspect Active Routing Core Capabilities
+## 6. Проверка возможностей активного routing core
 
 ```sh
 ucode -L /usr/lib/routex /usr/lib/routex/diagnostics/runtime.uc get-core-capabilities
 ```
 
-Confirms detected `core_name`, `version`, `architecture`, `supports_xhttp`, `config_check_command`, and probe status (`ok: true`).
+Команда подтверждает `core_name`, `version`, `architecture`, `supports_xhttp`, `config_check_command` и статус проверки (`ok: true`).
 
-## 7. Recovery After Crash or Unexpected Reboot
+## 7. Восстановление после сбоя или неожиданной перезагрузки
 
-1. Confirm autostart and service state:
-   ```sh
+1. Проверьте автозапуск и состояние сервиса:
+   `sh
    /etc/init.d/routex enabled && /etc/init.d/routex status
-   ```
-2. Run idempotent orphan cleanup (preserves `active` and `previous` generations and `/etc/config/routex`):
-   ```sh
+   `
+2. Запустите идемпотентную очистку orphan-данных (она сохраняет поколения `active` и `previous` и `/etc/config/routex`):
+   `sh
    ucode -L /usr/lib/routex /usr/lib/routex/service/state.uc resource-cleanup
-   ```
-3. Verify routing core detection and active nftables sets:
-   ```sh
+   `
+3. Проверьте routing core и активные nftables-наборы:
+   `sh
    routex show_version
    nft list table inet RouteXTable | head -n 40
-   ```
+   `
 
-## 8. Downgrade, Reinstall, and Uninstall
+## 8. Downgrade, reinstall и uninstall
 
-- **Downgrade (offline/local packages with `SHA256SUMS` verified):**
+- **Downgrade (локальные пакеты с проверенным `SHA256SUMS`):**
   - OpenWrt `24.10.x` (`opkg`):
-    ```sh
+    `sh
     opkg install --force-downgrade /tmp/pkg/routex_<prev>.ipk /tmp/pkg/luci-app-routex_<prev>.ipk
-    ```
+    `
   - OpenWrt `25.12.x` (`apk`):
-    ```sh
+    `sh
     apk add --allow-untrusted /tmp/pkg/routex_<prev>.apk /tmp/pkg/luci-app-routex_<prev>.apk
-    ```
-  Always verify `routex show_version` after downgrade.
-- **Reinstall:** Re-run `sh /tmp/routex-install.sh --version <version>` (preserves `/etc/config/routex`).
-- **Uninstall (keep config):** `sh /tmp/routex-install.sh --uninstall`
-- **Uninstall (remove config):** `sh /tmp/routex-install.sh --uninstall --purge`
+    `
+  После downgrade всегда проверяйте `routex show_version`.
+- **Переустановка:** повторно запустите `sh /tmp/routex-install.sh --version <version>` (конфигурация `/etc/config/routex` сохраняется).
+- **Удаление (с сохранением конфигурации):** `sh /tmp/routex-install.sh --uninstall`
+- **Удаление (с удалением конфигурации):** `sh /tmp/routex-install.sh --uninstall --purge`

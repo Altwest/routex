@@ -23,7 +23,6 @@
   <a href="#rule-set-и-списки">Rule-set</a> ·
   <a href="#luci">LuCI</a> ·
   <a href="#cli">CLI</a> ·
-  <a href="#документация">Документация</a>
 </p>
 
 </div>
@@ -32,11 +31,11 @@
 
 <h2 align="center" id="поддержка">Поддержка</h2>
 
-Если RouteX оказался полезен, вы можете поддержать проект:
+<p align="center">Если RouteX оказался полезен, вы можете поддержать проект:</p>
 
-<p>
+<p align="center">
   <a href="https://pay.cloudtips.ru/p/d3cf0002" target="_blank" rel="noopener noreferrer">
-    <img src="https://img.shields.io/badge/Поддержать_проект-CloudTips-ff5a5f?style=for-the-badge" alt="Поддержать проект">
+    <img src="https://camo.githubusercontent.com/dd2af7b81744501139a79ec7877bb9dc1871ceb037d31a090fbe8b4b512b3c38/68747470733a2f2f696d672e736869656c64732e696f2f62616467652fd09fd0bed0b4d0b4d0b5d180d0b6d0b0d182d18c2d0bfd180d0bed0b5d0bad1822d436c6f7564546970732d6666356135663f7374796c653d666f722d7468652d6261646765" alt="Поддержать проект">
   </a>
 </p>
 
@@ -274,24 +273,6 @@ routex check_logs
 
 Подробнее: [RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md), [SECURITY.md](SECURITY.md), [security-rulesets-audit.md](docs/security-rulesets-audit.md).
 
-<h2 align="center" id="документация">Документация</h2>
-
-- [История изменений](CHANGELOG.md)
-- [Архитектура RouteX](docs/ARCHITECTURE.md)
-- [Состояние и управление ресурсами](docs/RUNTIME_STATE.md)
-- [Конвейер обновлений](docs/UPDATE_PIPELINE.md)
-- [Публикация nftables](docs/NFT_PUBLICATION.md)
-- [Политика блокировок](docs/LOCK_POLICY.md)
-- [Совместимость routing core](docs/CORE_COMPATIBILITY.md)
-- [Установщик и жизненный цикл пакетов](docs/INSTALLER_LIFECYCLE.md)
-- [Миграция Forkop → RouteX](docs/MIGRATION_FORKOP.md)
-- [Руководство по тестированию](docs/TESTING_GUIDE.md)
-- [Эксплуатационный runbook](docs/OPERATIONS_RUNBOOK.md)
-- [Release checklist](docs/RELEASE_CHECKLIST.md)
-- [Offline и mirrors](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
-- [Contributor guide](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-
 <details>
 <summary>Благодарности</summary>
 
@@ -311,20 +292,10 @@ RouteX построен на основе и при активном испол�
 
 </details>
 
-<h2 align="center" id="сборка">Сборка</h2>
+<h2 align="center" id="поддержка-ссылки">Ссылки проекта</h2>
 
-На Linux с OpenWrt SDK:
-
-```sh
-./build.sh 3.2.24
-```
-
-В `dist/` будут собраны IPK/APK-пакеты RouteX и LuCI, `install.sh`, `release.json` и `SHA256SUMS`.
-
-<h2 align="center" id="поддержка-ссылки">Поддержка</h2>
-
-- [Issues](https://github.com/Altwest/routex/issues)
-- [Releases](https://github.com/Altwest/routex/releases)
+- [Сообщить о проблеме](https://github.com/Altwest/routex/issues)
+- [Релизы](https://github.com/Altwest/routex/releases)
 
 RouteX распространяется по лицензии [GPL-2.0-or-later](LICENSE).
 

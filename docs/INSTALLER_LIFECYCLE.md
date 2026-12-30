@@ -1,42 +1,41 @@
-# RouteX Installer & Package Lifecycle
+# Установщик RouteX и жизненный цикл пакетов
 
-> **Scope:** Modular POSIX installer (`install.sh` + `install/*.sh`) and OpenWrt package lifecycle on OpenWrt `24.10.x` (`opkg`) and `25.12.x` (`apk`).
+> **Область:** модульный POSIX-установщик (`install.sh` + `install/*.sh`) и жизненный цикл пакетов OpenWrt на OpenWrt `24.10.x` (`opkg`) и `25.12.x` (`apk`).
 
-## 1. Supported OpenWrt Versions & Package Managers
+## 1. Поддерживаемые версии OpenWrt и пакетные менеджеры
 
-| OpenWrt Branch | Package Manager | Package Format | Verified Target |
+| Ветка OpenWrt | Пакетный менеджер | Формат пакета | Проверенная цель |
 |---|---|---|---|
-| `24.10.x` (tested `24.10.6`, `24.10.5`) | `opkg` | `.ipk` | `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `mipsel_24kc` |
-| `25.12.x` (tested `25.12.3`) | `apk` | `.apk` | `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `mipsel_24kc` |
+| `24.10.x` (тестировались `24.10.6`, `24.10.5`) | `opkg` | `.ipk` | `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `mipsel_24kc` |
+| `25.12.x` (тестировалась `25.12.3`) | `apk` | `.apk` | `x86_64`, `aarch64_generic`, `aarch64_cortex-a53`, `mipsel_24kc` |
 
-*Compatibility with OpenWrt branches older than `24.10` or non-standard third-party forks is not tested and not claimed.*
+*Совместимость с ветками OpenWrt старше `24.10` и нестандартными сторонними форками не тестировалась и не заявляется.*
 
-## 2. Modular Installer Architecture
+## 2. Модульная архитектура установщика
 
-`install.sh` orchestrates 13 POSIX modules under `install/`:
-`args.sh`, `version.sh`, `download.sh`, `checksum.sh`, `pkg_detect.sh`, `opkg_backend.sh`, `apk_backend.sh`, `backup.sh`, `forkop.sh`, `routex_install.sh`, `core_select.sh`, `dpi_install.sh`, `rollback.sh`, `verify.sh`, `output.sh` (all BusyBox `ash` and `dash` compatible).
+`install.sh` координирует POSIX-модули в `install/`: `args.sh`, `version.sh`, `download.sh`, `checksum.sh`, `pkg_detect.sh`, `opkg_backend.sh`, `apk_backend.sh`, `backup.sh`, `forkop.sh`, `routex_install.sh`, `core_select.sh`, `dpi_install.sh`, `rollback.sh`, `verify.sh`, `output.sh` (все совместимы с BusyBox `ash` и `dash`).
 
-## 3. Security & Integrity Controls
+## 3. Контроль безопасности и целостности
 
-- **Mandatory SHA-256 verification:** Every downloaded package and archive is verified against `SHA256SUMS` before installation.
-- **Optional cryptographic signature:** When a trusted signing key is present, `SHA256SUMS.sig` is verified (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
-- **Temporary workspace:** Respects `${TMPDIR:-/tmp}` (`${TMPDIR:-/tmp}/routex-install.XXXXXX`) with writability check and `trap` cleanup.
-- **No `--allow-unverified` / `--force-depends` bypasses** in standard installation paths.
+- **Обязательная проверка SHA-256:** каждый загруженный пакет и архив проверяется по `SHA256SUMS` до установки.
+- **Необязательная криптографическая подпись:** при наличии доверенного ключа проверяется `SHA256SUMS.sig` (см. [RELEASE_SIGNING.md](RELEASE_SIGNING.md)).
+- **Временная рабочая область:** используется `${TMPDIR:-/tmp}` (`${TMPDIR:-/tmp}/routex-install.XXXXXX`) с проверкой доступности записи и очисткой через `trap`.
+- В стандартных путях установки нет обходов `--allow-unverified` и `--force-depends`.
 
-## 4. `opkg` and `apk` Specific Constraints
+## 4. Особенности `opkg` и `apk`
 
-- **Downgrade (`opkg`):** Requires `--force-downgrade`; installer verifies actual installed package versions post-install so silent no-ops cannot return `exit 0`.
-- **Conflict resolution (`apk`):** Migrating from Trafira removes `luci-i18n-trafira-ru` before `luci-app-trafira` and `trafira` to avoid dependency deadlock.
-- **Service user (`apk`):** APK packages include `/lib/apk/packages/routex.rusers` and an idempotent `/lib/functions.sh` fallback to create `routexbyedpi`.
-- **Chroot limitation:** In `qemu-user-chroot` without running `procd`/`ubus`, APK `post-install` service hooks are not applicable (`NOT_APPLICABLE`); full-system QEMU or a real router is required to validate live `procd`/`ubus` hooks.
+- **Понижение версии (`opkg`):** требуется `--force-downgrade`; после установки установщик проверяет фактические версии пакетов, чтобы тихий no-op не завершился с `exit 0`.
+- **Разрешение конфликта (`apk`):** при миграции с Trafira сначала удаляется `luci-i18n-trafira-ru`, затем `luci-app-trafira` и `trafira`, чтобы избежать конфликта зависимостей.
+- **Сервисный пользователь (`apk`):** APK-пакеты содержат `/lib/apk/packages/routex.rusers` и идемпотентный fallback `/lib/functions.sh` для создания `routexbyedpi`.
+- **Ограничение chroot:** в `qemu-user-chroot` без работающих `procd`/`ubus` post-install service hooks неприменимы (`NOT_APPLICABLE`); живые hooks `procd`/`ubus` нужно проверять в full-system QEMU или на реальном роутере.
 
-## 5. Offline Install & Mirrors
+## 5. Офлайн-установка и зеркала
 
-See [MIRRORS_AND_OFFLINE_INSTALL.md](MIRRORS_AND_OFFLINE_INSTALL.md) for `--offline-dir <dir>` and mirror fallback options.
+См. [MIRRORS_AND_OFFLINE_INSTALL.md](MIRRORS_AND_OFFLINE_INSTALL.md) для `--offline-dir <dir>` и вариантов fallback-зеркал.
 
-## 6. Lifecycle Operations
+## 6. Операции жизненного цикла
 
-- **Install / Upgrade:** `sh /tmp/routex-install.sh --version <version>`
-- **Uninstall (keep config):** `sh /tmp/routex-install.sh --uninstall`
-- **Uninstall (purge config):** `sh /tmp/routex-install.sh --uninstall --purge`
-- **Rollback:** Pre-install backup of `/etc/config/routex` and installed core state is restored automatically if post-install verification fails.
+- **Установка / обновление:** `sh /tmp/routex-install.sh --version <version>`
+- **Удаление (с сохранением конфигурации):** `sh /tmp/routex-install.sh --uninstall`
+- **Удаление (с очисткой конфигурации):** `sh /tmp/routex-install.sh --uninstall --purge`
+- **Откат:** резервная копия `/etc/config/routex` и состояния активного ядра автоматически восстанавливается, если проверка после установки завершается ошибкой.
