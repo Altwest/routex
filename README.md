@@ -34,9 +34,7 @@
 <p align="center">Если RouteX оказался полезен, вы можете поддержать проект:</p>
 
 <p align="center">
-  <a href="https://pay.cloudtips.ru/p/d3cf0002" target="_blank" rel="noopener noreferrer">
-    <img src="https://camo.githubusercontent.com/dd2af7b81744501139a79ec7877bb9dc1871ceb037d31a090fbe8b4b512b3c38/68747470733a2f2f696d672e736869656c64732e696f2f62616467652fd09fd0bed0b4d0b4d0b5d180d0b6d0b0d182d18c2d0bfd180d0bed0b5d0bad1822d436c6f7564546970732d6666356135663f7374796c653d666f722d7468652d6261646765" alt="Поддержать проект">
-  </a>
+  <a href="https://pay.cloudtips.ru/p/d3cf0002" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-CloudTips-ff5a5f?style=for-the-badge" alt="Поддержать проект"></a>
 </p>
 
 <h2 align="center" id="быстрый-старт">Быстрый старт</h2>
