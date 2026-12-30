@@ -186,6 +186,10 @@ function log_debug(message) {
 	run_args([ "logger", "-t", "routex", "[debug] " + as_string(message) ]);
 }
 
+function log_warn(message) {
+	run_args([ "logger", "-t", "routex", "[warn] " + as_string(message) ]);
+}
+
 function log_fatal(message) {
 	run_args([ "logger", "-t", "routex", "[fatal] " + as_string(message) ]);
 }
@@ -2073,6 +2077,27 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	if (directory == "")
 		return false;
 	let sets = section_priority_sets(section), ok = false, err_detail = "";
+	let flush_section_sets = function() {
+		for (let name in [sets.subnets, sets.subnets6, sets.ip_ports, sets.ip6_ports])
+			if (!run_args([ "nft", "flush", "set", "inet", table, name ]))
+				return false;
+		return true;
+	};
+	let populate_section_sets = function() {
+		if (!nft_add_inline_ip_cidr_matchers(section_rule_condition_csv(section, "ip_cidr", "subnets"),
+				section_rule_ports_csv(section), table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
+			return false;
+		for (let input in inputs) {
+			if (input.kind == "plain") {
+				if (!nft_add_subnet_file_for_section(section, input.path, table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
+					return false;
+			}
+			else if (!nft_add_json_ruleset_subnets_for_section(section, input.path, input.label || "section rule set",
+					table, sets.subnets, sets.ip_ports, directory + "/ips", directory + "/tuples", 5000, sets.subnets6, sets.ip6_ports))
+				return false;
+		}
+		return true;
+	};
 	// Large official subnet rule-sets (for example the Legiz RKN ASN list)
 	// can legitimately exceed the old 8 MiB aggregate transaction budget when
 	// combined in one section. Keep the replacement atomic, but allow the
@@ -2080,25 +2105,28 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	section_transaction_budget = 67108864;
 	try {
 		ok = nft_with_transaction(function() {
-			for (let name in [sets.subnets, sets.subnets6, sets.ip_ports, sets.ip6_ports])
-				if (!nft_write([ "nft", "flush", "set", "inet", table, name ]))
-					return false;
-			if (!nft_add_inline_ip_cidr_matchers(section_rule_condition_csv(section, "ip_cidr", "subnets"),
-				section_rule_ports_csv(section), table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
+			if (!flush_section_sets())
 				return false;
-			for (let input in inputs) {
-				if (input.kind == "plain") {
-					if (!nft_add_subnet_file_for_section(section, input.path, table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
-						return false;
-				}
-				else if (!nft_add_json_ruleset_subnets_for_section(section, input.path, input.label || "section rule set",
-					table, sets.subnets, sets.ip_ports, directory + "/ips", directory + "/tuples", 5000, sets.subnets6, sets.ip6_ports))
-					return false;
-			}
-			return true;
+			return populate_section_sets();
 		}, 67108864);
 	} catch (e) {
 		err_detail = trim("" + e);
+	}
+	// OpenWrt nftables may reject a single atomic flush+add transaction when
+	// the existing interval set already contains merged elements. Keep the
+	// normal atomic path first; on that kernel-specific failure, retry after
+	// flushing the four section-owned sets outside the transaction. The
+	// reload lock is held by the caller, and all inputs were validated before
+	// this point, so the retry cannot race another RouteX rebuild.
+	if (!ok) {
+		log_warn("Retrying section subnet replacement after nftables set-state conflict");
+		try {
+			ok = flush_section_sets() && nft_with_transaction(populate_section_sets, 67108864);
+		}
+		catch (e) {
+			err_detail = trim("" + e);
+			ok = false;
+		}
 	}
 	section_transaction_budget = null;
 	unlink_file(directory + "/ips");

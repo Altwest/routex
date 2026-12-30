@@ -2984,7 +2984,11 @@ function finish_section_nft_collection(section, collection, prepared) {
 		// Downloads do not hold the reload lock. Only publication needs to be
 		// serialized against a runtime table rebuild or retaining-list reload.
 		if (ok) {
-			locked = acquire_runtime_lock(RELOAD_LOCK_DIR, false);
+			// A due subscription update may already own the reload lock. Waiting
+			// here prevents the list update from abandoning the atomic nft
+			// replacement and keeping stale section sets. The lock helper has a
+			// bounded wait, so a genuinely stuck runtime still fails safely.
+			locked = acquire_runtime_lock(RELOAD_LOCK_DIR, true);
 			ok = locked;
 		}
 		if (ok) {
