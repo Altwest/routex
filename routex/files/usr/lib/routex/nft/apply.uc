@@ -1,6 +1,11 @@
 #!/usr/bin/env ucode
 
 let fs = require("fs");
+let nft_exec = require("nft.exec");
+let nft_set_builder = require("nft.set_builder");
+let nft_verify = require("nft.verify");
+let nft_section_replace = require("nft.section_replace");
+let nft_runtime_builder = require("nft.runtime_builder");
 let common = require("core.common");
 let core_ip = require("core.ip");
 let uci_core = require("core.uci");
@@ -102,20 +107,15 @@ function unlink_file(path) {
 }
 
 function shell_quote(value) {
-	return "'" + replace(as_string(value), /'/g, "'\\''") + "'";
+	return nft_exec.shell_quote(value);
 }
 
 function command_from_args(args) {
-	let parts = [];
-
-	for (let arg in args)
-		push(parts, shell_quote(arg));
-
-	return join(" ", parts);
+	return nft_exec.command_from_args(args);
 }
 
 function run_args(args) {
-	return system(command_from_args(args)) == 0;
+	return nft_exec.run_args(args);
 }
 
 function nft_with_transaction(build, limit) {
@@ -143,33 +143,15 @@ function nft_submit_script(script, publish) {
 }
 
 function run_args_quiet(args) {
-	return system(command_from_args(args) + " >/dev/null 2>&1") == 0;
+	return nft_exec.run_args_quiet(args);
 }
 
 function command_output_from_args(args) {
-	let pipe = fs.popen(command_from_args(args), "r");
-	if (!pipe)
-		return "";
-
-	let data = pipe.read("all");
-	let status = pipe.close();
-	if (status != 0 || data == null)
-		return "";
-
-	return as_string(data);
+	return nft_exec.command_output_from_args(args);
 }
 
 function command_output_quiet_from_args(args) {
-	let pipe = fs.popen(command_from_args(args) + " 2>/dev/null", "r");
-	if (!pipe)
-		return "";
-
-	let data = pipe.read("all");
-	let status = pipe.close();
-	if (status != 0 || data == null)
-		return "";
-
-	return as_string(data);
+	return nft_exec.command_output_quiet_from_args(args);
 }
 
 function byedpi_runtime_uid() {
@@ -474,27 +456,27 @@ function nft_create_set(table, name, definition) {
 }
 
 function nft_create_ipv4_set(table, name) {
-	return nft_create_set(table, name, "{ type ipv4_addr; flags interval; auto-merge; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.ipv4);
 }
 
 function nft_create_ipv6_set(table, name) {
-	return nft_create_set(table, name, "{ type ipv6_addr; flags interval; auto-merge; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.ipv6);
 }
 
 function nft_create_inet_service_set(table, name) {
-	return nft_create_set(table, name, "{ type inet_service; flags interval; auto-merge; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.inet_service);
 }
 
 function nft_create_ipv4_port_set(table, name) {
-	return nft_create_set(table, name, "{ type ipv4_addr . inet_service; flags interval; auto-merge; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.ipv4_port);
 }
 
 function nft_create_ipv6_port_set(table, name) {
-	return nft_create_set(table, name, "{ type ipv6_addr . inet_service; flags interval; auto-merge; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.ipv6_port);
 }
 
 function nft_create_ifname_set(table, name) {
-	return nft_create_set(table, name, "{ type ifname; flags interval; }");
+	return nft_create_set(table, name, nft_set_builder.SET_DEFINITIONS.ifname);
 }
 
 function nft_add_set_elements(table, set_name, elements) {
@@ -1764,24 +1746,17 @@ function nft_delete_table(table) {
 }
 
 function prepare_retained_destination_sets(table) {
-	let definitions = {};
-	for (let section in uci_sections("section")) {
-		if (!bool_option(section, "enabled", true) || !section_needs_priority_sets(section) || section_action(section) == "dns")
-			continue;
-		if (!rule_config.has_community_subnet_list(connections.community_lists_value(section)) &&
-			option(section, "remote_subnet_lists", "") == "" && connections.rule_sets_with_subnets_value(section) == "" &&
-			connections.active_custom_rulesets_value(section) == "" &&
-			!match(option(section, "domain_ip_lists", ""), /https?:\/\//))
-			continue;
-		let sets = section_priority_sets(section);
-		definitions[sets.subnets] = "{ type ipv4_addr; flags interval; auto-merge; }";
-		definitions[sets.subnets6] = "{ type ipv6_addr; flags interval; auto-merge; }";
-		definitions[sets.ip_ports] = "{ type ipv4_addr . inet_service; flags interval; auto-merge; }";
-		definitions[sets.ip6_ports] = "{ type ipv6_addr . inet_service; flags interval; auto-merge; }";
-	}
-	if (!length(keys(definitions)))
-		return false;
-	retained_destination_sets = require("nft.reload_sets").load(table, definitions);
+	retained_destination_sets = nft_runtime_builder.load_retained_sets(table, uci_sections("section"), {
+		should_retain: (section) => bool_option(section, "enabled", true) &&
+			section_needs_priority_sets(section) &&
+			section_action(section) != "dns" &&
+			(rule_config.has_community_subnet_list(connections.community_lists_value(section)) ||
+				option(section, "remote_subnet_lists", "") != "" ||
+				connections.rule_sets_with_subnets_value(section) != "" ||
+				connections.active_custom_rulesets_value(section) != "" ||
+				match(option(section, "domain_ip_lists", ""), /https?:\/\//) != null),
+		section_sets: section_priority_sets
+	});
 	return retained_destination_sets != null;
 }
 
@@ -1927,17 +1902,20 @@ function nft_populate_runtime_set_for_section(section, deferred_sections, table,
 	return true;
 }
 
-function nft_add_subnet_file_for_section(section, filepath, table, common_set, ip_port_set, chunk_size_text, common6_set, ip_port6_set) {
+function nft_add_subnet_file_to_sets(section, filepath, table, target_sets, chunk_size_text) {
 	let ports = section_rule_ports_csv(section);
-	let sets = section_priority_sets(section);
 
 	if (!section_needs_priority_sets(section))
 		return true;
 
 	if (ports != "")
-		return nft_add_file_chunks_to_family_sets(filepath, table, sets.ip_ports, sets.ip6_ports, "ip-port-from-ip", ports, chunk_size_text);
+		return nft_add_file_chunks_to_family_sets(filepath, table, target_sets.ip_ports, target_sets.ip6_ports, "ip-port-from-ip", ports, chunk_size_text);
 
-	return nft_add_file_chunks_to_family_sets(filepath, table, sets.subnets, sets.subnets6, "ips", "", chunk_size_text);
+	return nft_add_file_chunks_to_family_sets(filepath, table, target_sets.subnets, target_sets.subnets6, "ips", "", chunk_size_text);
+}
+
+function nft_add_subnet_file_for_section(section, filepath, table, common_set, ip_port_set, chunk_size_text, common6_set, ip_port6_set) {
+	return nft_add_subnet_file_to_sets(section, filepath, table, section_priority_sets(section), chunk_size_text);
 }
 
 function file_nonempty(path) {
@@ -1966,9 +1944,8 @@ function nft_add_extracted_ruleset_subnets(unscoped_path, scoped_path, label, ta
 	return true;
 }
 
-function nft_add_json_ruleset_subnets_for_section(section, json_path, label, table, common_set, ip_port_set, unscoped_path, scoped_path, chunk_size_text, common6_set, ip_port6_set) {
+function nft_add_json_ruleset_subnets_to_sets(section, json_path, label, table, target_sets, unscoped_path, scoped_path, chunk_size_text) {
 	let ports = section_rule_ports_csv(section);
-	let sets = section_priority_sets(section);
 
 	if (!section_needs_priority_sets(section))
 		return true;
@@ -1982,7 +1959,11 @@ function nft_add_json_ruleset_subnets_for_section(section, json_path, label, tab
 		section_transaction_budget == null ? null : {remaining: section_transaction_budget}
 	);
 
-	return nft_add_extracted_ruleset_subnets(unscoped_path, scoped_path, label, table, sets.subnets, sets.ip_ports, chunk_size_text, sets.subnets6, sets.ip6_ports);
+	return nft_add_extracted_ruleset_subnets(unscoped_path, scoped_path, label, table, target_sets.subnets, target_sets.ip_ports, chunk_size_text, target_sets.subnets6, target_sets.ip6_ports);
+}
+
+function nft_add_json_ruleset_subnets_for_section(section, json_path, label, table, common_set, ip_port_set, unscoped_path, scoped_path, chunk_size_text, common6_set, ip_port6_set) {
+	return nft_add_json_ruleset_subnets_to_sets(section, json_path, label, table, section_priority_sets(section), unscoped_path, scoped_path, chunk_size_text);
 }
 
 function nft_add_community_subnet_file_for_section(section, service, filepath, table, common_set, ip_port_set, interface_set, discord_set, mark, chunk_size_text, common6_set, ip_port6_set, discord6_set) {
@@ -2014,46 +1995,15 @@ function nft_add_community_subnet_file_for_fixture_section(fixture_path, section
 }
 
 function nft_section_source_rule_is_valid(rule, depth) {
-	if (type(rule) != "object" || depth > 64)
-		return false;
-	if (rule.ip_cidr != null) {
-		if (type(rule.ip_cidr) != "array" && type(rule.ip_cidr) != "string")
-			return false;
-		for (let value in (type(rule.ip_cidr) == "array" ? rule.ip_cidr : [rule.ip_cidr]))
-			if (type(value) != "string" || !nft_ip_or_cidr(value))
-				return false;
-	}
-	if (rule.rules != null) {
-		if (type(rule.rules) != "array")
-			return false;
-		for (let child in rule.rules)
-			if (!nft_section_source_rule_is_valid(child, depth + 1))
-				return false;
-	}
-	return true;
+	return nft_section_replace.source_rule_is_valid(rule, depth, nft_ip_or_cidr);
 }
 
 function nft_section_input_is_valid(input) {
-	if (type(input) != "object" || type(input.path) != "string" || input.path == "")
-		return false;
-	let info = fs.stat(input.path);
-	if (!info || info.type != "file" || info.size > 8388608)
-		return false;
-	if (input.kind == "source") {
-		let source = common_read_json_file(input.path);
-		if (type(source) != "object" || type(source.rules) != "array")
-			return false;
-		for (let rule in source.rules)
-			if (!nft_section_source_rule_is_valid(rule, 0))
-				return false;
-		return true;
-	}
-	if (input.kind != "plain")
-		return false;
-	for (let value in nft_trimmed_lines(input.path))
-		if (!nft_ip_or_cidr(value))
-			return false;
-	return true;
+	return nft_section_replace.input_is_valid(input, {
+		read_json_file: common_read_json_file,
+		trimmed_lines: nft_trimmed_lines,
+		ip_or_cidr: nft_ip_or_cidr
+	});
 }
 
 // The caller supplies every list contribution for this section. Flushing one
@@ -2062,88 +2012,80 @@ function nft_replace_section_subnets(section, manifest_path, table) {
 	if (!bool_option(section, "enabled", true) || section_action(section) == "dns" ||
 		!section_needs_priority_sets(section))
 		return true;
+	let sec_name = as_string(section[".name"] || "unknown");
 	let info = fs.stat(manifest_path);
-	if (!info || info.size > 131072 || !match(as_string(table), /^[a-zA-Z_][a-zA-Z0-9_]*$/))
+	if (!info || info.size > 131072 || !match(as_string(table), /^[a-zA-Z_][a-zA-Z0-9_]*$/)) {
+		log_fatal("Section subnet replacement failed: section=" + sec_name + " stage=input_validation reason=invalid_manifest_or_table; previous nft sets were kept");
 		return false;
+	}
 	let manifest = common_read_json_file(manifest_path);
 	let inputs = type(manifest) == "object" ? manifest.inputs : manifest;
-	if (type(inputs) != "array" || length(inputs) > 512)
+	if (type(inputs) != "array" || length(inputs) > 512) {
+		log_fatal("Section subnet replacement failed: section=" + sec_name + " stage=input_validation reason=invalid_manifest_inputs; previous nft sets were kept");
 		return false;
-	for (let input in inputs)
-		if (!nft_section_input_is_valid(input))
+	}
+	for (let input in inputs) {
+		if (!nft_section_input_is_valid(input)) {
+			log_fatal("Section subnet replacement failed: section=" + sec_name + " stage=input_validation reason=corrupt_or_empty_ruleset; previous nft sets were kept");
 			return false;
+		}
+	}
 
 	let directory = trim(command_output_from_args([ "mktemp", "-d", "/tmp/routex-section-nft.XXXXXX" ]));
-	if (directory == "")
+	if (directory == "") {
+		log_fatal("Section subnet replacement failed: section=" + sec_name + " stage=temp_dir reason=mktemp_failed; previous nft sets were kept");
 		return false;
-	let sets = section_priority_sets(section), ok = false, err_detail = "";
-	let flush_section_sets = function() {
-		for (let name in [sets.subnets, sets.subnets6, sets.ip_ports, sets.ip6_ports])
-			if (!run_args([ "nft", "flush", "set", "inet", table, name ]))
-				return false;
-		return true;
+	}
+	let sets = section_priority_sets(section);
+	let shadow_sets = nft_set_builder.make_shadow_sets(sets);
+
+	let create_shadow_sets = function(target_shadow) {
+		return nft_create_ipv4_set(table, target_shadow.subnets) &&
+			nft_create_ipv6_set(table, target_shadow.subnets6) &&
+			nft_create_ipv4_port_set(table, target_shadow.ip_ports) &&
+			nft_create_ipv6_port_set(table, target_shadow.ip6_ports);
 	};
-	let populate_section_sets = function() {
+	let populate_target_sets = function(target_sets) {
 		if (!nft_add_inline_ip_cidr_matchers(section_rule_condition_csv(section, "ip_cidr", "subnets"),
-				section_rule_ports_csv(section), table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
+				section_rule_ports_csv(section), table, target_sets.subnets, target_sets.ip_ports, 5000, target_sets.subnets6, target_sets.ip6_ports))
 			return false;
 		for (let input in inputs) {
 			if (input.kind == "plain") {
-				if (!nft_add_subnet_file_for_section(section, input.path, table, sets.subnets, sets.ip_ports, 5000, sets.subnets6, sets.ip6_ports))
+				if (!nft_add_subnet_file_to_sets(section, input.path, table, target_sets, 5000))
 					return false;
 			}
-			else if (!nft_add_json_ruleset_subnets_for_section(section, input.path, input.label || "section rule set",
-					table, sets.subnets, sets.ip_ports, directory + "/ips", directory + "/tuples", 5000, sets.subnets6, sets.ip6_ports))
+			else if (!nft_add_json_ruleset_subnets_to_sets(section, input.path, input.label || "section rule set",
+					table, target_sets, directory + "/ips", directory + "/tuples", 5000))
 				return false;
 		}
 		return true;
 	};
-	// Large official subnet rule-sets (for example the Legiz RKN ASN list)
-	// can legitimately exceed the old 8 MiB aggregate transaction budget when
-	// combined in one section. Keep the replacement atomic, but allow the
-	// complete generated nft transaction to reach 64 MiB.
+
+	// Delegate two-phase shadow staging and atomic commit_live_switch to nft.shadow_publish.
 	section_transaction_budget = 67108864;
-	try {
-		ok = nft_with_transaction(function() {
-			if (!flush_section_sets())
-				return false;
-			return populate_section_sets();
-		}, 67108864);
-	} catch (e) {
-		err_detail = trim("" + e);
-	}
-	// OpenWrt nftables may reject a single atomic flush+add transaction when
-	// the existing interval set already contains merged elements. Keep the
-	// normal atomic path first; on that kernel-specific failure, retry after
-	// flushing the four section-owned sets outside the transaction. The
-	// reload lock is held by the caller, and all inputs were validated before
-	// this point, so the retry cannot race another RouteX rebuild.
-	if (!ok) {
-		log_warn("Retrying section subnet replacement after nftables set-state conflict");
-		try {
-			ok = flush_section_sets() && nft_with_transaction(populate_section_sets, 67108864);
-		}
-		catch (e) {
-			err_detail = trim("" + e);
-			ok = false;
-		}
-	}
+	let result = nft_section_replace.publish_shadow({
+		table,
+		section_name: sec_name,
+		live_sets: sets,
+		shadow_sets,
+		budget: 67108864,
+		with_transaction: nft_with_transaction,
+		nft_write,
+		create_shadow_sets,
+		populate_target_sets,
+		log_warn
+	});
 	section_transaction_budget = null;
 	unlink_file(directory + "/ips");
 	unlink_file(directory + "/tuples");
 	fs.rmdir(directory);
-	if (!ok)
-		log_fatal("Section subnet replacement failed or exceeded the 64 MiB transaction limit; previous nft sets were kept" + (err_detail != "" ? (" (" + err_detail + ")") : ""));
-	return ok;
+	if (!result.ok)
+		log_fatal("Section subnet replacement failed: section=" + sec_name + " stage=" + result.stage + " reason=" + result.reason + "; previous nft sets were kept");
+	return result.ok;
 }
 
 function nft_section_config_signature(section) {
-	let result = {name: as_string(section[".name"])}, names = keys(section);
-	sort(names);
-	for (let name in names)
-		if (substr(name, 0, 1) != ".")
-			result[name] = section[name];
-	return sprintf("%J", result);
+	return nft_section_replace.section_config_signature(section);
 }
 
 function nft_replace_section_subnets_status(section, manifest_path, table) {
@@ -2156,14 +2098,11 @@ function nft_replace_section_subnets_status(section, manifest_path, table) {
 		return 1;
 	// Only a successful kernel inventory proves absence. EPERM/CLI failures
 	// must roll the JSON back instead of masquerading as stopped startup.
-	let inventory;
-	try { inventory = json(command_output_from_args([ "nft", "-j", "list", "tables" ])); }
-	catch (e) { return 1; }
-	if (type(inventory) != "object" || type(inventory.nftables) != "array")
+	let inventory = nft_verify.table_inventory();
+	if (inventory == null)
 		return 1;
-	for (let entry in inventory.nftables)
-		if (type(entry.table) == "object" && entry.table.family == "inet" && entry.table.name == table)
-			return nft_replace_section_subnets(section, manifest_path, table) ? 0 : 1;
+	if (nft_verify.table_present_in_inventory(inventory, table))
+		return nft_replace_section_subnets(section, manifest_path, table) ? 0 : 1;
 	return 2;
 }
 

@@ -4,6 +4,16 @@ let fs = require("fs");
 let ech_links = loadfile(replace(sourcepath(), /\/[^\/]+$/, "/ech.uc"))();
 let subscription_io = loadfile(replace(sourcepath(), /\/[^\/]+$/, "/io.uc"))();
 let subscription_bundle = loadfile(replace(sourcepath(), /\/[^\/]+$/, "/bundle.uc"))();
+let parser_base64 = require("subscription.parser_base64");
+let parser_validate = require("subscription.parser_validate");
+let parser_normalize = require("subscription.parser_normalize");
+let parser_vless = require("subscription.parser_vless");
+let parser_trojan = require("subscription.parser_trojan");
+let parser_ss = require("subscription.parser_ss");
+let parser_hysteria = require("subscription.parser_hysteria");
+let parser_wireguard = require("subscription.parser_wireguard");
+let parser_uri = require("subscription.parser_uri");
+let parser_result = require("subscription.parser_result");
 
 function as_string(value) {
 	return value == null ? "" : "" + value;
@@ -68,16 +78,7 @@ function starts_with(value, prefix) {
 }
 
 function is_supported_share_link(line) {
-	return starts_with(line, "ss://") ||
-		starts_with(line, "vmess://") ||
-		starts_with(line, "vless://") ||
-		starts_with(line, "trojan://") ||
-		starts_with(line, "hysteria2://") ||
-		starts_with(line, "hy2://") ||
-		starts_with(line, "socks://") ||
-		starts_with(line, "socks4://") ||
-		starts_with(line, "socks4a://") ||
-		starts_with(line, "socks5://");
+	return parser_uri.is_supported_scheme(line);
 }
 
 function split_csv(value) {
@@ -436,30 +437,7 @@ function write_json(value) {
 }
 
 function canonical_runtime_value(value) {
-	if (type(value) == "array") {
-		let result = [];
-		for (let item in value)
-			push(result, canonical_runtime_value(item));
-		return result;
-	}
-
-	if (type(value) == "object") {
-		let result = {};
-		let names = keys(value);
-		sort(names, function(a, b) {
-			return a < b ? -1 : (a > b ? 1 : 0);
-		});
-
-		for (let name in names) {
-			if (name == "share_link")
-				continue;
-			result[name] = canonical_runtime_value(value[name]);
-		}
-
-		return result;
-	}
-
-	return value;
+	return parser_normalize.canonical_runtime_value(value);
 }
 
 function runtime_outbounds_signature(path) {
@@ -489,39 +467,11 @@ function object_or_empty(value) {
 }
 
 function base64_decode(value) {
-	value = as_string(value);
-	if (index(value, "\n") >= 0 || index(value, "\r") >= 0 || index(value, "\t") >= 0 || index(value, " ") >= 0)
-		value = replace(value, /\s+/g, "");
-	if (index(value, "-") >= 0)
-		value = replace(value, /-/g, "+");
-	if (index(value, "_") >= 0)
-		value = replace(value, /_/g, "/");
-	if (value == "")
-		return null;
-
-	let remainder = length(value) % 4;
-	if (remainder == 1)
-		return null;
-	if (remainder > 1) {
-		for (let i = 0; i < 4 - remainder; i++)
-			value += "=";
-	}
-
-	return b64dec(value);
+	return parser_base64.base64_decode(value);
 }
 
 function urldecode(value) {
-	value = as_string(value);
-	if (index(value, "%") < 0 && index(value, "+") < 0)
-		return value;
-
-	if (index(value, "+") >= 0)
-		value = replace(value, /\+/g, " ");
-	if (index(value, "%") < 0)
-		return value;
-	return replace(value, /%([0-9A-Fa-f][0-9A-Fa-f])/g, function(all, hex_value) {
-		return chr(hex(hex_value));
-	});
+	return parser_base64.urldecode(value);
 }
 
 let fragment_prefix_decode_cache = {};
@@ -598,21 +548,7 @@ function parse_port_value(value) {
 }
 
 function parse_host_port(value) {
-	value = as_string(value);
-	if (length(value) > 0 && substr(value, length(value) - 1) == "/")
-		value = substr(value, 0, length(value) - 1);
-	if (starts_with(value, "[")) {
-		let m = match(value, /^\[([^\]]+)\]:(.+)$/);
-		return m ? [m[1], parse_port_value(m[2])] : ["", null];
-	}
-
-	let colon = rindex(value, ":");
-	if (colon < 0)
-		return ["", null];
-
-	let host = substr(value, 0, colon);
-	let port = substr(value, colon + 1);
-	return [host, parse_port_value(port)];
+	return parser_base64.parse_host_port(value);
 }
 
 function parse_url(url) {
@@ -806,129 +742,31 @@ function add_transport(url) {
 }
 
 function valid_port(port) {
-	let port_type = type(port);
-	return (port_type == "int" || port_type == "double") && port >= 1 && port <= 65535 && int(port) == port;
+	return parser_validate.valid_port(port);
 }
 
 function normalize_port_number(value) {
-	value = trim(value);
-	if (!is_integer_string(value))
-		return "";
-
-	let port = int(value, 10);
-	if (port < 1 || port > 65535)
-		return "";
-
-	return "" + port;
+	return parser_validate.normalize_port_number(value);
 }
 
 function parse_hysteria2_server_ports(value) {
-	value = as_string(value);
-	if (index(value, ",") < 0 && index(value, "-") < 0)
-		return null;
-
-	let result = [];
-	for (let entry in split(value, ",")) {
-		entry = trim(entry);
-		if (entry == "")
-			return null;
-
-		let dash = index(entry, "-");
-		if (dash >= 0) {
-			if (index(substr(entry, dash + 1), "-") >= 0)
-				return null;
-
-			let start = normalize_port_number(substr(entry, 0, dash));
-			let end = normalize_port_number(substr(entry, dash + 1));
-			if (start == "" || end == "" || int(start, 10) > int(end, 10))
-				return null;
-
-			push(result, start + ":" + end);
-		}
-		else {
-			let port = normalize_port_number(entry);
-			if (port == "")
-				return null;
-
-			push(result, port + ":" + port);
-		}
-	}
-
-	return length(result) > 0 ? result : null;
+	return parser_hysteria.parse_hysteria2_server_ports(value);
 }
 
 function normalize_vless_encryption(value) {
-	value = as_string(value);
-	return value != "" && value != "none" ? value : "";
+	return parser_validate.normalize_vless_encryption(value);
 }
 
 function vless_flow_supported(flow) {
-	return flow == null || flow == "" || flow == "xtls-rprx-vision";
+	return parser_validate.vless_flow_supported(flow);
 }
 
 function process_vless(raw, url) {
-	if (url.host == "" || !valid_port(url.port) || url.userinfo == "")
-		return null;
-
-	let flow = url.query.flow || "";
-	if (!vless_flow_supported(flow))
-		return null;
-
-	let packet_encoding = url.query.packetEncoding || "";
-	if (packet_encoding != "xudp" && packet_encoding != "packetaddr")
-		packet_encoding = "";
-	let encryption = normalize_vless_encryption(url.query.encryption || "");
-
-	let outbound = {
-		type: "vless",
-		tag: url.fragment != "" ? url.fragment : (url.host + ":" + url.port),
-		share_link: raw,
-		server: url.host,
-		server_port: url.port,
-		uuid: url.userinfo
-	};
-	if (encryption != "")
-		outbound.encryption = encryption;
-	if (flow != "")
-		outbound.flow = flow;
-	if (packet_encoding != "")
-		outbound.packet_encoding = packet_encoding;
-
-	let tls_result = add_tls(url, url.query.security || "", false);
-	if (!tls_result[1])
-		return null;
-	if (tls_result[0])
-		outbound.tls = tls_result[0];
-
-	let transport = add_transport(url);
-	if (transport)
-		outbound.transport = transport;
-	return outbound;
+	return parser_vless.parse_vless(raw, url, { add_tls, add_transport, allow_insecure: allow_insecure_tls_enabled() });
 }
 
 function process_trojan(raw, url) {
-	if (url.host == "" || !valid_port(url.port) || url.userinfo == "")
-		return null;
-
-	let outbound = {
-		type: "trojan",
-		tag: url.fragment != "" ? url.fragment : (url.host + ":" + url.port),
-		share_link: raw,
-		server: url.host,
-		server_port: url.port,
-		password: url.userinfo
-	};
-
-	let tls_result = add_tls(url, url.query.security || "", true);
-	if (!tls_result[1])
-		return null;
-	if (tls_result[0])
-		outbound.tls = tls_result[0];
-
-	let transport = add_transport(url);
-	if (transport)
-		outbound.transport = transport;
-	return outbound;
+	return parser_trojan.parse_trojan(raw, url, { add_tls, add_transport, allow_insecure: allow_insecure_tls_enabled() });
 }
 
 function process_socks(raw, url) {
@@ -966,142 +804,12 @@ function process_socks(raw, url) {
 	return outbound;
 }
 
-function is_shadowsocks_userinfo_format(value) {
-	if (type(value) != "string")
-		return false;
-	let first = index(value, ":");
-	if (first <= 0 || first >= length(value) - 1)
-		return false;
-	let rest = substr(value, first + 1);
-	let second = index(rest, ":");
-	return second < 0 || index(substr(rest, second + 1), ":") < 0;
-}
-
 function process_shadowsocks(raw) {
-	if (!starts_with(raw, "ss://"))
-		return null;
-
-	let body = substr(raw, 5);
-	let fragment = "";
-	let hash_pos = index(body, "#");
-	if (hash_pos >= 0) {
-		fragment = urldecode(substr(body, hash_pos + 1));
-		body = substr(body, 0, hash_pos);
-	}
-
-	let query = "";
-	let question_pos = index(body, "?");
-	if (question_pos >= 0) {
-		query = substr(body, question_pos + 1);
-		body = substr(body, 0, question_pos);
-	}
-
-	let userinfo, hostport;
-	let at_pos = rindex(body, "@");
-	if (at_pos >= 0) {
-		userinfo = substr(body, 0, at_pos);
-		hostport = substr(body, at_pos + 1);
-	}
-	else {
-		let decoded = base64_decode(body);
-		if (!decoded)
-			return null;
-		at_pos = rindex(decoded, "@");
-		if (at_pos < 0)
-			return null;
-		userinfo = substr(decoded, 0, at_pos);
-		hostport = substr(decoded, at_pos + 1);
-	}
-
-	userinfo = urldecode(userinfo);
-	if (!is_shadowsocks_userinfo_format(userinfo)) {
-		let decoded = base64_decode(userinfo);
-		if (!decoded)
-			return null;
-		userinfo = decoded;
-	}
-
-	let cred_colon = index(userinfo, ":");
-	let host_port = parse_host_port(hostport);
-	if (cred_colon <= 0)
-		return null;
-	let method = substr(userinfo, 0, cred_colon);
-	let password = substr(userinfo, cred_colon + 1);
-	if (method == "" || method == "ss" || password == "" || host_port[0] == "" || !valid_port(host_port[1]))
-		return null;
-
-	let params = parse_query(query);
-	let plugin = params.plugin || "";
-	let plugin_opts = params["plugin-opts"] || "";
-	if (plugin != "" && plugin_opts == "") {
-		let parsed_plugin = match(plugin, /^([^;]+);(.*)$/);
-		if (parsed_plugin) {
-			plugin = parsed_plugin[1];
-			plugin_opts = parsed_plugin[2];
-		}
-	}
-
-	let outbound = {
-		type: "shadowsocks",
-		tag: fragment != "" ? fragment : (host_port[0] + ":" + host_port[1]),
-		share_link: raw,
-		server: host_port[0],
-		server_port: host_port[1],
-		method: method,
-		password: password
-	};
-	if (plugin != "")
-		outbound.plugin = plugin;
-	if (plugin_opts != "")
-		outbound.plugin_opts = plugin_opts;
-	return outbound;
+	return parser_ss.parse_shadowsocks(raw);
 }
 
 function process_hysteria2(raw, url) {
-	let mport = trim(as_string(url.query.mport || ""));
-	let port_value = mport != "" ? mport : url.port;
-	let server_ports = parse_hysteria2_server_ports(port_value);
-	let server_port = normalize_port_number(as_string(port_value));
-	if (url.host == "" || (server_ports == null && server_port == "") || url.userinfo == "")
-		return null;
-
-	let password = url.userinfo;
-	if (password == "")
-		return null;
-
-	let tls = { enabled: true };
-	if ((url.query.sni || "") != "")
-		tls.server_name = url.query.sni;
-	if (is_true(url.query.allowInsecure || url.query.insecure) && allow_insecure_tls_enabled())
-		tls.insecure = true;
-	if ((url.query.alpn || "") != "")
-		tls.alpn = split_csv(url.query.alpn);
-
-	let outbound = {
-		type: "hysteria2",
-		tag: url.fragment != "" ? url.fragment : (url.host + ":" + as_string(port_value)),
-		share_link: raw,
-		server: url.host,
-		password: password,
-		tls: tls
-	};
-	if (server_ports != null)
-		outbound.server_ports = server_ports;
-	else
-		outbound.server_port = int(server_port, 10);
-
-	if ((url.query.network || "") != "")
-		outbound.network = url.query.network;
-	if (is_integer_string(url.query.upmbps || ""))
-		outbound.up_mbps = int(url.query.upmbps);
-	if (is_integer_string(url.query.downmbps || ""))
-		outbound.down_mbps = int(url.query.downmbps);
-	if ((url.query.obfs || "") != "" && url.query.obfs != "none") {
-		outbound.obfs = { type: url.query.obfs };
-		if ((url.query["obfs-password"] || "") != "")
-			outbound.obfs.password = url.query["obfs-password"];
-	}
-	return outbound;
+	return parser_hysteria.parse_hysteria2(raw, url, { allow_insecure: allow_insecure_tls_enabled() });
 }
 
 function string_value(value) {
@@ -1229,6 +937,10 @@ function parse_share_link(line) {
 		outbound = process_trojan(line, url);
 	else if (url.scheme == "hysteria2" || url.scheme == "hy2")
 		outbound = process_hysteria2(line, url);
+	else if (url.scheme == "tuic")
+		outbound = parser_hysteria.parse_tuic(line, url, { allow_insecure: allow_insecure_tls_enabled() });
+	else if (url.scheme == "wireguard" || url.scheme == "wg" || url.scheme == "awg")
+		outbound = parser_wireguard.parse_wireguard(line, url);
 	else if (match(url.scheme, /^socks/) && !ech.present)
 		outbound = process_socks(line, url);
 	if (outbound != null && ech.present) {

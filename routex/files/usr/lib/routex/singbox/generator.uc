@@ -21,6 +21,16 @@ let rule_config = require("config.rule");
 let connections = require("config.connections");
 let subscription_share_link = require("subscription.share_link");
 let ech_links = require("subscription.ech");
+let core_capabilities = require("singbox.core_capabilities");
+let json_renderer = require("singbox.json_renderer");
+let generator_model = require("singbox.model");
+let fakeip_generator = require("singbox.fakeip_generator");
+let dns_generator = require("singbox.dns_generator");
+let inbound_generator = require("singbox.inbound_generator");
+let ruleset_generator = require("singbox.ruleset_generator");
+let route_generator = require("singbox.route_generator");
+let outbound_generator = require("singbox.outbound_generator");
+let config_verify = require("singbox.config_verify");
 let uci = null;
 let fixture_uci_data = null;
 let runtime_settings_cache = null;
@@ -58,62 +68,27 @@ let url_query_params = runtime_url.query_params;
 const CONFIG_NAME = "routex";
 
 function is_tachyon_core_version(value) {
-	let raw = as_string(value);
-	let variant_file = getenv("SB_VARIANT_STATE_FILE") || "/etc/routex/sing-box-variant";
-	return index(raw, "tachyon") >= 0 || trim(as_string(fs.readfile(variant_file) || "")) == "tachyon-core";
+	return core_capabilities.is_tachyon_core_version(value);
 }
 
 function sing_box_uses_legacy_independent_cache(value) {
-	let raw = as_string(value);
-	if (is_tachyon_core_version(raw))
-		return false;
-
-	let matched = match(raw, /^([0-9]+)[.]([0-9]+)/);
-	if (matched == null)
-		return true;
-
-	let major = int(matched[1], 10);
-	let minor = int(matched[2], 10);
-	return major < 1 || (major == 1 && minor < 14);
+	return core_capabilities.sing_box_uses_legacy_independent_cache(value);
 }
 
 function parent_dir(path) {
-	path = as_string(path);
-	let slash = rindex(path, "/");
-	return slash <= 0 ? "" : substr(path, 0, slash);
+	return json_renderer.parent_dir(path);
 }
 
 function ensure_dir(path) {
-	path = as_string(path);
-	if (path == "" || path == "/")
-		return true;
-	if (fs.stat(path) != null)
-		return true;
-
-	let parent = parent_dir(path);
-	if (parent != "" && !ensure_dir(parent))
-		return false;
-
-	return fs.mkdir(path, 0755) || fs.stat(path) != null;
+	return json_renderer.ensure_dir(path);
 }
 
 function ensure_parent_dir(path) {
-	return ensure_dir(parent_dir(path));
+	return json_renderer.ensure_parent_dir(path);
 }
 
 function atomic_write_json_file(path, value) {
-	let stamp = clock();
-	let tmp_path = sprintf("%s.%d.%d.tmp", path, stamp[0], stamp[1]);
-
-	if (!ensure_parent_dir(path))
-		return false;
-	if (!write_json_file(tmp_path, value))
-		return false;
-	if (!fs.rename(tmp_path, path)) {
-		fs.unlink(tmp_path);
-		return false;
-	}
-	return true;
+	return json_renderer.atomic_write_json_file(path, value);
 }
 
 function fixture_section_list(type_name) {
@@ -662,29 +637,11 @@ function warn_skipped_subscription_outbound(section_name, outbound, reason) {
 }
 
 function normalize_outbound_routing_mark(outbound) {
-	if (type(outbound) != "object" || !("routing_mark" in outbound))
-		return { ok: true };
-	let raw = outbound.routing_mark;
-	if (raw == null || trim(as_string(raw)) == "") {
-		delete outbound.routing_mark;
-		return { ok: true };
-	}
-	let parsed = common.parse_routing_mark(raw);
-	if (parsed == null)
-		return { ok: false, error: "invalid routing_mark '" + as_string(raw) + "'" };
-	outbound.routing_mark = parsed;
-	return { ok: true };
+	return outbound_generator.normalize_outbound_routing_mark(outbound);
 }
 
 function outbound_vless_encryption_compatible(outbound) {
-	if (type(outbound) != "object" || lc(as_string(outbound.type || "")) != "vless")
-		return true;
-	let enc = trim(as_string(outbound.encryption || ""));
-	if (enc == "" || lc(enc) == "none")
-		return true;
-	// Standard upstream sing-box 1.13.x does not accept VLESS encryption field;
-	// tachyon-core and sing-box-extended handle valid PQ encryption strings.
-	return runtime_supports_xhttp || is_tachyon_core_version(runtime_sing_box_version);
+	return core_capabilities.outbound_vless_encryption_compatible(outbound, runtime_supports_xhttp, runtime_sing_box_version);
 }
 
 function compatible_subscription_outbounds(outbounds, section_name) {
@@ -754,30 +711,7 @@ function compatible_subscription_outbounds(outbounds, section_name) {
 }
 
 function copy_subscription_outbound(outbound, new_tag) {
-	let copy = {};
-	for (let key, value in outbound) {
-		if (key != "tag" && key != "remark" && key != "share_link" &&
-			key != "__routex_hidden" && key != "__routex_allow_group" && value != null)
-			copy[key] = common.strip_null_fields(value);
-	}
-	if (lc(as_string(copy.type || "")) == "vless" && ("encryption" in copy)) {
-		let enc = lc(trim(as_string(copy.encryption)));
-		if (enc == "" || enc == "none")
-			delete copy.encryption;
-	}
-	normalize_outbound_routing_mark(copy);
-	if (as_string(copy.type || "") == "hysteria2" &&
-		type(copy.tls) == "object" &&
-		copy.tls.utls != null) {
-		let tls = {};
-		for (let key, value in copy.tls) {
-			if (key != "utls")
-				tls[key] = value;
-		}
-		copy.tls = tls;
-	}
-	copy.tag = new_tag;
-	return copy;
+	return outbound_generator.copy_subscription_outbound(outbound, new_tag);
 }
 
 function string_array_contains(values, needle) {
@@ -2672,58 +2606,11 @@ function add_source_dns_matchers(rule, source_ip_cidr) {
 }
 
 function add_source_aware_bypass_dns_rules(config, matchers, rewrite_ttl) {
-	let non_fakeip_answer = {
-		ip_cidr: [ runtime_constants.FAKEIP_INET4_RANGE, runtime_constants.FAKEIP_INET6_RANGE ],
-		invert: true
-	};
-
-	if (sing_box_uses_legacy_independent_cache(runtime_sing_box_version)) {
-		push_dns_matcher_rule(config, {
-			type: "logical",
-			mode: "and",
-			rules: [ copy_dns_matchers(matchers), non_fakeip_answer ],
-			action: "route",
-			server: runtime_constants.DNSMASQ_DNS_SERVER_TAG,
-			rewrite_ttl
-		});
-	}
-	else {
-		// sing-box 1.14+ rejects legacy address filters: evaluate dnsmasq first, then match its response.
-		let evaluate = copy_dns_matchers(matchers);
-		evaluate.action = "evaluate";
-		evaluate.server = runtime_constants.DNSMASQ_DNS_SERVER_TAG;
-		evaluate.rewrite_ttl = rewrite_ttl;
-		push_dns_matcher_rule(config, evaluate);
-
-		non_fakeip_answer.match_response = true;
-		push_dns_matcher_rule(config, {
-			type: "logical",
-			mode: "and",
-			rules: [ copy_dns_matchers(matchers), non_fakeip_answer ],
-			action: "respond"
-		});
-	}
-
-	let fallback = copy_dns_matchers(matchers);
-	fallback.action = "route";
-	fallback.server = runtime_constants.DNS_SERVER_TAG;
-	fallback.query_type = [ "A", "AAAA" ];
-	fallback.rewrite_ttl = rewrite_ttl;
-	push_dns_matcher_rule(config, fallback);
+	dns_generator.add_source_aware_bypass_dns_rules(config, matchers, rewrite_ttl, runtime_sing_box_version);
 }
 
 function ruleset_has_address_matchers(value) {
-	if (type(value) == "array") {
-		for (let item in value)
-			if (ruleset_has_address_matchers(item))
-				return true;
-	}
-	else if (type(value) == "object") {
-		if (value.ip_cidr != null || value.ip_is_private != null)
-			return true;
-		return ruleset_has_address_matchers(value.rules);
-	}
-	return false;
+	return ruleset_generator.ruleset_has_address_matchers(value);
 }
 
 function dns_ruleset_needs_response(config, tag_name) {
@@ -3540,6 +3427,12 @@ function generate_config(output_path, service_address, mwan3_active, supports_xh
 	}
 	let origins = provenance.extract(config);
 	strip_internal_fields(config);
+	let verification = config_verify.verify_config(config, {
+		sing_box_version: runtime_sing_box_version,
+		supports_xhttp: runtime_supports_xhttp
+	});
+	if (!verification.ok)
+		runtime_generate_unsupported("generated configuration failed verification: " + join(", ", verification.errors));
 	if (!write_json_file(output_path, config)) {
 		warn("failed to write ", output_path, "\n");
 		exit(1);

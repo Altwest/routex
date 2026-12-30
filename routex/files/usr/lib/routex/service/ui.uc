@@ -1131,6 +1131,14 @@ function current_ui_state_json() {
 	else if (active_action == "reload")
 		routex_status = "reloading";
 
+	let list_diag_summary = null;
+	try {
+		list_diag_summary = require("service.list_diagnostics").ui_summary();
+	}
+	catch (e) {
+		list_diag_summary = null;
+	}
+
 	write_json({
 		service: {
 			routex: {
@@ -1147,7 +1155,8 @@ function current_ui_state_json() {
 			}
 		},
 		capabilities,
-		actions: action_state_from_dirs()
+		actions: action_state_from_dirs(),
+		list_diagnostics: list_diag_summary
 	});
 }
 

@@ -3,6 +3,12 @@
 let fs = require("fs");
 let uci_core = require("core.uci");
 let connections = require("config.connections");
+let update_lock = require("components.update_lock");
+let update_retry = require("components.update_retry");
+let update_scheduler = require("components.update_scheduler");
+let list_update_mod = require("components.list_update");
+let subscription_update_mod = require("components.subscription_update");
+let component_update_mod = require("components.component_update");
 const CONFIG_NAME = getenv("ROUTEX_CONFIG_NAME") || "routex";
 const LIB_DIR = getenv("ROUTEX_LIB") || "/usr/lib/routex";
 const BIN_PATH = getenv("ROUTEX_BIN") || "/usr/bin/routex";
@@ -354,8 +360,7 @@ function owner_pid() {
 }
 
 function runtime_pid_running(pid) {
-	pid = as_string(pid);
-	return match(pid, /^[0-9]+$/) != null && command_success_from_args([ "kill", "-0", pid ]);
+	return update_lock.runtime_pid_running(pid);
 }
 
 function whitespace_items(value) {
@@ -421,40 +426,19 @@ function service_state_success(args) {
 }
 
 function acquire_runtime_lock(lock_dir, wait) {
-	return service_state_success([
-		wait ? "acquire-runtime-dir-lock-wait" : "acquire-runtime-dir-lock",
-		lock_dir,
-		owner_pid(),
-		"300"
-	]);
+	return update_lock.acquire_runtime_lock(LIB_DIR, lock_dir, wait, owner_pid(), "300");
 }
 
 function release_runtime_lock(lock_dir) {
-	service_state_success([ "release-runtime-dir-lock", lock_dir ]);
+	update_lock.release_runtime_lock(LIB_DIR, lock_dir);
 }
 
 function unsigned_number(value) {
-	value = as_string(value);
-	if (value == "" || match(value, /[^0-9]/) != null)
-		return null;
-	return int(value);
+	return update_scheduler.unsigned_number(value);
 }
 
 function update_due_status(now_value, last_run_value, interval_value) {
-	let now = unsigned_number(now_value);
-	let interval = unsigned_number(interval_value);
-
-	if (now == null || interval == null || interval <= 0)
-		return 2;
-
-	let last_run = unsigned_number(last_run_value);
-	if (last_run == null)
-		last_run = 0;
-
-	if (last_run > 0 && now - last_run < interval)
-		return 1;
-
-	return 0;
+	return update_scheduler.update_due_status(now_value, last_run_value, interval_value);
 }
 
 function update_is_due(now_value, last_run_value, interval_value) {
@@ -462,37 +446,7 @@ function update_is_due(now_value, last_run_value, interval_value) {
 }
 
 function duration_to_seconds_value(value) {
-	let rest = as_string(value);
-	if (rest == "")
-		return null;
-
-	let total = 0.0;
-	let multipliers = {
-		ns: 0.000000001,
-		us: 0.000001,
-		ms: 0.001,
-		s: 1,
-		m: 60,
-		h: 3600,
-		d: 86400
-	};
-
-	while (rest != "") {
-		let matched = match(rest, /^([0-9]+(\.[0-9]+)?)(ns|us|ms|s|m|h|d)/);
-		if (!matched)
-			return null;
-
-		let token = as_string(matched[0]);
-		let amount = matched[1] * 1;
-		let unit = matched[3];
-		total = total + amount * multipliers[unit];
-		rest = substr(rest, length(token));
-	}
-
-	if (total <= 0)
-		return null;
-
-	return int(total + 0.5);
+	return update_scheduler.duration_to_seconds_value(value);
 }
 
 function duration_to_seconds(value) {
@@ -504,27 +458,7 @@ function duration_to_seconds(value) {
 }
 
 function due_check_cron_schedule_text(value) {
-	let seconds = arg_number(value);
-
-	if (seconds <= 60)
-		return "* * * * *";
-
-	if (seconds % 86400 == 0)
-		return "0 0 * * *";
-
-	if (seconds % 3600 == 0) {
-		let hours = seconds / 3600;
-		if (hours >= 1 && hours <= 23)
-			return hours == 1 ? "0 * * * *" : "0 */" + hours + " * * *";
-	}
-
-	if (seconds % 60 == 0) {
-		let minutes = seconds / 60;
-		if (minutes >= 1 && minutes <= 59)
-			return minutes == 1 ? "* * * * *" : "*/" + minutes + " * * * *";
-	}
-
-	return "* * * * *";
+	return update_scheduler.due_check_cron_schedule_text(value);
 }
 
 function due_check_cron_schedule(value) {
@@ -659,35 +593,11 @@ function section_is_subscription_proxy(section) {
 }
 
 function line_contains_any_marker(line, markers) {
-	line = as_string(line);
-	for (let marker in markers) {
-		marker = as_string(marker);
-		if (marker != "" && index(line, marker) >= 0)
-			return true;
-	}
-
-	return false;
+	return update_scheduler.line_contains_any_marker(line, markers);
 }
 
 function filter_cron_markers_text(data, markers) {
-	data = as_string(data);
-	if (data == "")
-		return "";
-
-	let lines = split(data, "\n");
-	let has_trailing_newline = substr(data, length(data) - 1) == "\n";
-	let result = "";
-
-	for (let i = 0; i < length(lines); i++) {
-		let line = as_string(lines[i]);
-		if (i == length(lines) - 1 && has_trailing_newline && line == "")
-			continue;
-		if (line_contains_any_marker(line, markers))
-			continue;
-		result += line + "\n";
-	}
-
-	return result;
+	return update_scheduler.filter_cron_markers_text(data, markers);
 }
 
 function filter_cron_markers(markers) {
@@ -966,19 +876,11 @@ function subscription_running_job_state(section, source_index, started_at) {
 }
 
 function job_started_at_within_grace(value, now, grace_seconds) {
-	let started_at = arg_number(value);
-	now = arg_number(now);
-	grace_seconds = arg_number(grace_seconds);
-
-	if (started_at <= 0 || now <= 0)
-		return false;
-
-	return now - started_at < grace_seconds;
+	return component_update_mod.job_started_at_within_grace(value, now, grace_seconds);
 }
 
 function job_pid_valid(pid) {
-	pid = as_string(pid);
-	return pid != "" && match(pid, /^[0-9]+$/) != null;
+	return component_update_mod.job_pid_valid(pid);
 }
 
 function set_subscription_running_job_pid(path, pid) {
@@ -2959,18 +2861,7 @@ function log_list_refresh_failure(event) {
 }
 
 function run_list_update_stage(stage, sections, settings, operation) {
-	let ok = true;
-	for (let section in sections) {
-		let reason = "operation_failed", passed = false;
-		try { passed = operation(section, settings); }
-		catch (e) { reason = "internal_error"; }
-		if (!passed) {
-			log_message("Lists update stage failed: section=" + section_name(section) +
-				" stage=" + stage + " reason=" + reason, "warn");
-			ok = false;
-		}
-	}
-	return ok;
+	return list_update_mod.run_list_update_stage(stage, sections, settings, operation, log_message, section_name);
 }
 
 function finish_section_nft_collection(section, collection, prepared) {
@@ -3110,34 +3001,23 @@ function update_section_subnet_lists(section, settings) {
 
 function list_update_pass() {
 	let settings = uci_settings();
-	let proxy_address = service_proxy_address(settings, "lists");
-	if (!dns_probe_passed(proxy_address)) {
-		log_message("Lists update failed: stage=dns_probe reason=dns_unavailable; no list changes attempted", "error");
-		return false;
-	}
-	github_probe(proxy_address);
-
-	log_message("Downloading and processing lists", "info");
 	let sections = uci_sections("section");
-	let ok = true;
-
+	let proxy_address = service_proxy_address(settings, "lists");
 	let startup_cache = require("singbox.ruleset_cache");
 	let current_config = read_json_file(option(settings, "config_path", "/etc/sing-box/config.json"));
-	if (type(current_config) == "object" && !startup_cache.refresh(current_config, proxy_address, log_list_refresh_failure))
-		ok = false;
-
-	if (!run_list_update_stage("section_subnets", sections, settings, update_section_subnet_lists))
-		ok = false;
-
-	if (ok) {
-		write_list_update_timestamp(now_seconds());
-		log_message("Lists update completed successfully", "info");
-	}
-	else {
-		log_message("Lists update failed; see list and stage warnings above", "error");
-	}
-
-	return ok;
+	return list_update_mod.run_list_update_pass({
+		settings,
+		sections,
+		proxy_address,
+		current_config,
+		dns_probe_passed,
+		github_probe,
+		refresh_startup_cache: (cfg, proxy) => startup_cache.refresh(cfg, proxy, log_list_refresh_failure),
+		update_section_subnet_lists,
+		write_timestamp: () => write_list_update_timestamp(now_seconds()),
+		log_message,
+		helpers: { bool_option, section_name, list_option_values }
+	});
 }
 
 function list_update() {
@@ -3520,14 +3400,7 @@ function write_queued_subscription_done(key, token, ok) {
 }
 
 function list_pending_subscription_queue_keys() {
-	let keys_list = [];
-	if (fs.stat(SUBSCRIPTION_UPDATE_QUEUE_DIR) == null)
-		return keys_list;
-	for (let name in sort(fs.lsdir(SUBSCRIPTION_UPDATE_QUEUE_DIR) || [])) {
-		if (length(name) > 9 && substr(name, length(name) - 9) == ".req.json")
-			push(keys_list, substr(name, 0, length(name) - 9));
-	}
-	return keys_list;
+	return subscription_update_mod.list_pending_subscription_queue_keys(SUBSCRIPTION_UPDATE_QUEUE_DIR);
 }
 
 function drain_queued_subscription_updates_locked() {

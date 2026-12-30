@@ -2,6 +2,7 @@
 
 let fs = require("fs");
 let runtime_dir_lock = require("service.runtime_dir_lock");
+let resource_mgr = require("service.resource_manager");
 let uci_core = require("core.uci");
 let netstat = require("core.netstat");
 let rule_config = require("config.rule");
@@ -283,24 +284,63 @@ function pid_alive(pid) {
 	return match(pid, /^[0-9]+$/) != null && command_success_from_args([ "kill", "-0", pid ]);
 }
 
-function release_runtime_dir_lock(lock_dir) {
-	runtime_dir_lock.release(as_string(lock_dir));
+function release_runtime_dir_lock(lock_dir, expected_pid) {
+	runtime_dir_lock.release(as_string(lock_dir), expected_pid);
 }
 
-function acquire_runtime_dir_lock(lock_dir, owner_pid) {
-	return runtime_dir_lock.acquire(as_string(lock_dir), as_string(owner_pid));
+function acquire_runtime_dir_lock(lock_dir, owner_pid, operation, owner, stage, generation_id) {
+	let opts = {
+		operation: as_string(operation || getenv("ROUTEX_LOCK_OPERATION") || "runtime"),
+		owner: as_string(owner || getenv("ROUTEX_LOCK_OWNER") || "routex"),
+		stage: as_string(stage || getenv("ROUTEX_LOCK_STAGE") || "active"),
+		generation_id: as_string(generation_id || getenv("ROUTEX_LOCK_GENERATION_ID") || "")
+	};
+	return runtime_dir_lock.acquire(as_string(lock_dir), as_string(owner_pid), opts);
 }
 
-function acquire_runtime_dir_lock_wait(lock_dir, owner_pid, timeout) {
+function acquire_runtime_dir_lock_wait(lock_dir, owner_pid, timeout, operation, owner, stage, generation_id) {
 	let timeout_text = as_string(timeout == null ? "300" : timeout);
 	timeout = numeric_text(timeout_text) ? int(timeout_text, 10) : 300;
 	let start = int(current_epoch(), 10) || 0;
+	let waited = false;
+	let last_holder = null;
 
-	while (!acquire_runtime_dir_lock(lock_dir, owner_pid)) {
+	while (!acquire_runtime_dir_lock(lock_dir, owner_pid, operation, owner, stage, generation_id)) {
+		waited = true;
+		last_holder = runtime_dir_lock.inspect(as_string(lock_dir));
 		let now = int(current_epoch(), 10) || start;
-		if (now - start >= timeout)
+		if (now - start >= timeout) {
+			let holder_pid = (last_holder && last_holder.meta) ? as_string(last_holder.meta.pid || "unknown") : "unknown";
+			let holder_op = (last_holder && last_holder.meta) ? as_string(last_holder.meta.operation || "unknown") : "unknown";
+			let holder_owner = (last_holder && last_holder.meta) ? as_string(last_holder.meta.owner || "unknown") : "unknown";
+			let detail = sprintf("lock_dir=%s holder_pid=%s holder_owner=%s holder_op=%s waited=%ds",
+				as_string(lock_dir), holder_pid, holder_owner, holder_op, now - start);
+			command_success_from_args([ "logger", "-t", "routex", "[error] Lock wait timeout: " + detail ]);
+			try {
+				require("service.list_diagnostics").record_error({
+					component: as_string(operation || "lists"),
+					section: "global",
+					stage: "lock_wait",
+					attempt: 1,
+					exit_code: 2,
+					reason: "lock_timeout",
+					rollback: "not_needed",
+					generation_id: as_string(generation_id || ""),
+					stderr: detail,
+					emit_log: false
+				});
+			}
+			catch (e) {}
 			return false;
-		command_success_from_args([ "sleep", "2" ]);
+		}
+		command_success_from_args([ "sleep", "1" ]);
+	}
+
+	if (waited) {
+		let elapsed = (int(current_epoch(), 10) || start) - start;
+		let prev_pid = (last_holder && last_holder.meta) ? as_string(last_holder.meta.pid || "unknown") : "unknown";
+		command_success_from_args([ "logger", "-t", "routex",
+			sprintf("[info] Acquired lock after waiting %ds: lock_dir=%s previous_holder_pid=%s", elapsed, as_string(lock_dir), prev_pid) ]);
 	}
 
 	return true;
@@ -1852,11 +1892,11 @@ else if (mode == "consume-pending-reload")
 else if (mode == "run-pending-reload-if-requested")
 	run_pending_reload_if_requested(ARGV[1], ARGV[2]);
 else if (mode == "acquire-runtime-dir-lock")
-	exit(acquire_runtime_dir_lock(ARGV[1], ARGV[2]) ? 0 : 1);
+	exit(acquire_runtime_dir_lock(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6]) ? 0 : 1);
 else if (mode == "acquire-runtime-dir-lock-wait")
-	exit(acquire_runtime_dir_lock_wait(ARGV[1], ARGV[2], ARGV[3]) ? 0 : 1);
+	exit(acquire_runtime_dir_lock_wait(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7]) ? 0 : 1);
 else if (mode == "release-runtime-dir-lock")
-	release_runtime_dir_lock(ARGV[1]);
+	release_runtime_dir_lock(ARGV[1], ARGV[2]);
 else if (mode == "reload-sing-box-runtime")
 	reload_sing_box_runtime(ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]);
 else if (mode == "hup-sing-box-runtime")
@@ -2073,6 +2113,23 @@ else if (mode == "has-nft-list-update-sources")
 	exit(has_nft_list_update_sources_from_sections(uci_sections("section")) ? 0 : 1);
 else if (mode == "has-nft-list-update-sources-fixture")
 	exit(has_nft_list_update_sources_from_sections(fixture_sections(ARGV[1])) ? 0 : 1);
+else if (mode == "resource-cleanup") {
+	let opts = ARGV[1] ? json(ARGV[1]) : {
+		cache_dir: "/etc/routex/subscription-cache",
+		temp_dir: "/tmp/sing-box",
+		lock_dir: "/var/run/routex",
+		gen_dir: "/var/run/routex/generations",
+		log_dir: "/var/run/routex/logs"
+	};
+	let res = resource_mgr.cleanup_all(opts);
+	print(sprintf("%J\n", res));
+	exit(res.ok ? 0 : 1);
+}
+else if (mode == "resource-metrics") {
+	let opts = ARGV[1] ? json(ARGV[1]) : {};
+	print(sprintf("%J\n", resource_mgr.collect_metrics(opts)));
+	exit(0);
+}
 else {
 	warn("Usage: service/state.uc <operation> ...\n");
 	exit(1);

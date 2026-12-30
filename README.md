@@ -11,7 +11,7 @@
 Маршрутизация по доменам, подсетям и устройствам с выбором ядра, подписками, FakeIP, LuCI и управлением DPI-компонентами.
 
 <p>
-  <a href="https://github.com/Altwest/routex/releases/tag/3.2.23"><img src="https://img.shields.io/badge/release-3.2.23-0ea5e9" alt="Release 3.2.23"></a>
+  <a href="https://github.com/Altwest/routex/releases/tag/3.2.24"><img src="https://img.shields.io/badge/release-3.2.24-0ea5e9" alt="Release 3.2.24"></a>
   <a href="https://github.com/Altwest/routex/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Altwest/routex/ci.yml?label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/OpenWrt-24.10%2B-00b5e2" alt="OpenWrt 24.10+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--or--later-2563eb" alt="GPL-2.0-or-later"></a>
@@ -46,24 +46,24 @@ RouteX устанавливается на OpenWrt `24.10+` через офиц�
 
 ```sh
 wget -qO /tmp/routex-install.sh \
-  'https://raw.githubusercontent.com/Altwest/routex/3.2.23/install.sh' && \
+  'https://raw.githubusercontent.com/Altwest/routex/3.2.24/install.sh' && \
   test -s /tmp/routex-install.sh && \
-  sh /tmp/routex-install.sh --version 3.2.23
+  sh /tmp/routex-install.sh --version 3.2.24
 ```
 
 Если на роутере нет `wget`, используйте `curl`:
 
 ```sh
 curl -fsSL -o /tmp/routex-install.sh \
-  'https://github.com/Altwest/routex/releases/download/3.2.23/install.sh' && \
+  'https://github.com/Altwest/routex/releases/download/3.2.24/install.sh' && \
   test -s /tmp/routex-install.sh && \
-  sh /tmp/routex-install.sh --version 3.2.23
+  sh /tmp/routex-install.sh --version 3.2.24
 ```
 
 После установки откройте **Сервисы → RouteX** в LuCI.
 
 > [!IMPORTANT]
-> Перед запуском проверьте SHA-256 установщика и пакетов по [SHA256SUMS релиза 3.2.23](https://github.com/Altwest/routex/releases/download/3.2.23/SHA256SUMS). Установщик проверяет целостность пакетов до установки.
+> Перед запуском проверьте SHA-256 установщика и пакетов по [SHA256SUMS релиза 3.2.24](https://github.com/Altwest/routex/releases/download/3.2.24/SHA256SUMS). Установщик проверяет целостность пакетов до установки.
 
 <h2 align="center" id="что-входит-в-routex">Что входит в RouteX</h2>
 
@@ -90,8 +90,8 @@ curl -fsSL -o /tmp/routex-install.sh \
 
 ```sh
 # Явный выбор ядра во время установки
-sh /tmp/routex-install.sh --version 3.2.23 --tachyon-core
-sh /tmp/routex-install.sh --version 3.2.23 --sing-box
+sh /tmp/routex-install.sh --version 3.2.24 --tachyon-core
+sh /tmp/routex-install.sh --version 3.2.24 --sing-box
 ```
 
 Если выбранное ядро не принимает текущую конфигурацию, установщик отклоняет переключение и восстанавливает рабочее ядро.
@@ -198,7 +198,7 @@ regex:^media[0-9]+\.example\.net$
 Повторите команду установки или используйте **Компоненты → Проверить обновления** в LuCI:
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.23
+sh /tmp/routex-install.sh --version 3.2.24
 ```
 
 При обновлении RouteX сохраняет пользовательскую UCI-конфигурацию, проверяет пакеты и подготавливает комплект rollback.
@@ -209,8 +209,8 @@ sh /tmp/routex-install.sh --version 3.2.23
 
 ```sh
 sh /tmp/routex-install.sh \
-  --version 3.2.23 \
-  --offline-dir /tmp/routex-3.2.23
+  --version 3.2.24 \
+  --offline-dir /tmp/routex-3.2.24
 ```
 
 Подробности: [MIRRORS_AND_OFFLINE_INSTALL.md](docs/MIRRORS_AND_OFFLINE_INSTALL.md).
@@ -228,8 +228,8 @@ sh /tmp/routex-install.sh --uninstall
 RouteX поддерживает миграцию с Trafira и Forkop 2.0.0 с предварительной проверкой и восстановлением исходного состояния при ошибке:
 
 ```sh
-sh /tmp/routex-install.sh --version 3.2.23 --preview-forkop
-sh /tmp/routex-install.sh --version 3.2.23 --migrate-forkop
+sh /tmp/routex-install.sh --version 3.2.24 --preview-forkop
+sh /tmp/routex-install.sh --version 3.2.24 --migrate-forkop
 ```
 
 - [Миграция с Trafira](docs/TASK-netshift-0.9.17-integration.md)
@@ -277,10 +277,18 @@ routex check_logs
 <h2 align="center" id="документация">Документация</h2>
 
 - [История изменений](CHANGELOG.md)
-- [Release checklist 3.2.22](docs/release-3.2.22-checklist.md)
+- [Архитектура RouteX](docs/ARCHITECTURE.md)
+- [Состояние и управление ресурсами](docs/RUNTIME_STATE.md)
+- [Конвейер обновлений](docs/UPDATE_PIPELINE.md)
+- [Публикация nftables](docs/NFT_PUBLICATION.md)
+- [Политика блокировок](docs/LOCK_POLICY.md)
+- [Совместимость routing core](docs/CORE_COMPATIBILITY.md)
+- [Установщик и жизненный цикл пакетов](docs/INSTALLER_LIFECYCLE.md)
+- [Миграция Forkop → RouteX](docs/MIGRATION_FORKOP.md)
+- [Руководство по тестированию](docs/TESTING_GUIDE.md)
+- [Эксплуатационный runbook](docs/OPERATIONS_RUNBOOK.md)
+- [Release checklist](docs/RELEASE_CHECKLIST.md)
 - [Offline и mirrors](docs/MIRRORS_AND_OFFLINE_INSTALL.md)
-- [Совместимость ядер](docs/core-compatibility-audit.md)
-- [Rule-set end-to-end audit](docs/rulesets-end-to-end-audit.md)
 - [Contributor guide](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 
@@ -308,7 +316,7 @@ RouteX построен на основе и при активном испол�
 На Linux с OpenWrt SDK:
 
 ```sh
-./build.sh 3.2.23
+./build.sh 3.2.24
 ```
 
 В `dist/` будут собраны IPK/APK-пакеты RouteX и LuCI, `install.sh`, `release.json` и `SHA256SUMS`.

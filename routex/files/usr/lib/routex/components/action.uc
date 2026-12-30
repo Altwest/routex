@@ -3,6 +3,12 @@
 let fs = require("fs");
 let constants = require("core.constants");
 let uci_core = require("core.uci");
+let action_result = require("components.action_result");
+let action_verify = require("components.action_verify");
+let action_backup = require("components.action_backup");
+let package_transaction = require("components.package_transaction");
+let core_switch = require("components.core_switch");
+let component_lifecycle = require("components.component_lifecycle");
 
 const LIB_DIR = getenv("ROUTEX_LIB") || "/usr/lib/routex";
 const BIN_PATH = getenv("ROUTEX_BIN") || constants.ROUTEX_BIN || "/usr/bin/routex";
@@ -118,7 +124,7 @@ function command_exists(name) {
 }
 
 function write_json(value) {
-	print(sprintf("%J", value), "\n");
+	return action_result.write_json(value);
 }
 
 function write_file(path, value) {
@@ -211,16 +217,11 @@ function staged_install_bytes(binary, library) {
 
 // Return fixed, bounded diagnostics only; command output can contain credentials.
 function package_install_error_detail(output) {
-	output = as_string(output);
-	if (match(output, /[Nn]o space left on device|ENOSPC|[Nn]ot enough space|[Ii]nsufficient space/) != null)
-		return "No space left on device (ENOSPC). Free space on the installation filesystem and retry";
-	if (match(output, /unable to select packages|unresolved dependencies|unsatisfiable|breaks: world|[Cc]annot satisfy|[Cc]onflicts with|[Cc]onflicting dependencies/) != null)
-		return "Package dependencies or the package manager world state could not be resolved; check the package manager log";
-	return "";
+	return action_result.package_install_error_detail(output);
 }
 
 function package_failure_message(message) {
-	return install_failure_detail == "" ? message : message + ": " + install_failure_detail;
+	return action_result.package_failure_message(message, install_failure_detail);
 }
 
 function tmp_download_capacity_ok(asset_size, filesystem_available, memory_available, reserve_bytes) {
@@ -562,19 +563,18 @@ function cleanup_action() {
 }
 
 function updates_response(success, component, action, message, current_version, latest_version, changed, status, release_url) {
-	write_json({
-		...selected_result,
-		success: !!success,
-		kind: "component",
-		component: as_string(component),
-		action: as_string(action),
-		message: as_string(message),
-		current_version: as_string(current_version),
-		latest_version: as_string(latest_version),
-		changed: int(changed || 0),
-		status: as_string(status),
-		release_url: as_string(release_url)
-	});
+	write_json(action_result.build_response({
+		extra: selected_result,
+		success,
+		component,
+		action,
+		message,
+		current_version,
+		latest_version,
+		changed,
+		status,
+		release_url
+	}));
 }
 
 function restart_routex_after_failed_sing_box_change() {
@@ -831,12 +831,11 @@ function available_package_version(package_name) {
 }
 
 function pkg_list_update_command() {
-	return is_apk() ? "apk update </dev/null" : "opkg update </dev/null";
+	return package_transaction.list_update_command(is_apk());
 }
 
 function pkg_install_name_command(package_name) {
-	return is_apk() ? command_from_args([ "apk", "add", package_name ]) + " </dev/null" :
-		command_from_args([ "opkg", "install", package_name ]) + " </dev/null";
+	return package_transaction.install_name_command(is_apk(), package_name);
 }
 
 function pkg_install_name_downgrade(package_name, package_version) {
@@ -847,53 +846,28 @@ function pkg_install_name_downgrade(package_name, package_version) {
 			[ "opkg", "install", "--force-overwrite", "--force-reinstall", "--force-downgrade", selected_core.archive ];
 		return run_logged_install("Installing selected " + package_name, command_from_args(args) + " </dev/null");
 	}
-	if (is_apk()) {
-		package_version = as_string(package_version);
-		if (package_version == "")
-			return false;
-		let package_spec = package_name + "=" + package_version;
-		if (pkg_is_installed(package_name))
-			return run_logged_install("Reinstalling " + package_name, command_from_args([ "apk", "fix", "--reinstall", "--upgrade", package_spec ]) + " </dev/null");
-		return run_logged_install("Installing " + package_name, command_from_args([ "apk", "add", package_spec ]) + " </dev/null");
+	let cmds = package_transaction.downgrade_name_commands(is_apk(), package_name, package_version, pkg_is_installed(package_name));
+	if (length(cmds) == 0)
+		return false;
+	for (let idx = 0; idx < length(cmds); idx++) {
+		let label = idx == 0 ? (is_apk() && pkg_is_installed(package_name) ? "Reinstalling " : "Installing ") + package_name :
+			"Retrying installation of " + package_name;
+		if (run_logged_install(label, cmds[idx]))
+			return true;
 	}
-
-	return run_logged_install("Installing " + package_name, command_from_args([ "opkg", "install", "--force-overwrite", "--force-reinstall", "--force-downgrade", package_name ]) + " </dev/null") ||
-		run_logged_install("Retrying installation of " + package_name, command_from_args([ "opkg", "install", "--force-downgrade", package_name ]) + " </dev/null");
+	return false;
 }
 
 function pkg_install_files_command(files) {
-	let args = is_apk() ? [ "apk", "add", "--allow-untrusted" ] : [ "opkg", "install", "--force-overwrite", "--force-downgrade" ];
-	for (let file in files)
-		push(args, file);
-	return command_from_args(args) + " </dev/null";
+	return package_transaction.install_files_command(is_apk(), files);
 }
 
 function isolated_apk_core_command(files, simulate) {
-	// No repository candidates: the solver can use only installed dependencies
-	// and the explicitly supplied, verified local core archive.
-	let args = [ "apk", "--no-network", "--repositories-file", "/dev/null", "add",
-		"--allow-untrusted", "--force-reinstall" ];
-	if (simulate)
-		push(args, "--simulate");
-	for (let file in files)
-		push(args, file);
-	return command_from_args(args) + " </dev/null";
+	return package_transaction.isolated_apk_core_command(files, simulate);
 }
 
 function isolated_apk_plan_is_core_only(output) {
-	let changed = 0, complete = 0;
-	for (let raw in split(output, "\n")) {
-		let line = trim(raw);
-		if (line == "")
-			continue;
-		if (match(line, /^\(1\/1\) (Upgrading|Downgrading|Reinstalling|Installing) sing-box-extended \([^()\r\n]+\)$/))
-			changed++;
-		else if (match(line, /^OK: [0-9]+([.][0-9]+)? (B|KiB|MiB|GiB) in [0-9]+ packages$/))
-			complete++;
-		else
-			return false;
-	}
-	return changed == 1 && complete == 1;
+	return package_transaction.isolated_apk_plan_is_core_only(output);
 }
 
 function pkg_install_files(files) {
@@ -959,13 +933,7 @@ function compare_versions(lhs, rhs) {
 }
 
 function status_from_compare(compare_result) {
-	if (compare_result == -1)
-		return "outdated";
-	if (compare_result == 0)
-		return "latest";
-	if (compare_result == 1)
-		return "dev";
-	return "";
+	return action_result.status_from_compare(compare_result);
 }
 
 function check_success_compared(component, current_version, latest_version, compare_current_version, compare_latest_version, release_url) {
@@ -1989,27 +1957,26 @@ function install_byedpi(action) {
 }
 
 function remove_optional_component(component, package_name, label, runtime_module) {
-	if (!pkg_is_installed(package_name)) {
-		if (provider_installed(runtime_module))
-			action_fail(component, "remove", label + " exists outside the package manager and was not removed automatically");
-		action_success(component, "remove", label + " is already removed", "", "", 0);
-	}
-
 	let current_version = provider_package_version(runtime_module);
-	let command = is_apk() ?
-		command_from_args([ "apk", "del", package_name ]) + " </dev/null" :
-		command_from_args([ "opkg", "remove", "--force-depends", package_name ]) + " </dev/null";
-	if (!run_logged("Removing " + label + " package", command)) {
-		if (pkg_is_installed(package_name) || provider_installed(runtime_module))
-			action_fail(component, "remove", "Failed to remove " + label + " package", current_version);
-		updates_log("Package " + label + " was removed despite package manager deinstall script failure; continuing", "warn");
+	let res = component_lifecycle.execute_optional_remove({
+		component,
+		package_name,
+		label,
+		is_apk: is_apk(),
+		is_installed_fn: pkg_is_installed,
+		provider_installed_fn: () => provider_installed(runtime_module),
+		run_fn: (desc, cmd) => run_logged(desc, cmd),
+		log_fn: (msg, lvl) => updates_log(msg, lvl)
+	});
+	if (res.already_removed)
+		action_success(component, "remove", res.message, "", "", 0);
+	if (!res.ok) {
+		clear_version_caches();
+		action_fail(component, "remove", res.message, current_version);
 	}
-
 	clear_version_caches();
-	if (provider_installed(runtime_module))
-		action_fail(component, "remove", label + " package was removed, but provider files are still present", current_version);
 	restart_routex_after_successful_change();
-	action_success(component, "remove", label + " package has been removed", current_version, "", 1);
+	action_success(component, "remove", res.message, current_version, "", 1);
 }
 
 function read_sing_box_binary_version(binary, library_dir) {
@@ -2030,18 +1997,7 @@ function validate_sing_box_extended_binary(binary, library_dir) {
 }
 
 function move_file_portable(source_path, target_path) {
-	if (fs.rename(source_path, target_path))
-		return true;
-
-	let staged_path = as_string(target_path) + ".routex-move." + owner_pid();
-	remove_file(staged_path);
-	if (!command_success_from_args([ "cp", "-p", source_path, staged_path ]) ||
-		!fs.rename(staged_path, target_path)) {
-		remove_file(staged_path);
-		return false;
-	}
-	remove_file(source_path);
-	return true;
+	return action_backup.move_file_portable(source_path, target_path, owner_pid());
 }
 
 function install_staged_file(source_path, target_path, mode) {
@@ -2065,27 +2021,12 @@ function move_file_to_backup(target_path, backup_path) {
 }
 
 function compressed_backup_digest(path) {
-	if (!command_success_from_args([ "gzip", "-t", path ]))
-		return "";
-	return trim(split(command_output("gzip -dc " + shell_quote(path) + " 2>/dev/null | sha256sum"), /[ \t]+/)[0] || "");
+	return action_backup.compressed_backup_digest(path);
 }
 
 function restore_ram_backup(target, backup, mode) {
 	let hash = require("singbox.provenance").hash_file;
-	let digest = compressed_backup_digest(backup);
-	if (match(digest, /^[0-9a-f]{64}$/) == null)
-		return false;
-	if (hash(target) == digest)
-		return true;
-	let staged = target + ".routex-restore." + owner_pid();
-	remove_file(staged);
-	if (!command_success("gzip -dc " + shell_quote(backup) + " >" + shell_quote(staged)) ||
-		hash(staged) != digest || !command_success_from_args([ "chmod", mode, staged ]) ||
-		!fs.rename(staged, target)) {
-		remove_file(staged);
-		return false;
-	}
-	return true;
+	return action_backup.restore_ram_backup(target, backup, mode, owner_pid(), hash);
 }
 
 function restore_sing_box_backup(backup_binary) {
@@ -2101,15 +2042,13 @@ function restore_sing_box_backup(backup_binary) {
 }
 
 function restore_file_backup(target_path, backup_path) {
-	if (ram_extended_update && backup_path == tmp_dir + "/ram-core/libcronet.so.gz")
-		return restore_ram_backup(target_path, backup_path, "0644");
-	if (as_string(backup_path) != "") {
-		// A named backup that was not created (or was lost) does not mean the
-		// original was absent. Never delete the remaining target in that case.
-		return file_nonempty(backup_path) && move_file_portable(backup_path, target_path);
-	}
-	remove_file(target_path);
-	return fs.lstat(target_path) == null;
+	return action_backup.restore_file_backup(target_path, backup_path, {
+		ram_extended_update,
+		ram_backup_match: tmp_dir + "/ram-core/libcronet.so.gz",
+		mode: "0644",
+		pid_suffix: owner_pid(),
+		hash_fn: require("singbox.provenance").hash_file
+	});
 }
 
 function restore_sing_box_service_from_marker(marker) {
@@ -2694,12 +2633,14 @@ function write_sing_box_variant_state(marker, version) {
 		updates_log("Failed to write sing-box variant marker", "warn");
 	if (!sing_box_runtime_success("write-version-state", [ version ]))
 		updates_log("Failed to write sing-box version state", "warn");
+	core_switch.invalidate_core_capability_cache();
 }
 
 function restore_sing_box_variant_state(previous_marker, previous_version_state) {
 	sync_routex_core_engine(previous_marker);
 	sing_box_runtime_success("restore-variant-marker", [ previous_marker ]);
 	sing_box_runtime_success("restore-version-state", [ previous_version_state ]);
+	core_switch.invalidate_core_capability_cache();
 }
 
 function replace_sing_box_package_variant(target_package, conflict_package, target_version) {
@@ -2721,7 +2662,7 @@ function replace_sing_box_package_variant(target_package, conflict_package, targ
 }
 
 function sing_box_variant_is_package_managed(variant) {
-	return variant == "stable" || variant == "tiny" || variant == "extended";
+	return core_switch.sing_box_variant_is_package_managed(variant);
 }
 
 function restore_sing_box_package_variant(previous_variant) {
@@ -2759,22 +2700,7 @@ function restore_sing_box_package_variant(previous_variant) {
 
 
 function preserve_core_migration_settings(previous_core, target_core) {
-	ensure_dir("/etc/routex");
-	let preserved = false;
-	if (file_nonempty(CONFIG_FILE)) {
-		if (command_success_from_args([ "cp", "-f", CONFIG_FILE, "/etc/routex/core-migration.uci" ]))
-			preserved = true;
-	}
-	let meta = sprintf("%J\n", {
-		previous_core: as_string(previous_core),
-		target_core: as_string(target_core),
-		saved_at: now_seconds(),
-		config_file: CONFIG_FILE,
-		migration_file: "/etc/routex/core-migration.uci",
-		preserved
-	});
-	write_file("/etc/routex/core-migration.json", meta);
-	return preserved;
+	return core_switch.preserve_core_migration_settings(CONFIG_FILE, previous_core, target_core, now_seconds(), "/etc/routex");
 }
 
 function restore_core_migration_settings_if_needed() {
@@ -4320,48 +4246,11 @@ function clear_routex_update_state() {
 }
 
 function is_routex_service_noise_line(line) {
-	let s = trim(as_string(line));
-	if (s == "")
-		return true;
-	if (match(s, /ubus.*Not found/i) ||
-		match(s, /Command failed:\s*Not found/i) ||
-		match(s, /udhcpc:\s*(no lease|sending discover|started|broadcasting)/i))
-		return true;
-	return false;
+	return action_verify.is_routex_service_noise_line(line);
 }
 
 function classify_routex_service_failure(output, default_class) {
-	let cls = default_class || "service_start";
-	let config_cause = "";
-	let generic_cause = "";
-	let saw_noise = false;
-	for (let raw_line in split(as_string(output), "\n")) {
-		let line = trim(replace(as_string(raw_line), /[\r\t]+/g, " "));
-		if (line == "")
-			continue;
-		if (is_routex_service_noise_line(line)) {
-			saw_noise = true;
-			continue;
-		}
-		if (config_cause == "" && match(line, /(validation|invalid|config|configuration|subscription|own section|own rule|circular|detour|uci|parse error|syntax error|section |cannot download|self-referen|oversecure|duplicate|missing required|schema)/i)) {
-			config_cause = substr(line, 0, 240);
-			break;
-		}
-		if (generic_cause == "" && match(line, /(error|failed|fatal|denied|cannot|unable|not running|not applied|missing|refus)/i))
-			generic_cause = substr(line, 0, 240);
-	}
-	if (config_cause != "")
-		return { failure_class: "config_validation", root_cause: config_cause };
-	if (generic_cause != "")
-		return { failure_class: cls, root_cause: generic_cause };
-	if (saw_noise)
-		return {
-			failure_class: cls,
-			root_cause: "Service did not become healthy (unclassified runtime failure; background ubus/udhcpc notices excluded)"
-		};
-	if (cls == "health_check")
-		return { failure_class: "health_check", root_cause: "RouteX service failed post-rollback health check" };
-	return { failure_class: "service_start", root_cause: "RouteX service failed to start after rollback" };
+	return action_verify.classify_routex_service_failure(output, default_class);
 }
 
 function save_routex_rollback_diagnostics(phase, prev_version, latest_version, reason, res, raw_output) {
@@ -4436,6 +4325,23 @@ function rollback_routex_self_update(prev_version, rb_files, backup_config, was_
 		command_success_from_args([ "chmod", "0600", CONFIG_FILE ]);
 	}
 	res.config_restored = cfg_ok;
+
+	let expected_pkgs = {
+		"routex": latest_version,
+		"luci-app-routex": latest_version
+	};
+	if (i18n_file != "")
+		expected_pkgs["luci-i18n-routex-ru"] = latest_version;
+	let ver_check = action_verify.verify_packages_version(expected_pkgs, installed_package_version);
+	if (!ver_check.ok) {
+		let mismatch_msg = action_verify.format_version_mismatch(ver_check);
+		updates_log("Post-install package verification failed: " + mismatch_msg, "error");
+		write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+		let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, mismatch_msg, false, latest_version);
+		if (rb_res.ok)
+			clear_routex_update_state();
+		action_fail("routex", "install", rb_res.ok ? mismatch_msg : rollback_failure_summary(prev_version, rb_res, mismatch_msg), prev_version, latest_version);
+	}
 
 	remove_file("/var/luci-indexcache");
 	command_success("rm -f /var/luci-indexcache* /tmp/luci-indexcache* 2>/dev/null");
@@ -4513,20 +4419,7 @@ function rollback_routex_self_update(prev_version, rb_files, backup_config, was_
 }
 
 function rollback_failure_summary(prev_version, res, fallback_prefix) {
-	if (res && res.packages_restored && (!res.service_started || !res.health_check)) {
-		return sprintf(
-			"RouteX %s packages are restored (packages_restored=1, config_restored=%d, service_started=%d, health_check=%d), but service failed to start (%s): %s. No factory reset required; fix /etc/config/routex and run %s or retry in LuCI. Diagnostics: %s",
-			prev_version,
-			res.config_restored ? 1 : 0,
-			res.service_started ? 1 : 0,
-			res.health_check ? 1 : 0,
-			res.phase,
-			res.root_cause || "unknown error",
-			res.recovery_cmd || "sh install.sh --recover-rollback",
-			res.diag_file || (UPDATE_STATE_DIR + "/rollback-diagnostics.log")
-		);
-	}
-	return fallback_prefix + "; rollback materials preserved in " + UPDATE_STATE_DIR;
+	return action_result.rollback_failure_summary(prev_version, res, fallback_prefix, UPDATE_STATE_DIR);
 }
 
 function recover_interrupted_routex_self_update() {
@@ -4694,6 +4587,23 @@ function install_routex() {
 				clear_routex_update_state();
 			action_fail("routex", "install", rb_res.ok ? package_failure_message("Failed to install RouteX package") : rollback_failure_summary(prev_version, rb_res, package_failure_message("Failed to install RouteX package")), prev_version, latest_version);
 		}
+	}
+
+	let expected_pkgs = {
+		"routex": latest_version,
+		"luci-app-routex": latest_version
+	};
+	if (i18n_file != "")
+		expected_pkgs["luci-i18n-routex-ru"] = latest_version;
+	let ver_check = action_verify.verify_packages_version(expected_pkgs, installed_package_version);
+	if (!ver_check.ok) {
+		let mismatch_msg = action_verify.format_version_mismatch(ver_check);
+		updates_log("Post-install package verification failed: " + mismatch_msg, "error");
+		write_routex_update_state("rolling_back", prev_version, latest_version, was_running, backup_config, rb_files);
+		let rb_res = rollback_routex_self_update(prev_version, rb_files, backup_config, was_running, mismatch_msg, false, latest_version);
+		if (rb_res.ok)
+			clear_routex_update_state();
+		action_fail("routex", "install", rb_res.ok ? mismatch_msg : rollback_failure_summary(prev_version, rb_res, mismatch_msg), prev_version, latest_version);
 	}
 
 	remove_file("/var/luci-indexcache");
@@ -5111,12 +5021,7 @@ function dispatch_sing_box(action) {
 }
 
 function normalize_component_name(component) {
-	component = as_string(component);
-	if (component == "sing-box" || component == "singbox")
-		return "sing_box";
-	if (component == "routex")
-		return "routex";
-	return component;
+	return action_result.normalize_component_name(component);
 }
 
 function component_action(component, action) {

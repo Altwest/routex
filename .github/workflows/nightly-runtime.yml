@@ -6,22 +6,47 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'RouteX version to build and validate (x.y.z)'
+        description: 'RouteX version to build and validate (x.y.z, defaults to Makefile PKG_VERSION)'
         required: false
-        default: '3.2.24'
         type: string
 
 permissions:
   contents: read
 
-env:
-  ROUTEX_NIGHTLY_VERSION: ${{ inputs.version || '3.2.24' }}
-
 jobs:
+  resolve-version:
+    name: Resolve nightly target version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          sh scripts/ci-version.sh resolve \
+            --input-version "$INPUT_VERSION" \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --event-name "$EVENT_NAME" \
+            --github-output "$GITHUB_OUTPUT"
+
   build-packages:
     name: Build reproducible IPK & APK packages
+    needs: [resolve-version]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      ROUTEX_NIGHTLY_VERSION: ${{ needs.resolve-version.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.resolve-version.outputs.source_date_epoch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,14 +67,15 @@ jobs:
 
       - name: Build packages for nightly runtime validation
         run: |
-          SOURCE_DATE_EPOCH=1798243200 bash build.sh "${ROUTEX_NIGHTLY_VERSION}" "$PWD/dist/nightly-release"
-          (cd "$PWD/dist/nightly-release" && sha256sum -c SHA256SUMS)
-          jq -e --arg v "${ROUTEX_NIGHTLY_VERSION}" '.version == $v and .tag == $v' "$PWD/dist/nightly-release/release.json" >/dev/null
+          bash build.sh "${ROUTEX_NIGHTLY_VERSION}" "$PWD/dist/nightly-release"
+          sh scripts/ci-version.sh verify-artifacts \
+            --version "${ROUTEX_NIGHTLY_VERSION}" \
+            --dir "$PWD/dist/nightly-release"
 
       - name: Upload temporary nightly package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: routex-nightly-packages-${{ env.ROUTEX_NIGHTLY_VERSION }}
+          name: routex-nightly-packages-${{ needs.resolve-version.outputs.version }}
           path: dist/nightly-release/*
           retention-days: 7
           if-no-files-found: error
@@ -57,8 +83,10 @@ jobs:
   multiarch-runtime:
     name: Runtime (${{ matrix.arch }} / OpenWrt ${{ matrix.openwrt }})
     runs-on: ubuntu-24.04
-    needs: [build-packages]
+    needs: [resolve-version, build-packages]
     timeout-minutes: 45
+    env:
+      ROUTEX_NIGHTLY_VERSION: ${{ needs.resolve-version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +128,7 @@ jobs:
       - name: Download built nightly packages
         uses: actions/download-artifact@v4
         with:
-          name: routex-nightly-packages-${{ env.ROUTEX_NIGHTLY_VERSION }}
+          name: routex-nightly-packages-${{ needs.resolve-version.outputs.version }}
           path: ${{ runner.temp }}/nightly-packages
 
       - name: Install QEMU and filesystem tools

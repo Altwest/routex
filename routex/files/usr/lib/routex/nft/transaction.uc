@@ -3,7 +3,7 @@ let fs = require("fs");
 
 function create(limit) {
 	limit = limit == null ? 8388608 : int(limit);
-	let lines = [], size = 0, failed = limit < 1, closed = false, callbacks = [];
+	let lines = [], size = 0, failed = limit < 1, closed = false, callbacks = [], exit_code = 0;
 
 	function append(text) {
 		if (closed || failed || type(text) != "string")
@@ -52,8 +52,14 @@ function create(limit) {
 			let written = pipe.write(text);
 			let status = pipe.close();
 			lines = [];
-			if (written != length(text) || status != 0)
+			exit_code = int(status);
+			if (exit_code > 255)
+				exit_code = int(exit_code / 256);
+			if (written != length(text) || status != 0) {
+				if (exit_code == 0)
+					exit_code = 1;
 				return false;
+			}
 		}
 		for (let callback in callbacks)
 			if (callback() === false)
@@ -61,7 +67,7 @@ function create(limit) {
 		return true;
 	}
 
-	return { append, command, after_commit, commit };
+	return { append, command, after_commit, commit, last_exit_code: () => exit_code };
 }
 
 return { create };

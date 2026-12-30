@@ -5458,7 +5458,38 @@ do_install_or_update() {
 	fi
 }
 
+load_install_modules() {
+	_script_dir=""
+	case "${0:-}" in
+		*/*) _script_dir="${0%/*}" ;;
+		*) _script_dir="." ;;
+	esac
+	_mod_dir="${ROUTEX_INSTALL_MODULES_DIR:-$_script_dir/install}"
+	[ -d "$_mod_dir" ] || return 0
+	for _mod in \
+		output.sh \
+		cli.sh \
+		checksum.sh \
+		release.sh \
+		opkg_backend.sh \
+		apk_backend.sh \
+		package_backend.sh \
+		backup.sh \
+		verify.sh \
+		rollback.sh \
+		migration.sh \
+		core.sh \
+		components.sh; do
+		if [ -f "$_mod_dir/$_mod" ]; then
+			# shellcheck source=/dev/null
+			. "$_mod_dir/$_mod"
+		fi
+	done
+	export ROUTEX_INSTALL_MODULAR=1
+}
+
 main() {
+	load_install_modules
 	trap 'cleanup' EXIT
 	trap 'trap - EXIT; cleanup; exit 130' INT
 	trap 'trap - EXIT; cleanup; exit 143' TERM

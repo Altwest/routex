@@ -13,6 +13,13 @@ let core_ip = require("core.ip");
 let rule_config = require("config.rule");
 let connections = require("config.connections");
 let alice_config = require("config.alice");
+let core_registry_module = null;
+
+function core_registry() {
+	if (core_registry_module == null)
+		core_registry_module = require("singbox.core_registry");
+	return core_registry_module;
+}
 
 const CONFIG_NAME = getenv("ROUTEX_CONFIG_NAME") || "routex";
 const DEFAULT_LATENCY_TEST_URL = "https://www.gstatic.com/generate_204";
@@ -1957,7 +1964,7 @@ function get_sing_box_version(ctx) {
 }
 
 function sing_box_version_is_extended(version) {
-	return index(as_string(version), "extended") >= 0;
+	return core_registry().capabilities_for_version(version).is_extended;
 }
 
 function sing_box_is_extended(ctx, version) {

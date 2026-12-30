@@ -15,41 +15,55 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: Validate & test before release
-    uses: ./.github/workflows/ci.yml
-
-  build:
-    name: Build IPK and APK packages
+  resolve-version:
+    name: Resolve release version
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      strict_release: ${{ steps.meta.outputs.strict_release }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            VERSION="$REF_NAME"
-          else
-            VERSION="$INPUT_VERSION"
-          fi
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must match x.y.z (got: '$VERSION')"
-            exit 1
-          fi
-          if [ "$REF_TYPE" = "tag" ]; then
-            if ! grep -Fq "releases/download/${VERSION}/SHA256SUMS" README.md || \
-               ! grep -Fq -- "--version ${VERSION}" README.md; then
-              echo "::error::README.md does not reference release version $VERSION"
-              exit 1
-            fi
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          VERSION=$(sh scripts/ci-version.sh resolve \
+            --input-version "$INPUT_VERSION" \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --event-name "$EVENT_NAME" \
+            --github-output "$GITHUB_OUTPUT")
+          STRICT="false"
+          [ "$REF_TYPE" = "tag" ] && STRICT="true"
+          sh scripts/ci-version.sh verify-repo \
+            --version "$VERSION" \
+            --strict-release "$STRICT"
+
+  ci:
+    name: Validate & test before release
+    needs: [resolve-version]
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.resolve-version.outputs.version }}
+      strict_release: ${{ needs.resolve-version.outputs.strict_release == 'true' }}
+
+  build:
+    name: Build IPK and APK packages
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    env:
+      ROUTEX_RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.resolve-version.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
@@ -90,20 +104,22 @@ jobs:
             chmod 0600 "$KEY_TMP_DIR/release-signing.sec"
             export ROUTEX_SIGNING_SECRET_KEY="$KEY_TMP_DIR/release-signing.sec"
           fi
-          ./build.sh "${{ steps.meta.outputs.version }}" "$PWD/release"
-          (cd "$PWD/release" && sha256sum -c SHA256SUMS)
+          ./build.sh "${ROUTEX_RELEASE_VERSION}" "$PWD/release"
+          sh scripts/ci-version.sh verify-artifacts \
+            --version "${ROUTEX_RELEASE_VERSION}" \
+            --dir "$PWD/release"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: routex-release-${{ steps.meta.outputs.version }}
+          name: routex-release-${{ needs.resolve-version.outputs.version }}
           path: release/*
           retention-days: 7
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [ci, build]
+    needs: [resolve-version, ci, build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
@@ -112,7 +128,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: routex-release-${{ github.ref_name }}
+          name: routex-release-${{ needs.resolve-version.outputs.version }}
           path: release
 
       - name: Create GitHub Release
@@ -120,8 +136,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          RESOLVED_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
+          if [ "$TAG" != "$RESOLVED_VERSION" ]; then
+            echo "::error::Tag '$TAG' does not match resolved release version '$RESOLVED_VERSION'" >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Error: Release $TAG already exists. Refusing to overwrite." >&2
             exit 1

@@ -6,17 +6,56 @@ on:
   pull_request:
     branches: [master, main]
   workflow_call:
+    inputs:
+      version:
+        description: 'Target RouteX version (x.y.z)'
+        required: false
+        type: string
+      strict_release:
+        description: 'Enforce strict release metadata checks against target version'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
-env:
-  ROUTEX_CI_VERSION: "3.2.24"
-
 jobs:
+  resolve-version:
+    name: Resolve CI target version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source: ${{ steps.meta.outputs.source }}
+      strict_release: ${{ steps.meta.outputs.strict_release }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          ROUTEX_STRICT_RELEASE: ${{ inputs.strict_release }}
+        run: |
+          sh scripts/ci-version.sh resolve \
+            --input-version "$INPUT_VERSION" \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --event-name "$EVENT_NAME" \
+            --github-output "$GITHUB_OUTPUT"
+
   lint-and-validate:
     name: Validate scripts, JSON, PO, and branding
+    needs: [resolve-version]
     runs-on: ubuntu-24.04
+    env:
+      ROUTEX_CI_VERSION: ${{ needs.resolve-version.outputs.version }}
+      ROUTEX_STRICT_RELEASE: ${{ needs.resolve-version.outputs.strict_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,9 +74,16 @@ jobs:
         run: |
           shellcheck -s dash install.sh
           shellcheck build.sh
+          shellcheck -s dash scripts/ci-version.sh scripts/verify-reproducible-build.sh
           shellcheck -s dash tests/*.sh
           shellcheck -s dash -e SC1091,SC2034,SC2086,SC2097,SC2098,SC2154,SC3043 routex/files/etc/init.d/routex
           shellcheck -s dash routex/files/usr/lib/routex/service/procd-stop.sh routex/files/usr/lib/routex/nft/stream_load.sh
+
+      - name: Verify repository version metadata
+        run: |
+          sh scripts/ci-version.sh verify-repo \
+            --version "${ROUTEX_CI_VERSION}" \
+            --strict-release "${ROUTEX_STRICT_RELEASE}"
 
       - name: Validate LuCI JavaScript syntax
         run: |
@@ -66,6 +112,7 @@ jobs:
       - name: Test installer, ACL, and streaming nftables loader
         run: |
           ROUTEX_TEST_SCOPE=all dash tests/test_install.sh
+          dash tests/test_ci_version_propagation.sh
           dash tests/test_list_update_lock.sh
           dash tests/test_forkop_install.sh
           dash tests/test_acl.sh
@@ -82,7 +129,10 @@ jobs:
 
   openwrt-runtime-smoke:
     name: OpenWrt ${{ matrix.openwrt }} runtime smoke (ucode & busybox ash)
+    needs: [resolve-version]
     runs-on: ubuntu-24.04
+    env:
+      ROUTEX_CI_VERSION: ${{ needs.resolve-version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -115,6 +165,8 @@ jobs:
               sh tests/test_task4_regressions.sh
               sh tests/test_busybox_ruleset_cleanup.sh
               sh tests/test_legiz_cache_isolation.sh
+              sh tests/test_list_update_lock.sh
+              sh tests/test_nft_shadow_negative.sh
               sh tests/test_config_runtime_invariants.sh
               sh tests/test_install.sh
             ' 2>&1 | tee "$RUNNER_TEMP/openwrt-logs/openwrt-${{ matrix.openwrt }}.log"
@@ -148,7 +200,10 @@ jobs:
   package-install-and-procd-smoke:
     name: Package build (IPK/APK), dependency check, sing-box check & OpenWrt procd/nft smoke
     runs-on: ubuntu-24.04
-    needs: [lint-and-validate]
+    needs: [resolve-version, lint-and-validate]
+    env:
+      ROUTEX_CI_VERSION: ${{ needs.resolve-version.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.resolve-version.outputs.source_date_epoch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -167,11 +222,21 @@ jobs:
           restore-keys: |
             openwrt-sdk-${{ runner.os }}-24.10.6-25.12.3-
 
-      - name: Build IPK and APK packages
+      - name: Build IPK and APK packages (with byte-for-byte reproducibility check)
         run: |
-          SOURCE_DATE_EPOCH=1766320000 bash build.sh "${ROUTEX_CI_VERSION}" "$PWD/dist/ci-release"
-          (cd "$PWD/dist/ci-release" && sha256sum -c SHA256SUMS)
-          jq -e --arg v "${ROUTEX_CI_VERSION}" '.version == $v and .tag == $v' "$PWD/dist/ci-release/release.json" >/dev/null
+          bash build.sh "${ROUTEX_CI_VERSION}" "$PWD/dist/ci-release"
+          sh scripts/ci-version.sh verify-artifacts \
+            --version "${ROUTEX_CI_VERSION}" \
+            --dir "$PWD/dist/ci-release"
+          REPRO_DIR="$RUNNER_TEMP/ci-repro-2"
+          rm -rf "$REPRO_DIR"
+          mkdir -p "$REPRO_DIR"
+          bash build.sh "${ROUTEX_CI_VERSION}" "$REPRO_DIR"
+          sh scripts/verify-reproducible-build.sh \
+            --version "${ROUTEX_CI_VERSION}" \
+            --dir1 "$PWD/dist/ci-release" \
+            --dir2 "$REPRO_DIR"
+          rm -rf "$REPRO_DIR"
 
       - name: Verify package install (strict deps), upgrade, init/procd, kernel nftables & real sing-box check
         env:

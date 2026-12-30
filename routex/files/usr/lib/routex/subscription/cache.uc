@@ -7,6 +7,12 @@ let connections = require("config.connections");
 let subscription_share_link = require("subscription.share_link");
 let subscription_io = require("subscription.io");
 let subscription_bundle = require("subscription.bundle");
+let sub_result = require("subscription.subscription_result");
+let sub_transport = require("subscription.transport");
+let sub_store = require("subscription.cache_store");
+let sub_stage = require("subscription.subscription_stage");
+let sub_probe = require("subscription.subscription_probe");
+let sub_publish = require("subscription.subscription_publish");
 let worker_owner = require("service.worker_owner");
 let subscription_worker_scratch = "";
 
@@ -1691,113 +1697,23 @@ function get_subscription_hwid(custom_hwid) {
 let last_download_diag = null;
 
 function sanitize_url_host(url) {
-	url = trim(as_string(url));
-	if (url == "")
-		return "";
-	let scheme_pos = index(url, "://");
-	let rest = scheme_pos >= 0 ? substr(url, scheme_pos + 3) : url;
-	let slash = index(rest, "/");
-	let qmark = index(rest, "?");
-	let hash = index(rest, "#");
-	let end = length(rest);
-	if (slash >= 0 && slash < end) end = slash;
-	if (qmark >= 0 && qmark < end) end = qmark;
-	if (hash >= 0 && hash < end) end = hash;
-	let authority = substr(rest, 0, end);
-	let at = rindex(authority, "@");
-	if (at >= 0)
-		authority = substr(authority, at + 1);
-	return trim(authority);
+	return sub_result.sanitize_url_host(url);
 }
 
 function parse_http_headers_diag(headers_path, initial_host) {
-	let result = {
-		http_code: 0,
-		redirects: 0,
-		final_host: initial_host
-	};
-	let data = headers_path != "" ? fs.readfile(headers_path) : null;
-	if (data == null || data == "")
-		return result;
-
-	for (let raw_line in split(as_string(data), "\n")) {
-		let line = trim(replace(as_string(raw_line), /\r/g, ""));
-		if (line == "")
-			continue;
-		let sm = match(line, /^HTTP\/[0-9.]+[ \t]+([0-9]{3})\b/);
-		if (sm) {
-			let code = int(sm[1], 10);
-			result.http_code = code;
-			if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-				result.redirects++;
-			continue;
-		}
-		let lm = match(line, /^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*(.+)$/);
-		if (lm) {
-			let loc = trim(as_string(lm[1]));
-			if (index(loc, "://") >= 0) {
-				let h = sanitize_url_host(loc);
-				if (h != "")
-					result.final_host = h;
-			}
-		}
-	}
-	return result;
+	return sub_transport.parse_http_headers_diag(headers_path, initial_host);
 }
 
 function classify_download_stage(curl_status, http_code, has_proxy, oversized, empty_body) {
-	if (oversized || curl_status == 63)
-		return "oversize";
-	if (curl_status == 28)
-		return "timeout";
-	if (curl_status == 47)
-		return "redirect";
-	if (curl_status == 5)
-		return has_proxy ? "proxy_dns" : "dns";
-	if (curl_status == 6)
-		return "dns";
-	if (curl_status == 7)
-		return has_proxy ? "proxy_connect" : "connect";
-	if (curl_status == 35 || curl_status == 51 || curl_status == 58 || curl_status == 60 || curl_status == 77 || curl_status == 83)
-		return "tls";
-	if (curl_status == 22 && http_code >= 400)
-		return "http_" + as_string(http_code);
-	if (http_code >= 400)
-		return "http_" + as_string(http_code);
-	if (curl_status == 0 && empty_body)
-		return "empty_body";
-	if (has_proxy && (curl_status == 56 || curl_status == 97))
-		return "proxy_error";
-	return curl_status == 0 ? "ok" : "network_error";
+	return sub_result.classify_download_stage(curl_status, http_code, has_proxy, oversized, empty_body);
 }
 
 function download_route_label(proxy_address, download_section) {
-	if (as_string(download_section) != "")
-		return "via_section:" + as_string(download_section);
-	if (as_string(proxy_address) != "")
-		return "via_proxy";
-	return "direct";
+	return sub_result.download_route_label(proxy_address, download_section);
 }
 
 function format_download_diag_summary(diag) {
-	if (type(diag) != "object")
-		return "";
-	let parts = [];
-	if (as_string(diag.host) != "")
-		push(parts, "host=" + as_string(diag.host));
-	if (as_string(diag.download_route) != "")
-		push(parts, "route=" + as_string(diag.download_route));
-	if (int_or_zero(diag.redirects) > 0) {
-		let r = "redirects=" + as_string(diag.redirects);
-		if (as_string(diag.redirect_host) != "" && as_string(diag.redirect_host) != as_string(diag.host))
-			r += "->" + as_string(diag.redirect_host);
-		push(parts, r);
-	}
-	if (as_string(diag.stage) != "")
-		push(parts, "stage=" + as_string(diag.stage));
-	if (int_or_zero(diag.http_code) > 0)
-		push(parts, "http=" + as_string(diag.http_code));
-	return join(", ", parts);
+	return sub_result.format_download_diag_summary(diag);
 }
 
 function active_core_binary() {
@@ -2311,141 +2227,22 @@ function isolate_outbounds_for_active_core(normalized_path, section_label) {
 }
 
 function download_subscription(url, filepath, http_proxy_address, headers_filepath, effective_user_agent, effective_hwid, device_headers, deadline, minimal_headers) {
-	let retries = 3;
-	let wait_seconds = 2;
-	let timeout = 15;
-	let stamp = clock();
-	let suffix = sprintf(".part.%d.%d", stamp[0], stamp[1]);
-	let tmpfile = filepath + suffix;
-	let headers_tmpfile = (headers_filepath != "" ? headers_filepath : filepath + ".hdr") + suffix;
-	let host = sanitize_url_host(url);
-	let last_diag = {
-		status: 1,
-		curl_code: 1,
-		http_code: 0,
-		redirects: 0,
-		host,
-		redirect_host: "",
-		stage: "network_error"
-	};
-
-	unlink_path(tmpfile);
-	unlink_path(headers_tmpfile);
-
-	for (let attempt = 1; attempt <= retries; attempt++) {
-		let remaining = deadline - int(clock(true)[0]);
-		if (remaining <= 0) {
-			last_diag.status = 28;
-			last_diag.curl_code = 28;
-			last_diag.stage = "timeout";
-			return last_diag;
-		}
-		let args = [
-			"curl", "-fL", "-sS",
-			"--max-time", min(30, remaining),
-			"--max-filesize", subscription_io.SOURCE_LIMIT,
-			"--max-redirs", "10",
-			"--connect-timeout", timeout,
-			"--speed-time", timeout,
-			"--speed-limit", "1"
-		];
-
-		if (http_proxy_address != "") {
-			push(args, "-x");
-			push(args, "http://" + http_proxy_address);
-		}
-		push(args, "-D");
-		push(args, headers_tmpfile);
-
-		let request_headers = [
-			"User-Agent: " + get_subscription_user_agent(effective_user_agent)
-		];
-		if (!minimal_headers) {
-			push(request_headers, "X-HWID: " + get_subscription_hwid(effective_hwid));
-			for (let header in device_request_headers(device_headers))
-				push(request_headers, header);
-		}
-		for (let header in request_headers) {
-			push(args, "-H");
-			push(args, header);
-		}
-		push(args, url);
-
-		let pipe = fs.popen(command_from_args(args) + " 2>/dev/null", "r"), output = fs.open(tmpfile, "w");
-		let copied = { ok: false, bytes: 0, too_large: false };
-		if (pipe && output && fs.chmod(tmpfile, 384))
-			copied = subscription_io.copy_stream(pipe, output, subscription_io.SOURCE_LIMIT);
-		let closed = output ? output.close() : false;
-		let status = pipe ? int(pipe.close()) : 1;
-		if (status > 255)
-			status = int(status / 256);
-		let oversized = copied.too_large || status == 63 ||
-			subscription_io.exceeds_limit(headers_tmpfile, subscription_io.HEADER_LIMIT);
-		let hdr_diag = parse_http_headers_diag(headers_tmpfile, host);
-		let empty_body = status == 0 && (!copied.bytes || copied.bytes <= 0);
-
-		last_diag = {
-			status: status,
-			curl_code: status,
-			http_code: hdr_diag.http_code,
-			redirects: hdr_diag.redirects,
-			host: host,
-			redirect_host: hdr_diag.final_host != host ? hdr_diag.final_host : "",
-			stage: classify_download_stage(status, hdr_diag.http_code, http_proxy_address != "", oversized, empty_body)
-		};
-
-		if (status == 0 && copied.ok && closed && !oversized && copied.bytes > 0 &&
-			subscription_io.complete_file(tmpfile, copied.bytes) && move_file(tmpfile, filepath)) {
-			if (headers_filepath != "") {
-				if (file_nonempty(headers_tmpfile))
-					move_file(headers_tmpfile, headers_filepath);
-				else {
-					unlink_path(headers_filepath);
-					unlink_path(headers_tmpfile);
-				}
-			}
-			else {
-				unlink_path(headers_tmpfile);
-			}
-			last_diag.status = 0;
-			last_diag.stage = "ok";
-			return last_diag;
-		}
-
-		unlink_path(tmpfile);
-		unlink_path(headers_tmpfile);
-
-		if (oversized) {
-			last_diag.status = 63;
-			last_diag.stage = "oversize";
-			return last_diag;
-		}
-		if (int(clock(true)[0]) >= deadline) {
-			last_diag.status = 28;
-			last_diag.stage = "timeout";
-			return last_diag;
-		}
-
-		if (status == 5 || status == 6) {
-			last_diag.status = 6;
-			break;
-		}
-		if (hdr_diag.http_code == 400 || hdr_diag.http_code == 401 || hdr_diag.http_code == 403 ||
-			hdr_diag.http_code == 404 || hdr_diag.http_code == 406 || hdr_diag.http_code == 410) {
-			// Deterministic client/auth/not-found response: do not waste retries on same profile.
-			last_diag.status = 1;
-			break;
-		}
-
-		if (attempt < retries)
-			system("sleep " + min(wait_seconds, max(0, deadline - int(clock(true)[0]))));
+	let request_headers = [
+		"User-Agent: " + get_subscription_user_agent(effective_user_agent)
+	];
+	if (!minimal_headers) {
+		push(request_headers, "X-HWID: " + get_subscription_hwid(effective_hwid));
+		for (let header in device_request_headers(device_headers))
+			push(request_headers, header);
 	}
-
-	unlink_path(tmpfile);
-	unlink_path(headers_tmpfile);
-	if (last_diag.status != 6 && last_diag.status != 28 && last_diag.status != 63)
-		last_diag.status = 1;
-	return last_diag;
+	return sub_transport.download({
+		url,
+		filepath,
+		http_proxy_address,
+		headers_filepath,
+		deadline,
+		request_headers
+	});
 }
 
 function copy_valid_metadata_output(metadata_tmpfile, metadata_output_path) {

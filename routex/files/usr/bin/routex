@@ -62,6 +62,10 @@ function show_help() {
 	print("    uninstall               Remove RouteX files installed outside opkg/apk\n");
 	print("    main                    Run main RouteX process\n");
 	print("    list_update             Update remote lists\n");
+	print("    list_generation_status [--json]\n");
+	print("                            Show list update generation state (text or JSON)\n");
+	print("    list_last_error [--json]\n");
+	print("                            Show last structured list update error (text or JSON)\n");
 	print("    ruleset_snapshot_report Show saved remote rule-set copies and job status\n");
 	print("    ruleset_snapshot_prepare_async Prepare saved rule-set copies in background\n");
 	print("    subscription_preview    Preview unsaved filters against cached server candidates (JSON)\n");
@@ -163,6 +167,8 @@ function command_spec(command) {
 		restore_dnsmasq: [ "service/lifecycle.uc", "dnsmasq-restore", 0 ],
 		main: [ "service/lifecycle.uc", "main", 0 ],
 		list_update: [ "components/updates.uc", "list-update", 0 ],
+	list_generation_status: [ "service/list_generation.uc", "status", 1 ],
+	list_last_error: [ "service/list_diagnostics.uc", "last-error", 1 ],
 		ruleset_snapshot_report: [ "components/updates.uc", "ruleset-snapshot-report", 0 ],
 		ruleset_snapshot_prepare_async: [ "components/updates.uc", "ruleset-snapshot-prepare-async", 0 ],
 		subscription_preview: [ "subscription/preview.uc", "preview", 1 ],

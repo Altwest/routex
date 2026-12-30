@@ -53,6 +53,7 @@ if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
 fi
 export SOURCE_DATE_EPOCH
 export TZ=UTC
+export LC_ALL=C
 
 if [[ -z "${BUILD_DIR+x}" ]]; then
   BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/routex/build"

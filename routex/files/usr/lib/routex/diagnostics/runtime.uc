@@ -7,6 +7,7 @@ let uci_core = require("core.uci");
 let runtime_dns = require("singbox.dns");
 let netstat = require("core.netstat");
 let connections_view = require("diagnostics.connections");
+let core_registry = require("singbox.core_registry");
 
 const CONFIG_NAME = getenv("ROUTEX_CONFIG_NAME") || constants.ROUTEX_CONFIG_NAME || "routex";
 const LIB_DIR = getenv("ROUTEX_LIB") || "/usr/lib/routex";
@@ -2202,6 +2203,10 @@ else if (mode == "get-system-info")
 	exit(get_system_info());
 else if (mode == "get-server-capabilities")
 	exit(get_server_capabilities());
+else if (mode == "get-core-capabilities") {
+	print(sprintf("%J\n", core_registry.get_capabilities({})));
+	exit(0);
+}
 else if (mode == "check-dns-available")
 	exit(check_dns_available());
 else if (mode == "global-check")
